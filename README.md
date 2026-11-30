@@ -1,106 +1,251 @@
-# czek-ai · ALPHA
+<a id="readme-top"></a>
+
+<br />
+<div align="center">
+  <a href="https://github.com/LukasVitek67/czek-ai-alpha">
+    <img src="build/icon.png" alt="Ikona czek-ai" width="88" height="88">
+  </a>
+
+<h3 align="center">czek-ai</h3>
+
+  <p align="center">
+    Desktopový kódovací agent nad free modely. OpenCode píše kód, OmniRoute vybírá model, tahle appka oboje nainstaluje a spustí.
+    <br />
+    <a href="https://github.com/LukasVitek67/czek-ai-alpha/releases/latest"><strong>Stáhnout »</strong></a>
+    <br />
+    <br />
+    <a href="docs/SCORECARD.md">Stav projektu</a>
+    &middot;
+    <a href="docs/TECHNICKY-PREHLED.md">Technický přehled</a>
+    &middot;
+    <a href="https://github.com/LukasVitek67/czek-ai-alpha/issues/new?template=chyba.md">Nahlásit chybu</a>
+  </p>
+</div>
 
 > [!WARNING]
-> **Tohle je ALPHA verze. Není hotová, není stabilní a bude se dál měnit.**
-> - Může padat, chovat se nečekaně nebo přestat fungovat po aktualizaci poskytovatelů modelů.
-> - Rozhraní, nastavení i formát dat se mohou změnit bez upozornění a bez převodu starých dat.
-> - Nepoužívej ji na nic důležitého bez zálohy. Agent upravuje soubory ve složce, kterou mu dáš.
-> - Free modely mají limity, které se mění ze dne na den; občas prostě nic neodpoví.
-> - Chyby a nápady hlas v [Issues](../../issues) – přesně kvůli tomu je repo veřejné.
+> **Alpha. Není hotová a bude se měnit.**
+> Může padat, po změně u poskytovatele přestat odpovídat, nebo smazat rozpracovanou práci ve složce, kterou agentovi dáš. Rozhraní i uložená nastavení se mohou změnit bez převodu starých dat. Na úkol, o který nechceš přijít, si nejdřív udělej zálohu. Free limity se mění ze dne na den.
 
-**czek-ai** je desktopový kódovací agent (podobně jako Claude Code nebo Codex) nad **free modely** z mnoha
-poskytovatelů. Vznikl pro naši třídu, když jsme přišli o placené AI nástroje. Cílem je, aby měl každý spolužák zdarma
-agenta, který umí opravdu pracovat na kódu – a aby ho celá třída mohla společně vylepšovat.
+## O projektu
 
-## Jak to funguje
+czek-ai vznikla pro třídu, která přišla o placené AI nástroje. Cíl je prostý. Každý spolužák má mít agenta, který umí pracovat na kódu, a celá třída ho může společně upravovat.
 
-- **Agent** je [OpenCode](https://opencode.ai), **směrování mezi modely** dělá [OmniRoute](https://github.com/diegosouzapw/OmniRoute).
-  czek-ai oboje sama nainstaluje, nastaví a spustí (Windows).
-- **Tierlisty** (Max, High, …) skládají free modely podle síly. Pořadí se řídí **měřením na skutečných úlohách**
-  (`src/evidence.js`, `src/model-evidence.json`), ne názvem modelu.
-- **Závod modelů** (`src/race.js`): krok agenta jde nejdřív vedoucímu modelu; když mlčí nebo vypadne, hned nastoupí další.
-- **Kontrola zdraví**: modely, které zrovna nefungují (vyčerpaný limit, výpadek), jdou z čela pořadí pryč dřív, než na
-  ně agent narazí.
-- **Průvodce klíči**: provede tě založením free účtů (NVIDIA, OpenRouter, Gemini, Z.ai, GitHub, Mistral, OpenCode Zen),
-  každý klíč hned ověří a na konci vyzkouší, že appka opravdu odpovídá.
-- **Pojistky proti smyčkám** v OpenCode jsou plugin `src/guard/`.
+Appka je obal. Agent je [OpenCode](https://opencode.ai). Výběr modelu dělá [OmniRoute](https://github.com/diegosouzapw/OmniRoute). Pořadí modelů v tierech Max, High a dalších bere czek-ai z měření na úlohách, ne z názvu modelu. Když vedoucí model mlčí, další v závodě nastoupí hned. Modely s vyčerpaným limitem jdou z čela pryč dřív, než na ně agent narazí. Pojistky proti smyčkám sedí v pluginu `src/guard/`.
 
-## Klíče – přečti si, než začneš
+Veřejný souhrn volání je na [czek-ai-tierlist.vercel.app](https://czek-ai-tierlist.vercel.app). Appka tam posílá jen název modelu, počty povedených a nepovedených volání a dobu odpovědi. Vypínač je v menu czek-ai, položka Posílat anonymní statistiky modelů.
 
-- **Každý si zakládá vlastní free klíče.** Služby bez klíče mají limit na IP adresu a ve škole ho sdílí celá třída,
-  takže bez vlastních klíčů appka skoro nefunguje.
-- **Klíče nikdy nesdílej a nikdy je nedávej do repozitáře, issue, screenshotu ani chatu.** Appka je ukládá šifrovaně
-  u tebe v počítači.
-- Když klíč omylem unikne: **hned ho u poskytovatele zruš a vytvoř nový.** Smazání z gitu nestačí.
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
 
-## Stažení (Windows)
+### Postaveno na
 
-**[⬇ Stáhnout instalátor z Releases](https://github.com/LukasVitek67/czek-ai-alpha/releases/latest)** – `czek-ai-…-setup.exe`
-(doporučeno, bez práv správce) nebo přenosné `…-portable.exe`. Je to ALPHA a exe není podepsané, takže SmartScreen:
-*Další informace → Přesto spustit*.
+[![Electron][Electron]][Electron-url]
+[![Node.js][Node.js]][Node-url]
+[![JavaScript][JavaScript]][JavaScript-url]
 
-## Stažení (Linux x64, od 0.15.42)
+K tomu, mimo tenhle repozitář:
 
-Z [Releases](https://github.com/LukasVitek67/czek-ai-alpha/releases) (nejnovější linuxové balíčky: [v0.15.44-alpha](https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v0.15.44-alpha)):
+- [OpenCode](https://opencode.ai), agent
+- [OmniRoute](https://github.com/diegosouzapw/OmniRoute), směrování modelů
+- [electron-builder](https://www.electron.build/), sestavení instalátoru
 
-- **Ubuntu / Debian:** `czek-ai-…-linux-amd64.deb` → `sudo apt install ./czek-ai-…-linux-amd64.deb`, pak czek-ai v menu aplikací.
-- **Jakékoli distro bez instalace:** `czek-ai-…-linux-x64.tar.gz` → rozbal a spusť `./czek-ai`.
-- **AppImage:** `czek-ai-…-linux-x86_64.AppImage` → `chmod +x` a spusť. Od 0.15.44 nepotřebuje `libfuse2` (starší AppImage na
-  Ubuntu 24.04+ bez něj nenaběhly).
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
 
-První start si sám stáhne Node.js, OpenCode a OmniRoute do tvého profilu (bez sudo, ~2–3 min). Bash a git bere ze systému.
+## Instalace
 
-## macOS (experimentální, od 0.15.46)
+Jedna volba podle toho, na čem sedíš. Zabalená appka si při prvním startu sama stáhne Node.js, OpenCode a OmniRoute do svého profilu. Bez práv správce. Na disku to bere zhruba 2,6 GB a několik minut. Další starty jsou rychlé. Průběh je v úvodním okně, během toho stahování appku nezavírej.
 
-Zdrojáky už obsahují mac verzi, ale **není ověřená na skutečném Macu** – prosím nahlás [Issue](../../issues) s tím, co se stalo (verze macOS, architektura, log z `~/Library/Application Support/czek-ai/logs/`).
+| Systém        | Co spustit                                                                                            | Ověření                               |
+| ------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| Windows 10/11 | instalátor z [Releases][release-url]                                                                  | cílová platforma, měřená              |
+| Linux x64     | balíček z [v0.15.44-alpha](https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v0.15.44-alpha) | čisté Ubuntu, málo reálného používání |
+| macOS         | jen ze zdrojů, příkaz `npm run dist:mac`                                                              | na skutečném Macu neověřené           |
+| Vývoj         | `npm ci` a `npm start`                                                                                | Windows, Linux i macOS                |
 
-Sestavení (musí běžet na Macu, `dmg` z Linuxu/Windows electron-builder neumí):
+### Windows
 
-```bash
+Z [nejnovějšího release][release-url], teď 0.15.46:
+
+- `czek-ai-0.15.46-setup.exe` nainstaluje appku jednou, bez práv správce. Start potom trvá kolem 2 s.
+- `czek-ai-0.15.46-portable.exe` se při každém spuštění znovu rozbaluje. Start trvá desítky sekund.
+
+Soubor není podepsaný. SmartScreen ukáže varování. Další informace, pak Přesto spustit.
+
+Bash a git si appka stáhne sama. Node.js a OmniRoute taky.
+
+### Linux
+
+Nejnovější release 0.15.46 má jen Windows. Linuxové balíčky jsou u [v0.15.44-alpha](https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v0.15.44-alpha).
+
+- Ubuntu a Debian. `sudo apt install ./czek-ai-0.15.44-linux-amd64.deb`, pak czek-ai v menu aplikací.
+- Bez instalace. Rozbal `czek-ai-0.15.44-linux-x64.tar.gz` a spusť `./czek-ai`.
+- AppImage. `chmod +x czek-ai-0.15.44-linux-x86_64.AppImage` a spusť. Od 0.15.44 nepotřebuje `libfuse2`.
+
+Bash a git bere ze systému. Node.js, OpenCode a OmniRoute stáhne do profilu.
+
+### macOS
+
+Sestavení musí běžet na Macu. DMG z Linuxu ani z Windows electron-builder nesloží.
+
+```sh
 npm ci
-npm start          # appka ze zdrojáků
-npm run dist:mac   # dist/czek-ai-<verze>-mac-arm64.dmg a -mac-x64.dmg (+ .zip)
+npm start
+npm run dist:mac
 ```
 
-DMG je **nepodepsaný**: *Otevřít s použitím Finderu → pravý tlačítkem → Otevřít* (nebo v Quantine *Přesto otevřít*). První start si do `~/Library/Application Support/czek-ai` sám stáhne Node.js a OmniRoute; Git bere ze systému (`xcode-select --install`, když chybí). Aktualizace výměnou souboru, Windows instalátor a nástroj `look` (snímek okna) na Macu nejsou – aktualizuj novým DMG.
+`npm run dist:mac` složí `dist/czek-ai-<verze>-mac-arm64.dmg`, stejný soubor pro x64, a k tomu zip. DMG není podepsaný. Ve Finderu pravý klik, Otevřít. Git bere ze systému. Když chybí, `xcode-select --install`. Node.js a OmniRoute jdou do `~/Library/Application Support/czek-ai`. Výměna verze je nový DMG. Nástroj look, snímek okna, na Macu není.
 
-Složka pro třídu: `czek-ai --priprav-tridu` připraví balík s Node.js pro příslušnou architekturu; studenti ho najdou vedle `czek-ai.app`, nebo přes proměnnou `ZDARMA_CLASS_CACHE`.
+Když to na tvém Macu spadne, napiš [issue][issues-url]. Verze macOS, arm64 nebo x64, a log z `~/Library/Application Support/czek-ai/logs/`.
 
-## Ze zdrojáků (Windows)
+### Ze zdrojů
 
-Potřebuješ [Node.js](https://nodejs.org) 22+ a [Git](https://git-scm.com).
+Potřebuješ [Node.js](https://nodejs.org) 22 nebo novější a [Git](https://git-scm.com).
 
-```bash
+```sh
 git clone https://github.com/LukasVitek67/czek-ai-alpha.git
 cd czek-ai-alpha
 npm ci
-npm start              # spustí appku ze zdrojáků
-npm run dist           # sestaví přenosné czek-ai.exe do dist/
-npm run dist:setup     # instalátor bez práv správce
+npm start
 ```
 
-Při prvním spuštění si appka stáhne OpenCode, Git Bash a OmniRoute (několik minut, OmniRoute má ~2,6 GB). Pro celou
-třídu jde připravit jedno stažení: `czek-ai.exe --priprav-tridu` (viz `share/PRECTI.txt`).
+Sestavení:
+
+```sh
+npm run dist:setup   # Windows, instalátor
+npm run dist         # Windows, portable exe
+npm run dist:linux   # AppImage, tar.gz, deb
+npm run dist:mac     # DMG a zip, jen na Macu
+```
+
+### Složka pro třídu
+
+Třicet studentů na jedné síti by jinak stáhlo OmniRoute každý zvlášť. Učitel jednou připraví sdílenou složku a studenti jedou z ní, i bez internetu.
+
+```sh
+czek-ai --priprav-tridu
+```
+
+Na Windows je vedle exe soubor `share/Pripravit-tridu.cmd`. Hotová složka `czek-ai-cache` má kolem 3 GB. Studenti spouští exe nebo setup položený vedle ní. Podrobnosti jsou v [share/PRECTI.txt](share/PRECTI.txt).
+
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
+
+## Klíče
+
+Každý si zakládá vlastní free klíče. Služby bez klíče mají limit na IP a ve škole ho sdílí celá třída. Bez vlastních klíčů agent skoro hned narazí.
+
+Při prvním startu se otevře Průvodce klíči. Stejné okno je v menu czek-ai. Provede tě účty NVIDIA, OpenRouter, Gemini, Z.ai, GitHub, Mistral a OpenCode Zen. Každý klíč hned ověří. Na konci je tlačítko Vyzkoušet, že appka funguje. Stačí tři klíče. Rozumná trojice je NVIDIA, OpenRouter a Z.ai. Gemini je až od 18 let. Mistral chce telefon.
+
+Klíč vlož bez slova Bearer, bez uvozovek a bez `NAZEV=`. Cizí klíč podle začátku průvodce uloží ke správné službě. Odkaz a e-mail odmítne.
+
+Klíče zůstávají šifrovaně na tvém počítači. Do repozitáře, issue, screenshotu ani chatu nepatří. Když klíč unikne, zruš ho u poskytovatele a založ nový. Smazání commitu nestačí.
+
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
+
+## Použití
+
+1. Vyber složku projektu. Jeden projekt, jedna složka.
+2. V nabídce modelů nech `auto/coding`. OmniRoute bere model, který zrovna odpovídá, a při limitu přepne.
+3. Zadávej menší, konkrétní úkol. Free modely jsou slabší než placené.
+
+Když dojdou limity, appka napíše českou hlášku a odkáže na průvodce.
+
+Delší popis funkcí je v [docs/TECHNICKY-PREHLED.md](docs/TECHNICKY-PREHLED.md). Čísla z měření jsou v [docs/SCORECARD.md](docs/SCORECARD.md).
+
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
+
+## Stav
+
+Čísla platí jen s důkazem v [docs/SCORECARD.md](docs/SCORECARD.md). Cíl je 10/10. Poslední přepsaná tabulka ve scorecardu je update 18 a pozdější měření, která skóre nezvedla, jsou pod ní.
+
+| Oblast                      | Skóre | Co drží bod dolů                                               |
+| --------------------------- | ----- | -------------------------------------------------------------- |
+| Agent dokončí úlohu         | 9/10  | dlouhá relace na Windows 37/38, na Linuxu 4 z 5 běhů bez chyby |
+| Rychlost                    | 9/10  | první start na Windows do plného výběru modelů 238 s           |
+| Spolehlivost nové instalace | 9/10  | chybí učebna, 30 studentů na jedné IP                          |
+| Mrtvé a visící modely       | 10/10 | hlídat i ve třídě                                              |
+| Aktuálnost modelů           | 8/10  | neměřené modely se pořád řadí podle názvu                      |
+| Nasazení pro třídu          | 7/10  | školní síť, antivir a 7 minut na OmniRoute                     |
+| Bez registrace              | 7/10  | průvodce se skutečným spolužákem od nuly                       |
+
+Windows je platforma, na kterou appka míří. Linux má sestavené balíčky a zkoušku na čistém Ubuntu. macOS je experiment.
+
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
+
+## Známé problémy
+
+- První start na čistém počítači trvá minuty. OmniRoute je velká.
+- Nabídka free modelů se u poskytovatelů mění. Měření se proto opakuje.
+- Část hlášek je jen česky.
+- Konzole OpenCode občas vypíše error i u kroku, který doběhl.
+- Windows exe a macOS DMG nejsou podepsané. Systém před spuštěním varuje.
+- Release 0.15.46 nemá linuxové balíčky. Linux zůstává na 0.15.44.
+- macOS není ověřený na skutečném Macu. Aktualizace výměnou souboru tam není.
+- Ve škole bez vlastních klíčů agent narazí na společný limit IP.
+
+Nové chyby piš do [issues][issues-url]. Šablona je [chyba](https://github.com/LukasVitek67/czek-ai-alpha/issues/new?template=chyba.md). Verze je v menu czek-ai, O aplikaci. Klíč do issue nepatří.
+
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
+
+## Co ještě chybí
+
+- [ ] Dlouhá relace bez chyby i na Windows a ve víc bězích
+- [ ] Rychlejší první start na Windows
+- [ ] Zkouška ve třídě, víc počítačů na jedné IP a průvodce od nuly
+- [ ] Skutečný školní počítač. SmartScreen, antivir, proxy
+- [ ] Menší balík OmniRoute
+- [ ] macOS puštěný na skutečném Macu
+- [ ] Pořadí neměřených modelů bez heuristiky podle názvu
+
+Celý seznam mezer je sloupec Co chybí do 10 ve [scorecardu](docs/SCORECARD.md). Nápady jsou v [issues][issues-url].
+
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
 
 ## Jak se zapojit
 
-Vylepšovat appku můžeš ty, já i učitel – klidně s pomocí AI asistenta. Jak na to, je v
-**[CONTRIBUTING.md](CONTRIBUTING.md)**; pravidla pro AI asistenty (Claude Code apod.) v [CLAUDE.md](CLAUDE.md).
+Opravit text, nahlásit pád, nebo appku zkusit na svém počítači, pomáhá stejně jako větší změna kódu. Postup, testy a kontrola klíčů před commitem jsou v [CONTRIBUTING.md](CONTRIBUTING.md). Pravidla pro AI asistenty jsou v [CLAUDE.md](CLAUDE.md).
 
-## Stav projektu
+1. Fork a větev, třeba `git checkout -b oprava-neco`.
+2. `npm ci`, úprava, testy, kterých se změna týká.
+3. Commit, push, pull request. Napiš, co a proč. Když tvrdíš zrychlení, přilož čísla před a po.
 
-- Poctivé hodnocení po oblastech s čísly z měření: [docs/SCORECARD.md](docs/SCORECARD.md).
-- Technický přehled všech funkcí: [docs/TECHNICKY-PREHLED.md](docs/TECHNICKY-PREHLED.md).
-- Ověřeno hlavně na Windows (cílová platforma). Linux: sestavené balíčky ověřené na čistém Ubuntu 26.04 (první start, instalace, okno agenta), skutečné používání zatím málo. macOS: experimentální sestavení ze zdrojáků, neověřeno na skutečném Macu.
+Za text, který napíše asistent, zodpovídáš ty.
 
-### Známé problémy alpha verze
+<a href="https://github.com/LukasVitek67/czek-ai-alpha/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=LukasVitek67/czek-ai-alpha" alt="Přispěvatelé czek-ai" />
+</a>
 
-- První start na čistém PC trvá minuty (instalace OmniRoute); další starty jsou rychlé.
-- Nabídka free modelů u poskytovatelů se mění; měření se proto pravidelně opakují.
-- Některé texty a hlášky jsou zatím jen česky.
-- Console často hlásí error, ale není to vždy pravda
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
 
 ## Licence
 
-MIT (viz [LICENSE](LICENSE)). Skills ve složce `skills/` mají vlastní licence. OpenCode a OmniRoute se stahují z jejich
-oficiálních zdrojů a mají svoje licence.
+[MIT](LICENSE). Copyright 2026 Lukáš Vítek a přispěvatelé czek-ai.
+
+Skills ve složce `skills/` mají vlastní licence. OpenCode a OmniRoute se stahují z jejich zdrojů a platí pro ně jejich licence.
+
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
+
+## Kontakt
+
+Lukáš Vítek, [github.com/LukasVitek67](https://github.com/LukasVitek67).
+
+Chyby a nápady patří do [issues][issues-url]. Repo je veřejné právě kvůli tomu.
+
+Projekt: [github.com/LukasVitek67/czek-ai-alpha](https://github.com/LukasVitek67/czek-ai-alpha)
+
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
+
+## Poděkování
+
+- [OpenCode](https://opencode.ai)
+- [OmniRoute](https://github.com/diegosouzapw/OmniRoute)
+- Třída, která appku zkouší a doplňuje
+
+<p align="right">(<a href="#readme-top">nahoru</a>)</p>
+
+[issues-url]: https://github.com/LukasVitek67/czek-ai-alpha/issues
+[release-url]: https://github.com/LukasVitek67/czek-ai-alpha/releases/latest
+[Electron]: https://img.shields.io/badge/Electron-47848F?style=for-the-badge&logo=electron&logoColor=white
+[Electron-url]: https://www.electronjs.org/
+[Node.js]: https://img.shields.io/badge/Node.js-339933?style=for-the-badge&logo=nodedotjs&logoColor=white
+[Node-url]: https://nodejs.org/
+[JavaScript]: https://img.shields.io/badge/JavaScript-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black
+[JavaScript-url]: https://developer.mozilla.org/docs/Web/JavaScript
