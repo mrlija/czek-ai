@@ -5,8 +5,8 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
 const { OmniRoute } = require('../src/omniroute');
+const { killTree } = require('../src/platform');
 
 (async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-omni-restart-'));
@@ -14,7 +14,8 @@ const { OmniRoute } = require('../src/omniroute');
   const eng = new OmniRoute({ dataDir: dir, onExit: () => { exits++; } });
   try {
     await eng.start();
-    execFileSync('taskkill', ['/pid', String(eng.proc.pid), '/T', '/F'], { stdio: 'ignore' }); // „cizí“ zabití
+    // „cizí“ zabití celého stromu (Windows taskkill /T, Unix signál skupině – OmniRoute běží detached)
+    killTree(eng.proc, process.platform, { signal: 'SIGKILL' });
     for (let i = 0; i < 40 && !exits; i++) await new Promise((r) => setTimeout(r, 250));
     assert.strictEqual(exits, 1, 'onExit po cizím zabití');
     assert.strictEqual(eng.ready, false);

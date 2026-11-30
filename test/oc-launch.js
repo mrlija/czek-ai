@@ -38,10 +38,15 @@ ps aux | grep -i furrybee`, `cd "${projSh}" && cp furry.js furry-copy.js`];
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       if (!(j.tools || []).length) { res.end(ch({ role: 'assistant', content: 'T' }, null) + ch({}, 'stop') + 'data: [DONE]\n\n'); return; }
       const done = j.messages.filter((m) => m.role === 'tool').length;
-      if (done < CMDS.length) {
-        const args = JSON.stringify({ command: CMDS[done], description: 'step ' + done });
-        res.end(ch({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_' + (++step), type: 'function', function: { name: 'bash', arguments: args } }] }, null) + ch({}, 'tool_calls') + 'data: [DONE]\n\n');
-      } else res.end(ch({ role: 'assistant', content: 'done' }, null) + ch({}, 'stop') + 'data: [DONE]\n\n');
+      const reply = () => {
+        if (done < CMDS.length) {
+          const args = JSON.stringify({ command: CMDS[done], description: 'step ' + done });
+          res.end(ch({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_' + (++step), type: 'function', function: { name: 'bash', arguments: args } }] }, null) + ch({}, 'tool_calls') + 'data: [DONE]\n\n');
+        } else res.end(ch({ role: 'assistant', content: 'done' }, null) + ch({}, 'stop') + 'data: [DONE]\n\n');
+      };
+      // Před cp guard ukončí appku z téže relace. Na Windows cp trvalo dlouho, na Unixu (macOS/Linux)
+      // je to otázka ms – model proto před kopírováním chvíli počká, aby test stihl změřit tep.
+      if (done === 1 || done === 4) setTimeout(reply, 4000); else reply();
     });
   });
   await new Promise((r) => up.listen(0, '127.0.0.1', r));

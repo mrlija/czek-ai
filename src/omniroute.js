@@ -468,6 +468,16 @@ class OmniRoute {
     if (!p) return;
     // serve spouští další node (server-ws.mjs) – zabít celý strom, jinak zůstane viset
     killTree(p);
+    // OmniRoute má vlastní graceful shutdown (čeká na rozpracované dotazy, flushuje DB) a na SIGTERM
+    // reaguje až za několik sekund. killTree() jen signál odešle a hned se vrátí – volající pak často
+    // maže celý dataDir (testy, přeinstalace) a server-ws.mjs mu do něj ještě zapíše → ENOTEMPTY.
+    // Nechat krátkou milost na flush a pak dorazit celou skupinu, aby stop() znamenalo „už neběží“.
+    if (process.platform !== 'win32' && p.pid) {
+      const nap = (ms) => { try { spawnSync('sleep', [String(ms / 1000)], { stdio: 'ignore' }); } catch {} };
+      nap(300);
+      try { process.kill(-p.pid, 'SIGKILL'); } catch {} // skupina už může být pryč
+      nap(100);
+    }
   }
 
   /**

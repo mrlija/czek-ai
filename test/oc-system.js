@@ -59,10 +59,16 @@ const { findOpencode, serveEnv } = require('../src/opencodeServer');
     }
   };
 
+  // Fixture je windowsová, ale znění promptu se řídí skutečnou platformou (src/opencode.js systemContext)
+  const isWin = process.platform === 'win32';
+  const isMac = process.platform === 'darwin';
+  const shellTip = isWin ? 'Git Bash' : `bash (${info.shell}; ${isMac ? 'macOS' : 'Linux'})`;
+  const account = `${isWin ? 'Windows' : isMac ? 'macOS' : 'Linux'} account "tester"`;
+
   try {
     const on = await ask(info);
     assert.ok(fs.existsSync(oc.SYSTEM_FILE()), 'czek-system.md written');
-    for (const s of ['# This computer and its user', 'Windows 11 Home', 'Git Bash', 'There is no `ls` or `list` tool', 'Windows account "tester"', 'Documents C:\\Users\\tester\\Documents', 'cs-CZ', 'node, git, cargo']) {
+    for (const s of ['# This computer and its user', 'Windows 11 Home', shellTip, 'There is no `ls` or `list` tool', account, 'Documents C:\\Users\\tester\\Documents', 'cs-CZ', 'node, git, cargo']) {
       assert.ok(on.includes(s), 'system prompt contains: ' + s);
     }
     const off = await ask(null);
