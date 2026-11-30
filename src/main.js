@@ -59,6 +59,7 @@ let fullLog = null;
 // Okno OpenCode má vlastní relaci: úprava načítání (protocol.handle) se tak týká jen jeho, ne ostatních oken.
 const OC_PARTITION = 'persist:opencode';
 const tiers = require('./tiers');
+const { WIN, MAC, nodeIn } = require('./platform');
 const { Usage } = require('./usage');
 const skills = require('./skills');
 const { OmniRoute, find: findOmni, findNode, setLocal: setOmniLocal, isTestRow } = require('./omniroute');
@@ -197,6 +198,7 @@ let legacyKeyCache;
 function legacyMasterKey() {
   if (legacyKeyCache !== undefined) return legacyKeyCache;
   legacyKeyCache = null;
+  if (!WIN) return null; // starý klíč byl v DPAPI Windows; macOS/Linux ho nikdy neměly
   try {
     const lsFile = path.join(app.getPath('appData'), 'Zdarma', 'Local State');
     if (!fs.existsSync(lsFile)) return null;
@@ -1724,6 +1726,8 @@ let devPending = null;
 const devArgs = () => process.argv.slice(1).filter((a) => a !== '--dev-updated');
 ipcMain.handle('app:update', () => {
   if (DEV_DIR) return devPending ? { dev: true, current: devPending.head, version: devPending.up, subject: devPending.subject.slice(0, 80) } : null;
+  // macOS/Linux: aktualizace přes DMG/balíček, ne výměnou .exe (upgrade.js je Windows-only).
+  if (!WIN) return null;
   // nainstalovaná verze (instalátor czek-ai-X.Y.Z-setup.exe) se aktualizuje novým instalátorem, ne výměnou exe
   if (app.isPackaged && !process.env.PORTABLE_EXECUTABLE_FILE) return null;
   const nb = upgrade.newerBuild(DESKTOP_DIR(), VERSION);
@@ -1738,6 +1742,7 @@ ipcMain.handle('app:upgrade', (e) => {
     setTimeout(() => app.quit(), 300);
     return true;
   }
+  if (!WIN) return false; // na macOS/Linux se .app/.balíček nemění cmd skriptem
   const nb = upgrade.newerBuild(DESKTOP_DIR(), VERSION);
   // spuštěná přenosná exe (electron-builder portable); nová jde vždy na czek-ai.exe (viz upgradeTarget)
   const { to: target, old } = upgrade.upgradeTarget(process.env.PORTABLE_EXECUTABLE_FILE);
@@ -2597,7 +2602,7 @@ function setLocalToolDirs() {
   try {
     const want = JSON.parse(fs.readFileSync(path.join(OMNI_LOCAL_DIR(), 'czek-install.json'), 'utf8')).node;
     const nd = !process.env.ZDARMA_IGNORE_SYSTEM_NODE && findNode();
-    if (nd && nodeMajor(nd.version) !== nodeMajor(want) && fs.existsSync(path.join(NODE_LOCAL_DIR(), 'node.exe'))) {
+    if (nd && nodeMajor(nd.version) !== nodeMajor(want) && fs.existsSync(nodeIn(NODE_LOCAL_DIR()))) {
       logLine('[install] OmniRoute je pro Node', want, ', systémový je', nd.version, '→ přenosný');
       process.env.ZDARMA_IGNORE_SYSTEM_NODE = '1';
     }
@@ -2605,7 +2610,12 @@ function setLocalToolDirs() {
 }
 const nodeMajor = (v) => Number(String(v || '').replace(/^v/, '').split('.')[0]) || 0;
 // Složka exe: u přenosné verze ta, kde leží czek-ai.exe (ne rozbalená kopie v %TEMP%).
-const CLASS_DIR = () => path.join(path.dirname(process.env.PORTABLE_EXECUTABLE_FILE || process.execPath), 'czek-ai-cache');
+// Na macOS je process.execPath uvnitř czek-ai.app/Contents/MacOS → složka pro třídu je vedle .app.
+const CLASS_DIR = () => {
+  const exe = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+  const dir = MAC ? path.resolve(path.dirname(exe), '..', '..', '..') : path.dirname(exe);
+  return path.join(dir, 'czek-ai-cache');
+};
 // Nainstalovaná verze: instalátor zapsal svou složku (build/installer.nsh, UTF-16LE) → czek-ai-cache vedle setup.exe.
 function setupClassDir() {
   try {
@@ -2884,7 +2894,7 @@ app.whenReady().then(async () => {
       const logs = path.join(app.getPath('userData'), 'logs');
       try { fs.mkdirSync(logs, { recursive: true }); } catch {}
       const r = await devUpdate.startup(DEV_DIR, { log: logLine,
-        helper: process.platform === 'win32' ? { pid: process.pid, exe: process.execPath, args: devArgs(), log: path.join(logs, 'dev-update.log') } : null });
+        helper: { pid: process.pid, exe: process.execPath, args: devArgs(), log: path.join(logs, 'dev-update.log') } });
       if (r === 'relaunch') { app.relaunch({ args: [...devArgs(), '--dev-updated'] }); app.exit(0); return; }
       if (r === 'helper') { app.exit(0); return; }
     }

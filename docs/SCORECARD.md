@@ -151,3 +151,10 @@ Pravidla:
   29/29, dlouhá relace 37/38 (`docs/research/2026-11-26-windows-vm/`). **Jádro zůstává 9**: Windows už je doložený, ale
   dlouhá relace na Windows měla 1 chybu z 38 a jeden běh ukončily vyčerpané kvóty. **Nasazení 7 zůstává**: VM je čistý
   Windows, ne školní síť (proxy, 30 PC na jedné IP). Týdenní přeměření poprvé bez dozoru (systemd) prošlo celé.
+- **Update (29. 11., Linux Claude): macOS port (první průřez, bez měření).** Přidán build cíl `dist:mac` (DMG/zip,
+  arm64+x64), přenosný Node a OpenCode pro darwin s připnutými součty, sdílená platformní vrstva (`src/platform.js`:
+  cesty, globální npm, `file://` URL, ukončení celého stromu procesů), POSIX větev czek-guardu a pomocníka dev update,
+  oprava cesty VS Code mostu a textů agenta. Testy `macos-platform`, `guard-launch-posix`, rozšířený `dev-update`
+  prošly na Linuxu; Windows větev guardu a ostatní rychlé testy beze změny. **Skóre beze změny:** nic z toho nebylo
+  spuštěno na skutečném Macu (build DMG, Gatekeeper, Keychain, spawning Node z .app), takže macOS zůstává
+  experimentální – viz README.

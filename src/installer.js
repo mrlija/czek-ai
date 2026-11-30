@@ -1,6 +1,6 @@
 'use strict';
 // Automatická instalace OpenCode, když na počítači chybí (učitel, spolužáci, čistý PC).
-// Bere OFICIÁLNÍ binárku z registru npm (balíček opencode-windows-x64, ten samý, který stáhne
+// Bere OFICIÁLNÍ binárku z registru npm (balíček opencode-<platforma>-<arch>, ten samý, který stáhne
 // `npm i -g opencode-ai`), ověří ji kontrolním součtem z registru (sha512) a uloží do dat czek-ai.
 // Node.js ani npm k tomu nejsou potřeba. Verze je připnutá na tu, se kterou jsou otestované guard a pluginy.
 const fs = require('fs');
@@ -8,6 +8,7 @@ const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
 const { spawnSync } = require('child_process');
+const { nodeIn, spawnDetached, killTree } = require('./platform');
 
 const OC_VERSION = '1.19.5';
 const REGISTRY = () => (process.env.ZDARMA_NPM_REGISTRY || 'https://registry.npmjs.org').replace(/\/+$/, '');
@@ -15,6 +16,9 @@ const REGISTRY = () => (process.env.ZDARMA_NPM_REGISTRY || 'https://registry.npm
 const OC_INTEGRITY = {
   'opencode-windows-x64@1.19.5': 'sha512-xCVbrA8A/qQTAdBIKyhK5tx3/mcq18yF82Mi8phry0MJb2631nnnpxF9m6FFfWAVHyer4qFGrO7hbWXesHQ1Gg==',
   'opencode-windows-x64-baseline@1.19.5': 'sha512-yRHN+TsfLjfLmdQVAVWqTGfGP1yq8YtUFy9Jw33XhlPIp77slBdCJrj2PC4amuEl6BJtaIQDhDFbpJ8+a5z7Qw==',
+  // macOS (registr npm 29. 11.): Apple Silicon i Intel; baseline varianta pro Mac neexistuje.
+  'opencode-darwin-arm64@1.19.5': 'sha512-0MbSbKkmwVHtgP31GJyyECe6QVy4T7W4Wp7s2TsmXHTPPyf01ne3dWSX97X9dkNK28Lc6kt+zMPQUP/9GgDLZg==',
+  'opencode-darwin-x64@1.19.5': 'sha512-+DO7IMPTCrX12UJXnL4pL3ckcwR6BR6f6tA9QIlVQ5nZx66T5U7FRMJT4n5rsOnJxLM/pZ2vfX1G8vrnvXO8FA==',
 };
 const ocTarball = (pkg, ver) => `${REGISTRY()}/${pkg}/-/${pkg}-${ver}.tgz`;
 
@@ -133,7 +137,9 @@ async function installOpencode(o) {
   const exeName = process.platform === 'win32' ? 'opencode.exe' : 'opencode';
   const plat = { win32: 'windows', darwin: 'darwin', linux: 'linux' }[process.platform] || process.platform;
   const base = `opencode-${plat}-${process.arch}`;
-  const order = supportsAvx2() ? [base, `${base}-baseline`] : [`${base}-baseline`, base];
+  // Baseline (bez AVX2) existuje jen pro Windows/Linux x64; macOS má jen běžnou variantu.
+  const withBaseline = ['win32', 'linux'].includes(process.platform) && process.arch === 'x64';
+  const order = withBaseline ? (supportsAvx2() ? [base, `${base}-baseline`] : [`${base}-baseline`, base]) : [base];
   const progress = o.onProgress || (() => {});
   fs.mkdirSync(o.dir, { recursive: true });
   const target = path.join(o.dir, exeName);
@@ -186,7 +192,25 @@ const NODE = {
   // Linux x64 (25. 11.): stejná verze, součet z https://nodejs.org/dist/v24.22.1/SHASUMS256.txt
   linuxSha256: '6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6',
   linuxUrl: () => `https://nodejs.org/dist/v${NODE.version}/node-v${NODE.version}-linux-x64.tar.xz`,
+  // macOS (29. 11.): součty z https://nodejs.org/dist/v24.22.1/SHASUMS256.txt
+  darwinSha256: (arch = process.arch) => (arch === 'arm64'
+    ? '654ba79de6155647e22321932b45f2a1ccb705976cc337c9b8e278beb085a628'
+    : '65e450f90a6eaacd5000f611861c4ce65fadc87f813795dc4ed0c0e5f2fca2d4'),
+  darwinUrl: (arch = process.arch) => `https://nodejs.org/dist/v${NODE.version}/node-v${NODE.version}-darwin-${arch}.tar.xz`,
 };
+/** Soubor Node.js pro složku pro třídu (installNode i prepareClassCache musí brát stejný). */
+function nodeArtifact() {
+  if (process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)) {
+    return { url: NODE.darwinUrl(), sha: NODE.darwinSha256() };
+  }
+  if (process.platform === 'linux' && process.arch === 'x64') {
+    return { url: NODE.linuxUrl(), sha: NODE.linuxSha256 };
+  }
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    return { url: NODE.url(), sha: NODE.sha256 };
+  }
+  return null;
+}
 /** npm-cli.js k danému Node: přenosný Windows (node.exe + node_modules/npm vedle) i Linux (bin/node + lib/node_modules/npm). */
 function npmCliFor(node) {
   const dirs = [path.dirname(node)];
@@ -227,11 +251,17 @@ async function fetchVerified(what, url, sha256, progress, signal) {
   return buf;
 }
 
-/** Přenosný Node.js do dir (dir/node.exe + npm). Bez instalace, bez admina, nic v PATH. */
+/** Přenosný Node.js do dir (Win: dir/node.exe, Unix: dir/bin/node). Bez instalace, bez admina, nic v PATH. */
 async function installNode(o) {
   const progress = o.onProgress || (() => {});
-  if (process.platform === 'linux' && process.arch === 'x64') return installNodeLinux(o, progress);
-  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('přenosný Node.js jen pro Windows a Linux x64');
+  const unix = process.platform === 'darwin' || process.platform === 'linux';
+  if (unix) {
+    const a = nodeArtifact();
+    if (!a) throw new Error(`přenosný Node.js pro ${process.platform}/${process.arch} není připravený`);
+    const inner = new URL(a.url).pathname.split('/').pop().replace(/\.tar\.xz$/, '');
+    return installNodeUnix(o, progress, a.url, a.sha, inner);
+  }
+  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('přenosný Node.js jen pro Windows, macOS a Linux');
   const buf = await fetchVerified('Node.js', NODE.url(), NODE.sha256, progress, o.signal);
   progress({ phase: 'extract', what: 'Node.js' });
   const part = o.dir + '.part';
@@ -252,9 +282,9 @@ async function installNode(o) {
   return path.join(o.dir, 'node.exe');
 }
 
-/** Přenosný Node.js pro Linux x64 do dir (dir/bin/node + dir/lib/node_modules/npm). Bez sudo, nic v PATH. */
-async function installNodeLinux(o, progress) {
-  const buf = await fetchVerified('Node.js', NODE.linuxUrl(), NODE.linuxSha256, progress, o.signal);
+/** Přenosný Node.js pro Unix (macOS i Linux) do dir (dir/bin/node + dir/lib/node_modules/npm). Bez sudo. */
+async function installNodeUnix(o, progress, url, sha256, innerName) {
+  const buf = await fetchVerified('Node.js', url, sha256, progress, o.signal);
   progress({ phase: 'extract', what: 'Node.js' });
   const part = o.dir + '.part';
   rmrf(part);
@@ -264,13 +294,13 @@ async function installNodeLinux(o, progress) {
   const r = spawnSync('tar', ['-xJf', tarball, '-C', part], { encoding: 'utf8', timeout: 300000 });
   if (r.status !== 0) throw new Error('rozbalení Node.js selhalo: ' + String(r.stderr || r.error || '').slice(0, 300));
   fs.unlinkSync(tarball);
-  const inner = path.join(part, `node-v${NODE.version}-linux-x64`);
-  const v = spawnSync(path.join(inner, 'bin', 'node'), ['--version'], { encoding: 'utf8', timeout: 30000 }).stdout?.trim();
+  const inner = path.join(part, innerName);
+  const v = spawnSync(nodeIn(inner), ['--version'], { encoding: 'utf8', timeout: 30000 }).stdout?.trim();
   if (v !== 'v' + NODE.version) throw new Error('přenosný Node.js se nespustil');
   rmrf(o.dir);
   await renameRetry(inner, o.dir);
   rmrf(part);
-  return path.join(o.dir, 'bin', 'node');
+  return nodeIn(o.dir);
 }
 
 /** Přenosný Git for Windows do dir (dir/bin/bash.exe = Git Bash pro nástroj bash v OpenCode). */
@@ -353,7 +383,7 @@ async function installOmniroute(o) {
   const freeBytes = () => { try { const st = fs.statfsSync(part); return st.bavail * st.bsize; } catch { return null; } };
   let free0 = null;
   const code = await new Promise((res) => {
-    const c = require('child_process').spawn(node, args, { cwd: part, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const c = require('child_process').spawn(node, args, { cwd: part, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: spawnDetached() });
     const line = (d) => String(d).split(/\r?\n/).filter(Boolean).forEach((l) => {
       if (/^npm http (fetch \w+ \d+|cache) \S*\.tgz\b/.test(l)) { prog.tgz++; return; }
       if (/^npm http /.test(l)) { prog.meta++; return; }
@@ -375,15 +405,10 @@ async function installOmniroute(o) {
       }
       o.onProgress?.({ ...prog });
     }, 1000);
-    // celý strom (npm pouští instalační skripty jako podprocesy, c.kill() by je na Windows nechal běžet)
-    const killTree = () => {
-      try {
-        if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-        else c.kill();
-      } catch {}
-    };
-    const kill = setTimeout(killTree, 40 * 60000);
-    o.signal?.addEventListener('abort', killTree);
+    // celý strom (npm pouští instalační skripty jako podprocesy, c.kill() by je nechal běžet)
+    const kill = setTimeout(() => killTree(c), 40 * 60000);
+    const onAbort = () => killTree(c);
+    o.signal?.addEventListener('abort', onAbort);
     c.on('exit', (cd) => { clearInterval(tick); clearTimeout(kill); res(cd); });
     c.on('error', (e) => { clearInterval(tick); clearTimeout(kill); o.onLine?.(String(e)); res(-1); });
   });
@@ -439,8 +464,11 @@ async function prepareClassCache(o) {
     fs.writeFileSync(f + '.part', buf);
     await renameRetry(f + '.part', f);
   };
-  await save('Node.js', NODE.url(), (b) => sha256hex(b) === NODE.sha256);
-  await save('Git', GIT.url(), (b) => sha256hex(b) === GIT.sha256);
+  const node = nodeArtifact();
+  if (!node) throw new Error(`složka pro třídu: přenosný Node.js pro ${process.platform}/${process.arch} není připravený`);
+  await save('Node.js', node.url, (b) => sha256hex(b) === node.sha);
+  // Git je potřeba jen na Windows (Unix má git ze systému/Xcode CLT).
+  if (process.platform === 'win32') await save('Git', GIT.url(), (b) => sha256hex(b) === GIT.sha256);
   for (const [k, want] of Object.entries(OC_INTEGRITY)) {
     const [pkg, ver] = k.split('@');
     await save(pkg, ocTarball(pkg, ver), (b) => `sha512-${sha512b64(b)}` === want);
@@ -454,7 +482,7 @@ async function prepareClassCache(o) {
     // Instalace připnutým přenosným Node (ze složky files/): nativní moduly OmniRoute (better-sqlite3) jsou vázané na
     // hlavní verzi Node, kterou pak studenti spustí rozbalený archiv (main.js: czek-install.json).
     let node = o.node;
-    if (process.platform === 'win32' && process.arch === 'x64') {
+    if (process.platform !== 'linux') {
       const prev = CLASS;
       CLASS = o.dir;
       try { node = await installNode({ dir: path.join(tmpRoot, 'node') }); } finally { CLASS = prev; }
@@ -478,7 +506,7 @@ async function prepareClassCache(o) {
       o.onLine?.(`[třída] archiv OmniRoute za ${Math.round((Date.now() - t0) / 1000)} s`);
     } else { rmrf(tarFile + '.part'); o.onLine?.(`[třída] archiv OmniRoute se nepovedl (tar kód ${code}), zůstává cache npm`); }
   } finally { rmrf(tmpRoot); }
-  fs.writeFileSync(path.join(o.dir, 'manifest.json'), JSON.stringify({ czekai: 1, omniroute: OMNI_VERSION, opencode: OC_VERSION, node: NODE.version, git: GIT.version, omniTar: tarOk ? 'omniroute-app.tar' : null, created: new Date().toISOString() }, null, 2));
+  fs.writeFileSync(path.join(o.dir, 'manifest.json'), JSON.stringify({ czekai: 1, omniroute: OMNI_VERSION, opencode: OC_VERSION, node: NODE.version, platform: process.platform, arch: process.arch, git: process.platform === 'win32' ? GIT.version : null, omniTar: tarOk ? 'omniroute-app.tar' : null, created: new Date().toISOString() }, null, 2));
   return o.dir;
 }
 

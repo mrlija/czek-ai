@@ -1,6 +1,7 @@
 node_modules/
 dist/
 dist-test/
+.DS_Store
 # sestavené exe pro sdílení (92 MB) – stavět lokálně, do gitu nepatří
 share/czek-ai/
 *.exe

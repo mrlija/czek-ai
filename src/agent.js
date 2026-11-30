@@ -9,8 +9,7 @@ const tiers = require('./tiers');
 const horde = require('./horde');
 const { streamChat, ProviderError } = require('./llm');
 const { TOOL_DEFS, executeTool, resolvePath, isInside } = require('./tools');
-
-const IS_WIN = process.platform === 'win32';
+const { shellLabel } = require('./platform');
 
 // ---------------------------------------------------------------- modely
 
@@ -236,7 +235,7 @@ function projectInstructions(cwd) {
 }
 
 function systemPrompt({ cwd, model, textMode, unfiltered }) {
-  const shell = IS_WIN ? 'Windows PowerShell 5.1 (powershell.exe). Používej PowerShell syntaxi: `;` místo `&&`, Get-ChildItem, Select-String…' : 'bash';
+  const shell = shellLabel();
   let top = '';
   try {
     top = fs.readdirSync(cwd, { withFileTypes: true }).filter((e) => !e.name.startsWith('.') || e.name === '.github').slice(0, 60)

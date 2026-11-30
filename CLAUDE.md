@@ -106,6 +106,8 @@ PLUG=1 WIZ=1 node test/app-splash.js                  # čistý PC bez klíčů:
 OFFLINE_MS=25000 OMNI_ROOT=<…/node_modules/omniroute> node test/app-splash.js  # první start bez internetu: česká hláška v úvodním okně, opakování, OpenCode se stáhne po návratu sítě
 OPENCODE_BIN=<opencode> WIZ_REAL=1 node test/app-wizard.js  # CELÁ appka (Linux i Windows): průvodce se otevře sám, falešný klíč → 403, skutečný NVIDIA → funguje, zkouška appky přes záložní proxy, Hotovo → wizardDone
 node test/tiers.js && node test/i18n.js
+node test/macos-platform.js                               # platformní vrstva pro macOS (cesty, npm, ukončení procesů, balíčky)
+node test/guard-launch-posix.mjs                          # macOS/Linux větev guardu: appka bez .exe, ukončení přes pgrep
 ```
 
 Build selže s EBUSY na `default_app.asar`, když běží Bionic (LM Studio) – uživatel ho musí zavřít.

@@ -50,6 +50,22 @@ Z [Releases](https://github.com/LukasVitek67/czek-ai-alpha/releases) (nejnověj�
 
 První start si sám stáhne Node.js, OpenCode a OmniRoute do tvého profilu (bez sudo, ~2–3 min). Bash a git bere ze systému.
 
+## macOS (experimentální, od 0.15.46)
+
+Zdrojáky už obsahují mac verzi, ale **není ověřená na skutečném Macu** – prosím nahlás [Issue](../../issues) s tím, co se stalo (verze macOS, architektura, log z `~/Library/Application Support/czek-ai/logs/`).
+
+Sestavení (musí běžet na Macu, `dmg` z Linuxu/Windows electron-builder neumí):
+
+```bash
+npm ci
+npm start          # appka ze zdrojáků
+npm run dist:mac   # dist/czek-ai-<verze>-mac-arm64.dmg a -mac-x64.dmg (+ .zip)
+```
+
+DMG je **nepodepsaný**: *Otevřít s použitím Finderu → pravý tlačítkem → Otevřít* (nebo v Quantine *Přesto otevřít*). První start si do `~/Library/Application Support/czek-ai` sám stáhne Node.js a OmniRoute; Git bere ze systému (`xcode-select --install`, když chybí). Aktualizace výměnou souboru, Windows instalátor a nástroj `look` (snímek okna) na Macu nejsou – aktualizuj novým DMG.
+
+Složka pro třídu: `czek-ai --priprav-tridu` připraví balík s Node.js pro příslušnou architekturu; studenti ho najdou vedle `czek-ai.app`, nebo přes proměnnou `ZDARMA_CLASS_CACHE`.
+
 ## Ze zdrojáků (Windows)
 
 Potřebuješ [Node.js](https://nodejs.org) 22+ a [Git](https://git-scm.com).
@@ -75,7 +91,7 @@ Vylepšovat appku můžeš ty, já i učitel – klidně s pomocí AI asistenta.
 
 - Poctivé hodnocení po oblastech s čísly z měření: [docs/SCORECARD.md](docs/SCORECARD.md).
 - Technický přehled všech funkcí: [docs/TECHNICKY-PREHLED.md](docs/TECHNICKY-PREHLED.md).
-- Ověřeno hlavně na Windows (cílová platforma). Linux: sestavené balíčky ověřené na čistém Ubuntu 26.04 (první start, instalace, okno agenta), skutečné používání zatím málo. Mac neověřen.
+- Ověřeno hlavně na Windows (cílová platforma). Linux: sestavené balíčky ověřené na čistém Ubuntu 26.04 (první start, instalace, okno agenta), skutečné používání zatím málo. macOS: experimentální sestavení ze zdrojáků, neověřeno na skutečném Macu.
 
 ### Známé problémy alpha verze
 

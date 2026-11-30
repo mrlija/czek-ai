@@ -1,11 +1,12 @@
 'use strict';
 // Spouští `opencode serve` na pozadí (bez konzolového okna). Server zároveň servíruje
 // grafické rozhraní OpenCode, které Zdarma zobrazí ve vlastním okně.
-const { spawn, execFileSync } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const { npmGlobalRoots, spawnDetached, killTree } = require('./platform');
 
 const IS_WIN = process.platform === 'win32';
 const EXE = IS_WIN ? 'opencode.exe' : 'opencode';
@@ -19,7 +20,7 @@ const setLocalGitDir = (d) => { localGitDir = d; };
 function findOpencode() {
   const cands = [
     process.env.OPENCODE_BIN,
-    IS_WIN && process.env.APPDATA && path.join(process.env.APPDATA, 'npm', 'node_modules', 'opencode-ai', 'bin', EXE),
+    ...npmGlobalRoots().map((r) => path.join(r, 'opencode-ai', 'bin', EXE)), // %APPDATA%\npm (Win), npm root -g (mac/Linux)
     path.join(os.homedir(), '.opencode', 'bin', EXE), // oficiální instalační skript
     ...String(process.env.PATH || '').split(path.delimiter).map((d) => d && path.join(d, EXE)),
     localDir && path.join(localDir, EXE), // vlastní instalace czek-ai (jen když jiná není)
@@ -96,6 +97,7 @@ class OpencodeServer {
     this.log = [];
     const child = spawn(bin, ['serve', '--port', String(port), '--hostname', '127.0.0.1', ...(this.extraArgs || [])], {
       cwd: fs.existsSync(cwd) ? cwd : os.homedir(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: serveEnv(),
+      detached: spawnDetached(),
     });
     const keep = (d) => { this.log.push(String(d)); if (this.log.length > 200) this.log.shift(); try { this.onOutput?.(d); } catch {} };
     child.stdout.on('data', keep);
@@ -118,10 +120,7 @@ class OpencodeServer {
     this.child = null;
     this.port = null;
     if (!c || c.exitCode != null) return;
-    try {
-      if (IS_WIN) execFileSync('taskkill', ['/pid', String(c.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      else c.kill();
-    } catch {}
+    killTree(c);
   }
 
   async restart() {

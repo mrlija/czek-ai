@@ -6,7 +6,7 @@ chybu nebo zkusit appku na svém PC pomáhá úplně stejně.
 ## Nahlášení chyby nebo nápadu
 
 Založ [Issue](../../issues): co jsi dělal, co se stalo, co jsi čekal, verze appky (menu czek-ai → O aplikaci) a
-Windows/Linux. **Nikdy nevkládej klíče** – ani do screenshotu nebo logu (logy appky klíče maskují, ale zkontroluj to).
+Windows/Linux/macOS. **Nikdy nevkládej klíče** – ani do screenshotu nebo logu (logy appky klíče maskují, ale zkontroluj to).
 
 ## Změna kódu
 

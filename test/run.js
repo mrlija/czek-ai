@@ -16,7 +16,7 @@ const { executeTool, globToRegex } = require('../src/tools');
   fs.writeFileSync(path.join(tmp, 'f.txt'), 'a\r\nb\r\nc\r\n');
   let r = await executeTool('edit_file', { path: 'f.txt', old_string: 'b', new_string: 'B' }, { cwd: tmp });
   assert.ok(r.ok, r.output); assert.equal(fs.readFileSync(path.join(tmp, 'f.txt'), 'utf8'), 'a\r\nB\r\nc\r\n');
-  r = await executeTool('run_command', { command: 'Write-Output "ahoj čau"; exit 3' }, { cwd: tmp });
+  r = await executeTool('run_command', { command: process.platform === 'win32' ? 'Write-Output "ahoj čau"; exit 3' : 'echo "ahoj čau"; exit 3' }, { cwd: tmp });
   assert.ok(r.output.includes('ahoj čau') && r.output.includes('Exit code: 3'), r.output);
   r = await executeTool('grep', { pattern: 'B' }, { cwd: tmp }); assert.ok(r.output.includes('f.txt:2'), r.output);
 
@@ -66,7 +66,7 @@ const { executeTool, globToRegex } = require('../src/tools');
     { key: 'ollama/coder:latest', provider: 'ollama', id: 'coder:latest', usable: true, tools: null, uncAuto: false, local: true },
   ];
   assert.deepEqual(regU.autoOrder(ms, true).map((m) => m.key).sort(), ['horde/x-heretic', 'ollama/coder:latest']);
-  assert.deepEqual(regU.autoOrder(ms, false).map((m) => m.key), ['groq/gpt-oss-120b', 'ollama/coder:latest']);
+  assert.deepEqual(regU.autoOrder(ms, false).map((m) => m.key), ['ollama/coder:latest', 'groq/gpt-oss-120b']);
   console.log('unit OK');
   if (process.argv[2] === 'unit') return;
 

@@ -6,13 +6,19 @@ const path = require('path');
 
 const SKILLS_DIR = path.join(__dirname, '..', 'skills');
 
+const OS_LINE = process.platform === 'win32'
+  ? "the user's Windows PC (Git Bash, Node.js, Git available)"
+  : process.platform === 'darwin'
+    ? "the user's Mac (bash, Node.js, Git from Xcode Command Line Tools available)"
+    : "the user's Linux PC (bash, Node.js, Git available)";
+
 /** p = { name, goal, skills: [], extra? } */
 const planPrompt = (p) => `You are writing the operating playbook that an AI coding agent will follow in every response of a chat dedicated to one kind of work.
 
 Kind of work: ${p.name}
 Goal: ${p.goal}
 
-The agent works inside a code editor on the user's Windows PC (Git Bash, Node.js, Git available) with these tools: read, edit, write, bash, glob, grep, task (sub-agents) and skill (loads a skill = expert instructions). There is no task-list tool. The user's request arrives in the chat (plus any files the user names). ${p.skills.length ? `The following skills are loaded automatically at the start of this chat, so refer to them by their exact names where they help: ${p.skills.join(', ')}.` : 'No skills are preloaded for this chat.'}
+The agent works inside a code editor on ${OS_LINE} with these tools: read, edit, write, bash, glob, grep, task (sub-agents) and skill (loads a skill = expert instructions). There is no task-list tool. The user's request arrives in the chat (plus any files the user names). ${p.skills.length ? `The following skills are loaded automatically at the start of this chat, so refer to them by their exact names where they help: ${p.skills.join(', ')}.` : 'No skills are preloaded for this chat.'}
 
 What a skill is: a Markdown document with expert instructions that the agent reads with the skill tool and then follows. A skill is NOT an npm package, CSS file, library or shell command: never install, import or run a skill, and a skill never generates files, reviews code or reports results by itself - the agent does the work following its guidance.
 

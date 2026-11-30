@@ -13,7 +13,8 @@
     "dist:setup": "electron-builder --win nsis --x64",
     "desktop": "node tools/to-desktop.js",
     "dist:desktop": "npm run dist && npm run desktop",
-    "dist:linux": "electron-builder --linux AppImage tar.gz deb --x64"
+    "dist:linux": "electron-builder --linux AppImage tar.gz deb --x64",
+    "dist:mac": "electron-builder --mac dmg zip --arm64 --x64"
   },
   "dependencies": {
     "marked": "^15.0.12"
@@ -49,6 +50,16 @@
       ],
       "icon": "build/icon.png",
       "artifactName": "czek-ai-${version}-portable.${ext}"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "build/icon-mac.png",
+      "category": "public.app-category.developer-tools",
+      "artifactName": "czek-ai-${version}-mac-${arch}.${ext}",
+      "identity": null
     },
     "linux": {
       "target": [

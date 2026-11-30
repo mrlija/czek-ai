@@ -22,6 +22,7 @@ const LONG = [
   /\bnpx\s+(?:--yes\s+|-y\s+)?(?:vite|serve|http-server|live-server|electron|nodemon|tauri\s+dev)\b/,
   /(?:^|[;&|(]\s*)vite(?:\s+(?:dev|serve|preview))?\s*(?:$|[;&|)])/,
   /\belectron\s+\./,
+  /\bopen\s+-a\s+\S+\.app\b/, // macOS: open -a czek-ai.app
   /\bpython3?\s+-m\s+http\.server\b/,
   /\b(?:flask\s+run|uvicorn|gunicorn|nodemon)\b/,
 ];
@@ -29,6 +30,10 @@ const LONG = [
 const NOT_APP_EXE = /^(?:bash|sh|cmd|powershell|pwsh|node|git|cargo|rustc|rustup|npm|npx|python3?|py|pip|where|taskkill|tasklist|choco|winget|code|rg|curl|tar|7z|ffmpeg|ffprobe|explorer)\.exe$/i;
 const QUERY = /\s--?(?:version|help|V|h)\b|\s(?:build|test|check|clippy|fmt|install|lint)\b(?!\S)/;
 const LAUNCHER = /^(?:start|start-process|saps|explorer(?:\.exe)?)$/i;
+// ZDARMA_GUARD_WIN=1 vynutí Windows režim i na Linuxu (používá to test skutečných Windows příkazů).
+const WIN = process.platform === 'win32' || process.env.ZDARMA_GUARD_WIN === '1';
+// Na macOS/Linux se spustitelný soubor nepozná podle přípony; seznam nástrojů, které NEJSOU appka.
+const NOT_APP_BIN = /^(?:bash|sh|zsh|cmd|powershell|pwsh|node|git|cargo|rustc|rustup|npm|npx|pnpm|yarn|bun|python3?|py|pip|open|code|rg|curl|tar|ffmpeg|ffprobe|make|tail|cat|ls|grep|sed|awk)$/i;
 
 // Spuštění appky = .exe NA MÍSTĚ PŘÍKAZU (ne cesta k .exe kdekoli v řetězci). Živě 20. 11. (FurryBee, 0.15.21–23):
 // starý vzor bral i `cp …/FurryBee.exe "C:\…\Desktop\FurryBee.exe"` a `ls -la …FurryBee.exe` → 5× kopírování „na
@@ -51,8 +56,8 @@ function splitCommands(c) {
 }
 const words = (t) => [...String(t).matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
 
-/** Spouští příkaz appku (.exe)? → { seg: { text, start, end }, exe } nebo null. */
-export function findLaunch(command) {
+/** Spouští příkaz appku (.exe na Win, .app/cesta na macOS/Linux)? → { seg, exe } nebo null. */
+export function findLaunch(command, win = WIN) {
   const c = String(command || '');
   for (const seg of splitCommands(c)) {
     let w = words(seg.text);
@@ -61,13 +66,19 @@ export function findLaunch(command) {
     // powershell -c "& .\X.exe" / "Start-Process X.exe" → skript uvnitř
     if (/^(?:powershell|pwsh)(?:\.exe)?$/i.test(w[0] || '')) {
       const script = w.slice(1).filter((x) => !/^-/.test(x)).pop();
-      if (script && findLaunch(script)) return { seg, exe: findLaunch(script).exe };
+      if (script && findLaunch(script, win)) return { seg, exe: findLaunch(script, win).exe };
       continue;
     }
     if (/^cmd(?:\.exe)?$/i.test(w[0] || '') && /^\/{1,2}c$/i.test(w[1] || '')) w = w.slice(2);
-    if (LAUNCHER.test(w[0] || '')) { w.shift(); while (w.length && (w[0] === '' || (/^[-/]/.test(w[0]) && !/\.exe$/i.test(w[0])))) w.shift(); }
+    if (LAUNCHER.test(w[0] || '') || (!win && /^open$/i.test(w[0] || ''))) {
+      w.shift(); while (w.length && (w[0] === '' || (/^[-/]/.test(w[0]) && !/\.exe$/i.test(w[0])))) w.shift();
+    }
     const exe = w[0] || '';
-    if (!/\.exe$/i.test(exe) || NOT_APP_EXE.test(exe.split(/[\\/]/).pop())) continue;
+    const base = exe.split(/[\\/]/).pop();
+    const isApp = win
+      ? /\.exe$/i.test(exe) && !NOT_APP_EXE.test(base)
+      : (/\.app(?:\/|$)/i.test(exe) || /^[.~]?\//.test(exe)) && !NOT_APP_BIN.test(base);
+    if (!isApp) continue;
     if (QUERY.test(' ' + w.slice(1).join(' '))) continue;
     return { seg, exe };
   }
@@ -111,16 +122,25 @@ const KILL_FN = [
   '  for c in $all; do kill -9 "$c" 2>/dev/null; done',
   '}',
 ].join('\n');
-const killAll = (dir, sess) => `${KILL_FN}\nfor f in ${q(sh(dir))}/${sess}-*.pid; do [ -f "$f" ] && czek_kill "$(cat "$f")"; rm -f "$f"; done`;
+// macOS/Linux: potomky najdeme přes pgrep -P (BSD i GNU), signál celé větvi, žádné /proc ani taskkill.
+const KILL_POSIX = [
+  'czek_kill() {',
+  '  local p="${1%%:*}" c',
+  '  [ -n "$p" ] || return 0',
+  '  for c in $(pgrep -P "$p" 2>/dev/null); do czek_kill "$c"; done',
+  '  kill -TERM "$p" 2>/dev/null',
+  '}',
+].join('\n');
+const killAll = (dir, sess, win = WIN) => `${win ? KILL_FN : KILL_POSIX}\nfor f in ${q(sh(dir))}/${sess}-*.pid; do [ -f "$f" ] && czek_kill "$(cat "$f")"; rm -f "$f"; done`;
 const sh = (p) => p.replace(/\\/g, '/');
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const short = (s) => createHash('sha1').update(String(s)).digest('hex').slice(0, 10);
 
 /** Je příkaz dlouho běžící (appka, dev server)? Krátké dotazy (--version, build, test…) ne. */
-export function isLongRunning(command) {
+export function isLongRunning(command, win = WIN) {
   const c = String(command || '');
   if (!c.trim() || /czek-run\//.test(c)) return false; // už přepsaný
-  if (findLaunch(c)) return true; // appka (.exe na místě příkazu), i když za ní model kontroluje `ps | grep`
+  if (findLaunch(c, win)) return true; // appka na místě příkazu, i když za ní model kontroluje `ps | grep`
   if (!LONG.some((re) => re.test(c))) return false;
   if (QUERY.test(c) && !/\bcargo\s+(?:\+\S+\s+)?run\b/.test(c)) return false;
   return true;
@@ -132,7 +152,8 @@ export function isLongRunning(command) {
  * @param {{session?: string, cwd?: string, waitS?: number}} o
  */
 export function backgroundize(command, o = {}) {
-  if (!isLongRunning(command)) return null;
+  const win = o.win ?? WIN;
+  if (!isLongRunning(command, win)) return null;
   const dir = DIR();
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
   const sess = short(o.session || 'x');
@@ -140,7 +161,7 @@ export function backgroundize(command, o = {}) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const log = sh(path.join(dir, `${sess}-${key}-${stamp}.log`));
   const pidf = sh(path.join(dir, `${sess}-${key}.pid`));
-  const launch = findLaunch(command);
+  const launch = findLaunch(command, win);
   // koncový & už nechceme, na pozadí jde celý příkaz; u appky jen do jejího spuštění
   const body = launch && !LONG.some((re) => re.test(command)) ? launchBody(String(command), launch) : String(command).replace(/\s*&\s*$/, '').trim();
   const cargoRun = /\bcargo\s+(?:\+\S+\s+)?run\b/.test(body);
@@ -152,22 +173,23 @@ export function backgroundize(command, o = {}) {
   const waitS = o.waitS ?? (cargoRun ? 25 : exe ? 6 : 15);
   const ready = cargoRun ? "'Running `'" : "'ready|listening|localhost:|127\\.0\\.0\\.1:|Local:|started server|compiled'";
   const lines = [
-    killAll(dir, sess),
+    killAll(dir, sess, win),
     `( ${body}`,
     `) > ${q(log)} 2>&1 < /dev/null &`,
     `czek_pid=$!`,
-    `echo "$czek_pid:$(cat /proc/$czek_pid/winpid 2>/dev/null)" > ${q(pidf)}`,
+    win ? `echo "$czek_pid:$(cat /proc/$czek_pid/winpid 2>/dev/null)" > ${q(pidf)}` : `echo "$czek_pid" > ${q(pidf)}`,
     `czek_i=0; while [ $czek_i -lt ${waitS} ]; do sleep 1; czek_i=$((czek_i+1)); kill -0 $czek_pid 2>/dev/null || break;` +
       (exe ? '' : ` if grep -qiE ${ready} ${q(log)} 2>/dev/null; then sleep ${cargoRun ? 4 : 1}; break; fi;`) + ' done',
     `if kill -0 $czek_pid 2>/dev/null; then echo "[czek-guard] běží na pozadí (zůstane spuštěné) – výstup: ${log}"; else wait $czek_pid; czek_rc=$?; rm -f ${q(pidf)}; echo "[czek-guard] skončilo s kódem $czek_rc"; fi`,
     `echo "--- posledních 60 řádků výstupu:"; tail -n 60 ${q(log)} 2>/dev/null`,
   ];
-  const note = `czek-guard ran this long-running command in the background so the bash tool does not hang until its timeout (OpenCode on Windows waits for background processes, and a timeout kills the app). It keeps running; its full output is in ${log} (check with: tail -n 80 "${log}"). Any app started this way in this session is stopped automatically before the next launch, cargo build or copy, so the .exe is never locked. Do not run it again just to see output.`;
+  const note = `czek-guard ran this long-running command in the background so the bash tool does not hang until its timeout (OpenCode waits for background processes, and a timeout kills the app). It keeps running; its full output is in ${log} (check with: tail -n 80 "${log}"). Any app started this way in this session is stopped automatically before the next launch, cargo build or copy${win ? ', so the .exe is never locked' : ''}. Do not run it again just to see output.`;
   return { command: lines.join('\n'), log, note };
 }
 
 /** Před buildem/kopírováním ukončit appky spuštěné guardem v téže relaci (jinak zamčený .exe). Vrací příkaz nebo null. */
 export function releaseLocks(command, o = {}) {
+  const win = o.win ?? WIN;
   const c = String(command || '');
   if (!RELEASES_LOCK.test(c) || /czek-run\//.test(c)) return null;
   const dir = DIR();
@@ -175,7 +197,7 @@ export function releaseLocks(command, o = {}) {
   let has = false;
   try { has = fs.readdirSync(dir).some((f) => f.startsWith(sess + '-') && f.endsWith('.pid')); } catch {}
   if (!has) return null;
-  return `${killAll(dir, sess)}\n${c}`;
+  return `${killAll(dir, sess, win)}\n${c}`;
 }
 
 /** Staré logy (> 2 dny) pryč. */

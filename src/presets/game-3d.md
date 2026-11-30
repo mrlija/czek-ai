@@ -20,7 +20,7 @@ Create a minimal, playable browser game or 2D/3D demo that runs at 60 fps, using
    - `renderer.info.reset()` each frame and log FPS to console.
    - Object pooling for particles.
    - `requestAnimationFrame` timing checks to keep < 16 ms per frame.
-9. **Test locally** – open `index.html` in the default browser (`start index.html` on Windows) and verify that the player can move, collides, and the frame counter stays near 60.
+9. **Test locally** – open `index.html` in the default browser (`start index.html` on Windows, `open index.html` on macOS) and verify that the player can move, collides, and the frame counter stays near 60.
 10. **Commit the minimal changes** – `git add . && git commit -m "Add playable demo using <library>"` (only if a repo exists and the user has not prohibited commits).
 
 ## Quality bar

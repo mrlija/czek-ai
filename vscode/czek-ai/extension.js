@@ -12,7 +12,10 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const cfg = () => vscode.workspace.getConfiguration('czekAi');
-const connFile = () => cfg().get('connectionFile') || path.join(process.env.APPDATA || path.join(os.homedir(), '.config'), 'czek-ai', 'vscode.json');
+const profileDir = () => process.platform === 'darwin'
+  ? path.join(os.homedir(), 'Library', 'Application Support')
+  : (process.env.APPDATA || path.join(os.homedir(), '.config'));
+const connFile = () => cfg().get('connectionFile') || path.join(profileDir(), 'czek-ai', 'vscode.json');
 /** { port, token } z vscode.json, nebo null. */
 function readConn() {
   try { const j = JSON.parse(fs.readFileSync(connFile(), 'utf8')); return Number(j.port) > 0 && /^[0-9a-f]{40}$/.test(j.token || '') ? { port: Number(j.port), token: j.token } : null; } catch { return null; }
@@ -37,10 +40,17 @@ function appCandidates() {
   const out = [];
   const own = cfg().get('appPath');
   if (own) out.push({ exe: own, args: [] });
-  out.push({ exe: path.join(la, 'Programs', 'czek-ai', 'czek-ai.exe'), args: [] });
   const dev = path.join(home, '.czek-ai-dev');
-  out.push({ exe: path.join(dev, 'node_modules', 'electron', 'dist', 'electron.exe'), args: [dev] });
-  for (const d of [path.join(home, 'Desktop'), path.join(home, 'OneDrive', 'Desktop')]) out.push({ exe: path.join(d, 'czek-ai.exe'), args: [] });
+  const electron = process.platform === 'darwin' ? 'electron' : 'electron.exe';
+  out.push({ exe: path.join(dev, 'node_modules', 'electron', 'dist', electron), args: [dev] });
+  if (process.platform === 'darwin') {
+    for (const d of ['/Applications', path.join(home, 'Applications')]) {
+      out.push({ exe: path.join(d, 'czek-ai.app', 'Contents', 'MacOS', 'czek-ai'), args: [] });
+    }
+  } else {
+    out.push({ exe: path.join(la, 'Programs', 'czek-ai', 'czek-ai.exe'), args: [] });
+    for (const d of [path.join(home, 'Desktop'), path.join(home, 'OneDrive', 'Desktop')]) out.push({ exe: path.join(d, 'czek-ai.exe'), args: [] });
+  }
   return out.filter((c) => { try { return fs.statSync(c.exe).isFile(); } catch { return false; } });
 }
 let starting = null;

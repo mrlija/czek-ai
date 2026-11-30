@@ -1,7 +1,9 @@
 // Jádro spouštění na pozadí (src/guard/launch.mjs): které příkazy jsou dlouho běžící (appka, dev server) a co z nich guard
 // udělá. Příkazy jsou skutečné z relace uživatele 15.–17. 11. (musicbee clone).
 import assert from 'node:assert';
-import { isLongRunning, backgroundize, releaseLocks } from '../src/guard/launch.mjs';
+// Tento test ověřuje Windows příkazy (Git Bash/MSYS) i na Linuxu → vynutit Windows režim guardu.
+process.env.ZDARMA_GUARD_WIN = '1';
+const { isLongRunning, backgroundize, releaseLocks } = await import('../src/guard/launch.mjs');
 
 const LONG = [
   'cd "/c/Users/student/Documents/Claude code/musicbee clone" && npm run dev &',

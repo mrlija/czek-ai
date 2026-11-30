@@ -11,6 +11,7 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const { npmGlobalRoots, nodeIn, fileUrl, spawnDetached, killTree } = require('./platform');
 const tiers = require('./tiers');
 const { chatUrlOf, PROVIDERS: ALL_PROVIDERS } = require('./providers');
 // Poskytovatelé bez klíče: limit je na IP adresu (Kilo ~200/h i s účtem), ve třídě ho sdílí 30 instalací najednou.
@@ -70,7 +71,8 @@ const setLocal = (o) => Object.assign(local, o);
 function find() {
   const roots = [];
   if (process.env.ZDARMA_OMNIROUTE_ROOT) roots.push(process.env.ZDARMA_OMNIROUTE_ROOT);
-  if (process.env.APPDATA) roots.push(path.join(process.env.APPDATA, 'npm', 'node_modules', 'omniroute'));
+  // Windows: %APPDATA%\npm; macOS/Linux: npm root -g (Homebrew, /usr/local, ~/.npm-global).
+  roots.push(...npmGlobalRoots().map((r) => path.join(r, 'omniroute')));
   if (local.omniDir) roots.push(path.join(local.omniDir, 'node_modules', 'omniroute'));
   for (const root of roots) {
     const bin = path.join(root, 'bin', 'omniroute.mjs');
@@ -99,8 +101,7 @@ function findNode() {
   } catch {}
   if (WIN) cands.push(path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'));
   if (process.env.ZDARMA_IGNORE_SYSTEM_NODE) cands.length = 0; // test: chovat se jako PC bez Node
-  if (local.nodeDir) cands.push(path.join(local.nodeDir, WIN ? 'node.exe' : 'node'));
-  if (local.nodeDir && !WIN) cands.push(path.join(local.nodeDir, 'bin', 'node')); // přenosný Node pro Linux (installer.installNodeLinux)
+  if (local.nodeDir) cands.push(nodeIn(local.nodeDir)); // přenosný Node: node.exe (Win) nebo bin/node (macOS/Linux)
   for (const c of cands) {
     if (!fs.existsSync(c)) continue;
     const v = spawnSync(c, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout?.trim() || '';
@@ -342,6 +343,7 @@ class OmniRoute {
     const args = [inst.bin, 'serve', ...(this.dashboard ? ['--no-open', '--no-tray'] : ['--headless']), '--port', String(this.port)];
     const child = spawn(nd.node, args, {
       cwd: this.dataDir, env: this.env(), windowsHide: true, stdio: ['ignore', out, out],
+      detached: spawnDetached(), // vlastní skupina procesů, aby stop() zabil i server-ws.mjs
     });
     this.proc = child;
     fs.closeSync(out);
@@ -419,7 +421,7 @@ class OmniRoute {
 
   /** Lokální přístupový token – spočítá ho kód OmniRoute (HMAC machine-id + sůl v DATA_DIR). Jen v paměti. */
   token() {
-    const mod = 'file:///' + path.join(this.inst.root, 'bin', 'cli', 'utils', 'cliToken.mjs').replace(/\\/g, '/');
+    const mod = fileUrl(path.join(this.inst.root, 'bin', 'cli', 'utils', 'cliToken.mjs'));
     const code = `const m = await import(${JSON.stringify(mod)}); process.stdout.write(await m.getCliToken());`;
     const r = spawnSync(this.nodeBin, ['--input-type=module', '-e', code], { env: this.env(), encoding: 'utf8', windowsHide: true, timeout: 30000 });
     const t = String(r.stdout || '').trim();
@@ -465,8 +467,7 @@ class OmniRoute {
     this.proc = null;
     if (!p) return;
     // serve spouští další node (server-ws.mjs) – zabít celý strom, jinak zůstane viset
-    if (WIN) spawnSync('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true });
-    else try { process.kill(-p.pid); } catch { try { p.kill(); } catch {} }
+    killTree(p);
   }
 
   /**

@@ -404,9 +404,23 @@ function cavemanInstructions(skillFile) {
     '',
   ].join('\n');
 }
+const IS_WIN = process.platform === 'win32';
+const IS_MAC = process.platform === 'darwin';
+const SHELL_TIP = IS_WIN
+  ? '- Shell: the bash tool runs Git Bash on Windows, not PowerShell. Use forward slashes in paths. Set environment variables bash-style (`VAR=value command`), never `$env:VAR=...`. Windows commands called directly need doubled slashes for flags (`taskkill //F //PID 123`). Inside `cmd //c "..."` use normal single slashes (`cmd //c "taskkill /F /PID 123"`).'
+  : IS_MAC
+    ? '- Shell: the bash tool runs bash on macOS (zsh is the interactive shell). Use Unix paths (`/Users/...`, `~`). Environment variables are bash-style (`VAR=value command`). Do not use PowerShell or cmd syntax.'
+    : '- Shell: the bash tool runs bash on Linux. Use Unix paths (`/home/...`, `~`). Environment variables are bash-style (`VAR=value command`). Do not use PowerShell or cmd syntax.';
+const KILL_TIP = IS_WIN
+  ? '- Never kill processes by name (`taskkill //IM node.exe`, `killall node`, `Stop-Process -Name node`). That also kills the tools you are running on (the model router, other apps). Kill only the PID you started, found with `netstat -ano | grep :PORT` or from the log.'
+  : '- Never kill processes by name (`killall node`, `pkill -f node`, `taskkill //IM node.exe`). That also kills the tools you are running on (the model router, other apps). Kill only the PID you started, found with `lsof -nP -iTCP:PORT -sTCP:LISTEN` (macOS) / `ss -ltnp` (Linux) or from the log.';
+// look (snímek okna) je na Windows; na macOS/Linux ho guard nenačítá.
+const LOOK_TIP = IS_WIN
+  ? '${LOOK_TIP}'
+  : '- There is no `look` tool on this platform (window capture is Windows-only). For a GUI change, start the app and check it with a headless browser screenshot or ask the user to describe what they see; never claim a GUI works without checking it.';
 const AGENT_TIPS = `# Working rules (added by Zdarma)
-- Shell: the bash tool runs Git Bash on Windows, not PowerShell. Use forward slashes in paths. Set environment variables bash-style (\`VAR=value command\`), never \`$env:VAR=...\`. Windows commands called directly need doubled slashes for flags (\`taskkill //F //PID 123\`). Inside \`cmd //c "..."\` use normal single slashes (\`cmd //c "taskkill /F /PID 123"\`).
-- Never kill processes by name (\`taskkill //IM node.exe\`, \`killall node\`, \`Stop-Process -Name node\`). That also kills the tools you are running on (the model router, other apps). Kill only the PID you started, found with \`netstat -ano | grep :PORT\` or from the log.
+${SHELL_TIP}
+${KILL_TIP}
 - Never run long-running commands in the foreground (dev servers, \`npm run dev\`, \`tauri dev\`, \`vite\`, watchers, the app itself). The tool stops after 2 minutes and the process keeps running. Start them in the background exactly like this, with the parentheses and the log file: \`(npm run tauri dev > dev.log 2>&1 &)\`. Without the parentheses, or with output not going to a file, the tool still waits and gets killed. Wait and read the log in a separate command (\`sleep 15; tail -20 dev.log\`).
 - Long builds that do finish (\`cargo build --release\`, \`npx tauri build\`, first \`npm install\`) take 3–15 minutes. The bash tool stops after 2 minutes unless you pass its \`timeout\` parameter, so set it (e.g. \`600000\` = 10 min). If it may take longer, run it in the background with a log (\`(npx tauri build > build.log 2>&1 &)\`) and check it with \`sleep 60; tail -20 build.log\` – never sleep longer than 60 s in one command, because the whole command must finish within the tool's 2-minute limit.
 - Keep command output short: pipe builds and installs through \`2>&1 | tail -40\` (or \`grep -i error\`). Every line you print stays in the conversation and pushes out what you already know.
@@ -422,7 +436,7 @@ const AGENT_TIPS = `# Working rules (added by Zdarma)
 - Re-read the exact lines before editing a file you changed or have not seen recently. Fix all errors of one region in one edit.
 - Keep reasoning short. Write a large file in several smaller write/edit calls, not one (output-token limit per reply).
 - While iterating, build in debug (\`cargo build\`, \`npm run dev\`); a release build (\`cargo build --release\`, \`tauri build\`) only once at the end, e.g. for the copy to the Desktop. A Tauri release build alone takes minutes.
-- To start an app or dev server just run it (\`cargo run\`, \`npm run dev\`, \`./app.exe\`): czek-guard starts it in the background, returns its first output and keeps it running. Never add \`&\`, \`sleep\` or \`timeout\` around it and never run it again only to see output; read the log file the note names.
+- To start an app or dev server just run it (\`cargo run\`, \`npm run dev\`, \`./app.exe\` on Windows / \`open -a App.app\` on macOS): czek-guard starts it in the background, returns its first output and keeps it running. Never add \`&\`, \`sleep\` or \`timeout\` around it and never run it again only to see output; read the log file the note names.
 - You can SEE a running desktop app with the \`look\` tool: it screenshots the app window and a vision model describes the layout and every visible problem. After any change to a GUI (native/egui, Tauri, Electron), start the app and call \`look\` with a concrete question about what you changed and what the user complained about ("Is the album cover overlapping the text? Does the track list fill the window? Does pressing play show a playing state?"). Fix what it reports and look again. Never say a GUI works, and never copy it to the user, without having looked at it.
 - Images the user sends reach you as text: the image is saved in the project (\`.czek/obrazky/…\`, path given) and a vision model describes it. Use the saved file when the task needs the image itself (e.g. as an asset in the app).
 
@@ -439,10 +453,14 @@ const AGENT_TIPS = `# Working rules (added by Zdarma)
 const SYSTEM_FILE = () => path.join(CONFIG_DIR(), 'czek-system.md');
 function systemContext(i) {
   const L = ['# This computer and its user (detected by czek-ai)'];
-  if (i.os) L.push(`- OS: ${i.os}. A Windows path like C:\\Users\\x is /c/Users/x inside the bash tool.`);
-  if (i.shell) L.push(`- The bash tool runs Git Bash (${i.shell}): ls, cat, grep, find, sed, curl work. PowerShell and cmd syntax do not.`);
+  if (i.os) L.push(`- OS: ${i.os}.` + (IS_WIN
+    ? ' A Windows path like C:\\Users\\x is /c/Users/x inside the bash tool.'
+    : ' Paths are Unix-style; ~ means the home folder.'));
+  if (i.shell) L.push(IS_WIN
+    ? `- The bash tool runs Git Bash (${i.shell}): ls, cat, grep, find, sed, curl work. PowerShell and cmd syntax do not.`
+    : `- The bash tool runs bash (${i.shell}; ${IS_MAC ? 'macOS' : 'Linux'}): ls, cat, grep, find, sed, curl work. PowerShell and cmd syntax do not.`);
   L.push('- There is no `ls` or `list` tool. List files with the glob tool or with `ls` in the bash tool.');
-  if (i.user) L.push(`- User: Windows account "${i.user}", home ${i.home} (~ in bash).`);
+  if (i.user) L.push(`- User: ${IS_WIN ? 'Windows' : IS_MAC ? 'macOS' : 'Linux'} account "${i.user}", home ${i.home} (~ in bash).`);
   const dirs = [['Desktop', i.desktop], ['Documents', i.documents], ['Downloads', i.downloads]].filter(([, d]) => d);
   if (dirs.length) L.push(`- User folders: ${dirs.map(([n, d]) => `${n} ${d}`).join(', ')}.`);
   if (i.locale) L.push(`- System language: ${i.locale}. Reply in the language the user writes in.`);

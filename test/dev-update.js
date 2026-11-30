@@ -73,8 +73,8 @@ const commit = (cwd, files, msg) => { for (const [f, s] of Object.entries(files)
     assert.ok(logs.some((l) => /fetch nevyšel/.test(l)));
     sh(D, 'remote', 'set-url', 'origin', p('origin.git'));
 
-    // 7) závislosti → pomocný skript po konci procesu (jen Windows: cmd)
-    if (process.platform === 'win32') {
+    // 7) závislosti → pomocný skript po konci procesu (Windows: cmd, macOS/Linux: /bin/sh)
+    {
       commit(p('seed'), { 'package.json': '{"name":"czek-ai","version":"1.0.1"}\n', 'src/a.js': 'a4\n' }, 'chore: závislosti');
       const fake = spawn(process.execPath, ['-e', 'setTimeout(()=>{},2500)'], { stdio: 'ignore' }); // „běžící appka“
       const flag = p('launched.txt');

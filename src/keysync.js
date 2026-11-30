@@ -1,6 +1,6 @@
 'use strict';
 // Klíče v soukromém repozitáři (private/keys.json): přání uživatele 13. 11. – domácí PC byl offline a klíče
-// existovaly jen tam (settings.json je šifrovaný Windows účtem, na jiném PC nečitelný). Soubor slouží jako
+// existovaly jen tam (settings.json je šifrovaný klíčenkou operačního systému, na jiném PC nečitelný). Soubor slouží jako
 // společné místo mezi počítači: czek-ai ho při každém uložení klíčů přepíše a při startu z něj doplní klíče,
 // které na tomto PC chybí. Místní klíč se nikdy nepřepíše cizím (při rozdílu vyhrává ten, kdo uloží naposled).
 // POZOR: soubor je v čitelné podobě. Patří jen do SOUKROMÉHO repa, nikdy do public repa ani do buildu.
@@ -84,7 +84,7 @@ function findRepoFile(roots) {
     let ents = [];
     try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return null; }
     for (const e of ents) {
-      if (!e.isDirectory() || e.name.startsWith('.') || /^(node_modules|AppData|dist|Windows|Program Files.*)$/i.test(e.name)) continue;
+      if (!e.isDirectory() || e.name.startsWith('.') || /^(node_modules|AppData|dist|Windows|Program Files.*|Library|Applications|\.Trash)$/i.test(e.name)) continue;
       const r = walk(path.join(d, e.name), depth - 1);
       if (r) return r;
     }

@@ -3,7 +3,8 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
+const { MAC, killTree: killTreeOf } = require('./platform');
 
 const IS_WIN = process.platform === 'win32';
 const MAX_OUT = 30000;
@@ -80,7 +81,8 @@ const TOOL_DEFS = [
     name: 'run_command',
     description: IS_WIN
       ? 'Spustí příkaz ve Windows PowerShell 5.1 v pracovní složce a vrátí výstup. Používej PowerShell syntaxi (ne bash). Neinteraktivní – nic, co čeká na vstup.'
-      : 'Spustí příkaz v bash v pracovní složce a vrátí výstup. Neinteraktivní.',
+      : MAC ? 'Spustí příkaz v bash (macOS) v pracovní složce a vrátí výstup. Neinteraktivní.'
+        : 'Spustí příkaz v bash v pracovní složce a vrátí výstup. Neinteraktivní.',
     parameters: {
       type: 'object',
       properties: {
@@ -178,9 +180,7 @@ function makeDiff(oldText, newText, startLine = 1) {
 }
 
 function killTree(child) {
-  if (!child || child.exitCode !== null) return;
-  if (IS_WIN) execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
-  else try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+  killTreeOf(child, process.platform, { signal: 'SIGKILL' });
 }
 
 function runCommand(command, cwd, timeoutSec, signal) {

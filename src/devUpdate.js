@@ -74,10 +74,29 @@ function helperScript({ dir, pid, exe, args = [], log }) {
   ].join('\r\n');
 }
 
+/** Stejný pomocník pro macOS/Linux: počká na konec procesu, sloučí, npm install, spustí znovu. */
+function helperScriptPosix({ dir, pid, exe, args = [], log }) {
+  const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+  return [
+    '#!/bin/sh',
+    'export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never',
+    `while kill -0 ${Number(pid)} 2>/dev/null; do sleep 1; done`,
+    `cd ${q(dir)} || exit 1`,
+    `echo "[dev] $(date '+%Y-%m-%d %H:%M:%S') aktualizace se závislostmi" >> ${q(log)}`,
+    `git -c credential.helper= -c core.askPass=true merge --ff-only ${UP} >> ${q(log)} 2>&1`,
+    `npm install --no-audit --no-fund >> ${q(log)} 2>&1`,
+    `git checkout -- package-lock.json package.json >> ${q(log)} 2>&1`,
+    `${q(exe)}${args.map((a) => ' ' + q(a)).join('')} >/dev/null 2>&1 &`,
+    '',
+  ].join('\n');
+}
+
 function spawnHelper(opts) {
-  const file = path.join(os.tmpdir(), `czek-dev-update-${Date.now()}.cmd`);
-  fs.writeFileSync(file, helperScript(opts));
-  spawn('cmd.exe', ['/c', file], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  const win = process.platform === 'win32';
+  const file = path.join(os.tmpdir(), `czek-dev-update-${Date.now()}${win ? '.cmd' : '.sh'}`);
+  fs.writeFileSync(file, win ? helperScript(opts) : helperScriptPosix(opts));
+  if (!win) fs.chmodSync(file, 0o700);
+  spawn(win ? 'cmd.exe' : '/bin/sh', win ? ['/c', file] : [file], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
   return file;
 }
 

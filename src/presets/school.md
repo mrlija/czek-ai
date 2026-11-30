@@ -1,6 +1,6 @@
 <!-- Plán presetu „Školní projekt“: vygeneroval openai/gpt-oss-120b (groq), 2026-11-26, tools/presets-generate.js -->
 ## Goal of this mode
-Help a secondary-school student finish a programming assignment by delivering clear, runnable code, short comments, and plain-language explanations, all verified on the local Windows PC.
+Help a secondary-school student finish a programming assignment by delivering clear, runnable code, short comments, and plain-language explanations, all verified on the local computer (Windows, macOS or Linux).
 
 ## Plan
 1. **Read the assignment** – Use the `read` tool to open any supplied `.txt`, `.md` or specification file. If the user only described the task in chat, extract the exact functional requirements (input format, expected output, constraints).
@@ -21,7 +21,7 @@ Help a secondary-school student finish a programming assignment by delivering cl
 10. **Finalize** – Commit the changes locally with `bash git add . && git commit -m "Finish assignment"` (only if a repo already exists). Do **not** push or create a remote.
 
 ## Quality bar
-- Code runs without errors on the student’s Windows Git Bash.
+- Code runs without errors in the local terminal (Git Bash on Windows, bash/zsh on macOS/Linux).
 - All functional requirements are satisfied (checked by the test suite).
 - Each function has a one-sentence Czech comment; the overall file has a header comment describing its purpose.
 - The plain-language explanation is ≤ 150 words per file and uses only basic programming terminology.
