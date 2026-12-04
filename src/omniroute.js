@@ -92,7 +92,7 @@ function findPlugin() {
   return fs.existsSync(path.join(dir, 'dist', 'index.js')) ? dir : null;
 }
 
-/** Systémový Node (OmniRoute má nativní moduly pro systémový Node, ne pro Electron). Chce >=22.22.2 <23 nebo >=24. */
+/** Systémový Node (OmniRoute má nativní moduly pro systémový Node, ne pro Electron). Chce >=22.22.2 <23 nebo >=24 <27. */
 function findNode() {
   const cands = [];
   try {
@@ -100,13 +100,16 @@ function findNode() {
     cands.push(...String(r.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
   } catch {}
   if (WIN) cands.push(path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'));
+  // Aplikace spuštěná z Finderu má PATH jen /usr/bin:/bin, takže `which node` Homebrew nevidí.
+  // Bez toho OmniRoute nenaběhne a OpenCode dostane ECONNREFUSED na portu z minula.
+  if (!WIN) cands.push('/opt/homebrew/bin/node', '/usr/local/bin/node');
   if (process.env.ZDARMA_IGNORE_SYSTEM_NODE) cands.length = 0; // test: chovat se jako PC bez Node
   if (local.nodeDir) cands.push(nodeIn(local.nodeDir)); // přenosný Node: node.exe (Win) nebo bin/node (macOS/Linux)
   for (const c of cands) {
     if (!fs.existsSync(c)) continue;
     const v = spawnSync(c, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout?.trim() || '';
     const [maj, min, pat] = v.replace(/^v/, '').split('.').map(Number);
-    const ok = maj >= 24 || (maj === 22 && (min > 22 || (min === 22 && pat >= 2)));
+    const ok = (maj >= 24 && maj < 27) || (maj === 22 && (min > 22 || (min === 22 && pat >= 2)));
     if (ok) return { node: c, version: v };
   }
   return null;

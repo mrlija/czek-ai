@@ -46,6 +46,18 @@ assert.notEqual(NODE.darwinSha256('arm64'), NODE.darwinSha256('x64'));
 assert.ok(shellLabel('darwin').includes('bash'));
 assert.ok(shellLabel('win32').includes('PowerShell'));
 
+// Finder spouští .app s PATH=/usr/bin:/bin. which node tam nic nevrátí, Homebrew Node ale být musí.
+if (process.platform === 'darwin' && ['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((p) => fs.existsSync(p))) {
+  const { spawnSync } = require('child_process');
+  const r = spawnSync(process.execPath, ['-e', "const n=require('./src/omniroute').findNode(); if(!n) process.exit(2); process.stdout.write(n.node+' '+n.version)"], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...process.env, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ZDARMA_IGNORE_SYSTEM_NODE: '' },
+    encoding: 'utf8',
+  });
+  assert.equal(r.status, 0, r.stderr || r.stdout);
+  assert.match(r.stdout, /^(\/opt\/homebrew\/bin\/node|\/usr\/local\/bin\/node) v(22\.22\.[2-9]|22\.(2[3-9]|[3-9]\d)|24\.|25\.|26\.)/, r.stdout);
+}
+
 // Build target existuje (sestavení samotné nejde ověřit na Linuxu – dmg/zip vyžaduje macOS).
 assert.equal(pkg.scripts['dist:mac'], 'electron-builder --mac dmg zip --arm64 --x64');
 assert.ok(pkg.build.mac.target.includes('dmg'));
