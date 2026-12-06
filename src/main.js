@@ -59,7 +59,7 @@ let fullLog = null;
 // Okno OpenCode má vlastní relaci: úprava načítání (protocol.handle) se tak týká jen jeho, ne ostatních oken.
 const OC_PARTITION = 'persist:opencode';
 const tiers = require('./tiers');
-const { WIN, MAC, nodeIn } = require('./platform');
+const { WIN, MAC, nodeIn, prefixDevBins } = require('./platform');
 const { Usage } = require('./usage');
 const skills = require('./skills');
 const { OmniRoute, find: findOmni, findNode, setLocal: setOmniLocal, isTestRow } = require('./omniroute');
@@ -79,7 +79,7 @@ const LIVE_FILE = () => path.join(DIAG_DIR(), 'live.jsonl');
 const FULL_FILE = () => path.join(DIAG_DIR(), 'full.jsonl');
 const liveWrite = (r) => (liveW ||= diag.jsonlWriter(LIVE_FILE(), 20 * 1024 * 1024))(r);
 const fullWrite = (r) => (fullW ||= diag.jsonlWriter(FULL_FILE(), 60 * 1024 * 1024))(r);
-const { findOpencode, findGitBash, setLocalDir: setOcLocalDir, setLocalGitDir } = require('./opencodeServer');
+const { findOpencode, findGitBash, findSystemGit, setLocalDir: setOcLocalDir, setLocalGitDir } = require('./opencodeServer');
 const { installOpencode, installNode, installGit, installOmniroute, prepareClassCache, findClassCache, setClassCache, cpSyncBroken, classTar, NODE: PORTABLE_NODE } = require('./installer');
 
 const VERSION = require('../package.json').version;
@@ -1798,11 +1798,11 @@ const devArgs = () => process.argv.slice(1).filter((a) => a !== '--dev-updated')
 // Nainstalovaná verze (czek-ai-X.Y.Z-setup.exe): nové vydání z GitHubu stáhne na pozadí (src/releaseUpdate.js),
 // lišta pak nabídne restart do něj. Kontrola 30 s po startu a pak každých 6 h; CZEK_NO_AUTO_UPDATE=1 vypne.
 const releaseUpdate = require('./releaseUpdate');
-// Přenosná exe a Linux (uživatel 6. 12.: „chci aby appka sama kontrolovala aktualizace, a pripadne aby na uzivatele
-// vyskocila notifikace na update“) se jen podívají a upozorní: lišta + oznámení s odkazem na stránku vydání.
-// CZEK_UPDATE_KIND=setup|portable|linux vynutí druh (testy ze zdrojáků), CZEK_UPDATE_API = jiná adresa API (testy).
+// Přenosná exe, Linux a macOS (uživatel 6. 12.: „chci aby appka sama kontrolovala aktualizace, a pripadne aby na uzivatele
+// vyskocila notifikace na update“) se jen podívají a upozorní: lišta + karta s odkazem na stránku vydání.
+// CZEK_UPDATE_KIND=setup|portable|linux|mac vynutí druh (testy ze zdrojáků), CZEK_UPDATE_API = jiná adresa API (testy).
 const UPDATE_KIND = process.env.CZEK_NO_AUTO_UPDATE ? null : process.env.CZEK_UPDATE_KIND
-  || (!app.isPackaged ? null : process.platform === 'win32' ? (process.env.PORTABLE_EXECUTABLE_FILE ? 'portable' : 'setup') : process.platform === 'linux' ? 'linux' : null);
+  || (!app.isPackaged ? null : process.platform === 'win32' ? (process.env.PORTABLE_EXECUTABLE_FILE ? 'portable' : 'setup') : process.platform === 'linux' ? 'linux' : process.platform === 'darwin' ? 'mac' : null);
 const INSTALLED = UPDATE_KIND === 'setup';
 // Oznámení Windows patří k zástupci ze Start menu (instalátor mu dá AUMID = appId). Bez toho by po tiché instalaci
 // (appku spustí instalátor, ne zástupce) oznámení nemusela jít zobrazit.
@@ -2671,7 +2671,7 @@ const SPLASH_STEPS = ['setup', 'opencode', 'git', 'omni', 'server', 'window'];
 const splashState = { started: Date.now(), steps: Object.fromEntries(SPLASH_STEPS.map((id) => [id, { state: 'wait', detail: '', progress: null }])) };
 
 const splashLabels = () => ({
-  setup: I18N.t('splash.setup'), opencode: I18N.t('splash.opencode'), git: I18N.t('splash.git'), omni: I18N.t('splash.omni'),
+  setup: I18N.t('splash.setup'), opencode: I18N.t('splash.opencode'), git: I18N.t(MAC ? 'splash.gitMac' : 'splash.git'), omni: I18N.t('splash.omni'),
   server: I18N.t('splash.server'), window: I18N.t('splash.window'),
 });
 function splashPush() {
@@ -2839,9 +2839,16 @@ async function retryOffline(step, fn) {
   }
 }
 
-/** Git Bash chybí → přenosný Git for Windows (nástroj bash v OpenCode jinak běží v PowerShellu). */
+/** Git Bash chybí → přenosný Git for Windows (nástroj bash v OpenCode jinak běží v PowerShellu).
+ *  macOS Git nestahuje: najde systémový a když chybí, napíše do úvodního okna xcode-select / Homebrew. OpenCode se spustí i tak. */
 let gitInstallPromise = null;
 async function ensureGit() {
+  if (process.platform === 'darwin') {
+    if (findSystemGit()) { splashSet('git', 'done'); return true; }
+    logLine('[install] Git na macOS nenalezen');
+    splashSet('git', 'error', I18N.t('splash.gitMacMissing'));
+    return false;
+  }
   if (process.platform !== 'win32') return true;
   if (findGitBash()) { splashSet('git', 'done'); return true; }
   if (gitInstallPromise) return gitInstallPromise;
@@ -3047,6 +3054,7 @@ app.whenReady().then(async () => {
     logLine('[dev] verze ze zdrojáků', (await devUpdate.git(DEV_DIR, ['rev-parse', '--short', 'HEAD'])).out, DEV_DIR);
   }
   loadSettings();
+  prefixDevBins(process.env);
   setLocalToolDirs();
   // Příkazová řádka (pro Clauda / skripty, bez okna): --keys-file=<cesta> uloží cestu, --export-keys=<soubor>
   // zapíše klíče do souboru, --import-keys=<soubor> z něj doplní chybějící. Pak konec.

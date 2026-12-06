@@ -5,7 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
-const { nodeRel, nodeIn, npmGlobalRoots, fileUrl, spawnDetached, killTree, shellLabel } = require('../src/platform');
+const { nodeRel, nodeIn, npmGlobalRoots, fileUrl, spawnDetached, killTree, prefixDevBins, shellLabel } = require('../src/platform');
+const { findSystemGit } = require('../src/opencodeServer');
 const { NODE, OC_INTEGRITY } = require('../src/installer');
 const pkg = require('../package.json');
 
@@ -45,6 +46,45 @@ for (const arch of ['arm64', 'x64']) {
 assert.notEqual(NODE.darwinSha256('arm64'), NODE.darwinSha256('x64'));
 assert.ok(shellLabel('darwin').includes('bash'));
 assert.ok(shellLabel('win32').includes('PowerShell'));
+
+// Finder PATH neobsahuje Homebrew. prefixDevBins předřadí existující bin, findSystemGit z něj vrátí git.
+if (process.platform === 'darwin') {
+  const finder = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' };
+  prefixDevBins(finder);
+  const present = ['/opt/homebrew/bin', '/usr/local/bin'].filter((d) => { try { return fs.statSync(d).isDirectory(); } catch { return false; } });
+  assert.ok(present.length, 'na tomhle Macu má být aspoň jeden Homebrew bin');
+  const parts = finder.PATH.split(':');
+  assert.deepEqual(parts.slice(0, present.length), present, finder.PATH);
+  assert.deepEqual(parts.slice(present.length), ['/usr/bin', '/bin', '/usr/sbin', '/sbin']);
+  // Git ve Finder PATH není. Když soubor v předřazeném Homebrew bin existuje, vrátí se právě ten
+  // (na tomhle Macu v bin Gitu není, existenci proto určí test).
+  const gitFile = path.join(present[0], 'git');
+  if (fs.existsSync(gitFile)) {
+    assert.equal(findSystemGit({ env: finder }), gitFile);
+  } else {
+    const got = findSystemGit({
+      platform: 'darwin',
+      env: finder,
+      exists: (p) => p === gitFile,
+      spawnSync: (cmd, args) => (cmd === gitFile && args?.[0] === '--version'
+        ? { status: 0, stdout: 'git version 2.50.0\n', stderr: '' }
+        : { status: 1, stdout: '', stderr: '' }),
+    });
+    assert.equal(got, gitFile);
+  }
+}
+// Záskok /usr/bin/git existuje i bez Command Line Tools. Když žádný skutečný kandidát není, nesmí se spustit.
+{
+  const spawned = [];
+  const missing = findSystemGit({
+    platform: 'darwin',
+    env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+    exists: (p) => p === '/usr/bin/git',
+    spawnSync: (cmd, args) => { spawned.push([cmd, ...(args || [])]); return { status: 1, stdout: '', stderr: '' }; },
+  });
+  assert.equal(missing, null);
+  assert.ok(!spawned.some((c) => c[0] === '/usr/bin/git' || (c[0] === 'git' && c[1] === '--version')), JSON.stringify(spawned));
+}
 
 // Finder spouští .app s PATH=/usr/bin:/bin. which node tam nic nevrátí, Homebrew Node ale být musí.
 if (process.platform === 'darwin' && ['/opt/homebrew/bin/node', '/usr/local/bin/node'].some((p) => fs.existsSync(p))) {

@@ -40,6 +40,10 @@ const rel = (tag, extra = {}) => ({
   assert.deepStrictEqual([pp.version, pp.name, pp.page], ['0.15.50', 'czek-ai-0.15.50-portable.exe', 'https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v0.15.50-alpha'], 'portable picked with page');
   assert.strictEqual(pickRelease(rel('v0.15.50-alpha'), '0.15.49', 'linux'), null, 'Windows-only release → nothing for Linux');
   assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-linux-x86_64.AppImage', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'linux').version, '0.15.50', 'Linux AppImage');
+  assert.strictEqual(pickRelease(rel('v0.15.50-alpha'), '0.15.49', 'mac'), null, 'Windows-only release → nothing for Mac');
+  assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.dmg', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'mac').version, '0.15.50', 'Mac dmg');
+  assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.zip', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'mac').name, 'czek-ai-0.15.50-mac-arm64.zip', 'Mac zip');
+  assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.dmg', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'nope'), null, 'unknown kind does not match dmg');
   assert.strictEqual(pickRelease(rel('v0.15.50', { html_url: 'https://evil.example/x' }), '0.15.49').page, 'https://github.com/LukasVitek67/czek-ai-alpha/releases/latest', 'only github.com pages opened');
 
   // check přes falešné fetch

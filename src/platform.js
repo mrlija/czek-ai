@@ -1,6 +1,7 @@
 'use strict';
 // Společné rozdíly mezi Windows a Unixem (macOS/Linux), aby se neopakovaly v každém modulu zvlášť.
 // Funkce berou platformu jako argument – díky tomu je lze otestovat i na jiném operačním systému.
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -59,6 +60,23 @@ function killTree(child, platform = process.platform, deps = {}) {
   try { child.kill(signal); } catch {}
 }
 
+/**
+ * Finder spouští .app s PATH=/usr/bin:/bin:/usr/sbin:/sbin, takže Git, npm i bash dítě OpenCode
+ * Homebrew nevidí. Na macOS předřadí existující /opt/homebrew/bin a /usr/local/bin, když tam ještě nejsou.
+ * Mění `env` na místě (dědí ho OmniRoute i OpenCode) a vrátí ho.
+ */
+function prefixDevBins(env = process.env) {
+  if (process.platform !== 'darwin') return env;
+  const parts = String(env.PATH || '').split(path.delimiter).filter((p) => p !== '');
+  const has = (d) => parts.some((p) => p.replace(/\/+$/, '') === d);
+  const add = ['/opt/homebrew/bin', '/usr/local/bin'].filter((d) => {
+    if (has(d)) return false;
+    try { return fs.statSync(d).isDirectory(); } catch { return false; }
+  });
+  if (add.length) env.PATH = [...add, ...parts].join(path.delimiter);
+  return env;
+}
+
 /** Popis shellu do systémového promptu agenta (v češtině, stejně jako zbytek promptu). */
 const shellLabel = (platform = process.platform) => platform === 'win32'
   ? 'Windows PowerShell 5.1 (powershell.exe). Používej PowerShell syntaxi: `;` místo `&&`, Get-ChildItem, Select-String…'
@@ -66,4 +84,4 @@ const shellLabel = (platform = process.platform) => platform === 'win32'
     ? 'bash na macOS (interaktivně bývá zsh, nástroj ale spouští bash). Používej Unixové cesty a syntaxi (`;`, `&&`, `ls`, `grep`).'
     : 'bash';
 
-module.exports = { WIN, MAC, nodeRel, nodeIn, npmRoot, npmGlobalRoots, fileUrl, spawnDetached, killTree, shellLabel };
+module.exports = { WIN, MAC, nodeRel, nodeIn, npmRoot, npmGlobalRoots, fileUrl, spawnDetached, killTree, prefixDevBins, shellLabel };

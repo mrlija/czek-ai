@@ -736,6 +736,8 @@
     'splash.git': ['Git Bash (příkazy agenta)', 'Git Bash (agent commands)'],
     'splash.gitMissing': ['Není nainstalovaný, stahuji přenosnou verzi…', 'Not installed, downloading the portable build…'],
     'splash.gitFail': ['Nepovedlo se ({err}), agent použije PowerShell', 'Failed ({err}); the agent will use PowerShell'],
+    'splash.gitMac': ['Git (příkazy agenta)', 'Git (agent commands)'],
+    'splash.gitMacMissing': ['Chybí Git. Nainstaluj ho příkazem xcode-select --install, nebo přes Homebrew (brew install git).', 'Git is missing. Install it with xcode-select --install, or with Homebrew (brew install git).'],
     'splash.omniInstall': ['Není nainstalovaný, stahuji (jednou, ~900 MB, 3–10 min)…', 'Not installed, downloading (once, ~900 MB, 3–10 min)…'],
     'splash.omniNode': ['Stahuji Node.js {done} / {total} MB', 'Downloading Node.js {done} / {total} MB'],
     'splash.omniResolve': ['Zjišťuji balíčky {n} z {total} · {min} min', 'Resolving packages {n} of {total} · {min} min'],

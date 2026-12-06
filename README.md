@@ -92,7 +92,7 @@ npm start
 npm run dist:mac
 ```
 
-`npm run dist:mac` složí `dist/czek-ai-<verze>-mac-arm64.dmg`, stejný soubor pro x64, a k tomu zip. DMG není podepsaný. Ve Finderu pravý klik, Otevřít. Git bere ze systému. Když chybí, `xcode-select --install`. Node.js a OmniRoute jdou do `~/Library/Application Support/czek-ai`. Výměna verze je nový DMG. Nástroj look, snímek okna, na Macu není.
+`npm run dist:mac` složí `dist/czek-ai-<verze>-mac-arm64.dmg`, stejný soubor pro x64, a k tomu zip. DMG není podepsaný. Ve Finderu pravý klik, Otevřít. Git bere ze systému. Když chybí, úvodní okno napíše, ať se spustí `xcode-select --install`, nebo `brew install git`. Karta nové verze otevře stránku vydání. Výměna verze je nový DMG. Node.js a OmniRoute jdou do `~/Library/Application Support/czek-ai`. Nástroj look, snímek okna, na Macu není.
 
 Když to na tvém Macu spadne, napiš [issue][issues-url]. Verze macOS, arm64 nebo x64, a log z `~/Library/Application Support/czek-ai/logs/`.
 

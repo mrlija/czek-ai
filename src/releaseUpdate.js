@@ -11,9 +11,10 @@ const { cmp } = require('./upgrade');
 const REPO = 'LukasVitek67/czek-ai-alpha';
 const API = `https://api.github.com/repos/${REPO}/releases/latest`;
 
-// Druh sestavení → soubor ve vydání: setup = nainstalovaná (stáhne a nainstaluje sama), portable a linux jen upozorní
-// a otevřou stránku vydání (vydání bez souboru pro tento druh se přeskočí – Linux se staví zvlášť a může chybět).
-const ASSET = { setup: /-setup\.exe$/i, portable: /-portable\.exe$/i, linux: /\.(AppImage|deb|tar\.gz)$/i };
+// Druh sestavení → soubor ve vydání: setup = nainstalovaná (stáhne a nainstaluje sama), portable, linux a mac jen upozorní
+// a otevřou stránku vydání (vydání bez souboru pro tento druh se přeskočí – Linux a macOS se staví zvlášť a můžou chybět).
+// Neznámý druh spadne na setup.exe, ať se dmg/zip nespárují omylem.
+const ASSET = { setup: /-setup\.exe$/i, portable: /-portable\.exe$/i, linux: /\.(AppImage|deb|tar\.gz)$/i, mac: /\.(dmg|zip)$/i };
 
 /** Z odpovědi GitHub API (releases/latest) novější vydání než `current` se souborem pro `kind`, jinak null. */
 function pickRelease(rel, current, kind = 'setup') {

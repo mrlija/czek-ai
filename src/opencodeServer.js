@@ -1,7 +1,7 @@
 'use strict';
 // Spouští `opencode serve` na pozadí (bez konzolového okna). Server zároveň servíruje
 // grafické rozhraní OpenCode, které Zdarma zobrazí ve vlastním okně.
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const net = require('net');
 const os = require('os');
@@ -42,6 +42,52 @@ function findGitBash() {
   if (process.env.ZDARMA_IGNORE_SYSTEM_GIT) cands.length = 0; // test: chovat se jako PC bez Gitu
   if (localGitDir) cands.push(path.join(localGitDir, 'bin', 'bash.exe'));
   return cands.map((p) => path.resolve(p)).find((p) => { try { return fs.statSync(p).size > 0; } catch { return false; } }) || null;
+}
+
+// Git na macOS. /usr/bin/git je jen záskok: když chybí Command Line Tools, jeho spuštění otevře dialog instalátoru.
+// Proto se ten záskok nespouští, dokud neexistuje skutečný git z xcode-select -p nebo z /Library/Developer/CommandLineTools.
+function findSystemGit(opts = {}) {
+  const platform = opts.platform || process.platform;
+  if (platform !== 'darwin') return null;
+  const env = opts.env || process.env;
+  const spawnFn = opts.spawnSync || spawnSync;
+  const exists = opts.exists || ((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
+  let clt;
+  const realClt = () => {
+    if (clt !== undefined) return clt;
+    clt = null;
+    const found = [];
+    try {
+      const r = spawnFn('xcode-select', ['-p'], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+      const dev = r && r.status === 0 ? String(r.stdout || '').trim() : '';
+      if (dev) found.push(path.join(dev, 'usr', 'bin', 'git'));
+    } catch {}
+    found.push('/Library/Developer/CommandLineTools/usr/bin/git');
+    clt = found.find((p) => exists(p)) || null;
+    return clt;
+  };
+  const versionOk = (bin) => {
+    try {
+      const r = spawnFn(bin, ['--version'], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+      return !!(r && r.status === 0 && /git version/i.test(String(r.stdout || '')));
+    } catch { return false; }
+  };
+  const cands = [
+    ...String(env.PATH || '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, 'git')),
+    '/opt/homebrew/bin/git',
+    '/usr/local/bin/git',
+  ];
+  const seen = new Set();
+  for (const bin of cands) {
+    if (!bin || seen.has(bin)) continue;
+    seen.add(bin);
+    if (bin === '/usr/bin/git' && !realClt()) continue;
+    if (!exists(bin)) continue;
+    if (versionOk(bin)) return bin;
+  }
+  const cltBin = realClt();
+  if (cltBin && !seen.has(cltBin) && versionOk(cltBin)) return cltBin;
+  return null;
 }
 
 function serveEnv(base = process.env) {
@@ -133,4 +179,4 @@ class OpencodeServer {
   }
 }
 
-module.exports = { OpencodeServer, findOpencode, isOpencodeAt, findGitBash, serveEnv, setLocalDir, setLocalGitDir };
+module.exports = { OpencodeServer, findOpencode, isOpencodeAt, findGitBash, findSystemGit, serveEnv, setLocalDir, setLocalGitDir };
