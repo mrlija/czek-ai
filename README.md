@@ -57,16 +57,16 @@ Jedna volba podle toho, na čem sedíš. Zabalená appka si při prvním startu 
 | Systém        | Co spustit                                                                                            | Ověření                               |
 | ------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------- |
 | Windows 10/11 | instalátor z [Releases][release-url]                                                                  | cílová platforma, měřená              |
-| Linux x64     | balíček z [v0.15.44-alpha](https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v0.15.44-alpha) | čisté Ubuntu, málo reálného používání |
+| Linux x64     | balíček z [v0.15.47-alpha](https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v0.15.47-alpha) | čisté Ubuntu, málo reálného používání |
 | macOS         | jen ze zdrojů, příkaz `npm run dist:mac`                                                              | na skutečném Macu neověřené           |
 | Vývoj         | `npm ci` a `npm start`                                                                                | Windows, Linux i macOS                |
 
 ### Windows
 
-Z [nejnovějšího release][release-url], teď 0.15.46:
+Z [nejnovějšího release][release-url], teď 0.15.53:
 
-- `czek-ai-0.15.46-setup.exe` nainstaluje appku jednou, bez práv správce. Start potom trvá kolem 2 s.
-- `czek-ai-0.15.46-portable.exe` se při každém spuštění znovu rozbaluje. Start trvá desítky sekund.
+- `czek-ai-0.15.53-setup.exe` nainstaluje appku jednou, bez práv správce. Start potom trvá kolem 2 s.
+- `czek-ai-0.15.53-portable.exe` se při každém spuštění znovu rozbaluje. Start trvá desítky sekund.
 
 Soubor není podepsaný. SmartScreen ukáže varování. Další informace, pak Přesto spustit.
 
@@ -74,11 +74,11 @@ Bash a git si appka stáhne sama. Node.js a OmniRoute taky.
 
 ### Linux
 
-Nejnovější release 0.15.46 má jen Windows. Linuxové balíčky jsou u [v0.15.44-alpha](https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v0.15.44-alpha).
+Nejnovější release 0.15.53 má jen Windows. Linuxové balíčky jsou u [v0.15.47-alpha](https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v0.15.47-alpha).
 
-- Ubuntu a Debian. `sudo apt install ./czek-ai-0.15.44-linux-amd64.deb`, pak czek-ai v menu aplikací.
-- Bez instalace. Rozbal `czek-ai-0.15.44-linux-x64.tar.gz` a spusť `./czek-ai`.
-- AppImage. `chmod +x czek-ai-0.15.44-linux-x86_64.AppImage` a spusť. Od 0.15.44 nepotřebuje `libfuse2`.
+- Ubuntu a Debian. `sudo apt install ./czek-ai-0.15.47-linux-amd64.deb`, pak czek-ai v menu aplikací.
+- Bez instalace. Rozbal `czek-ai-0.15.47-linux-x64.tar.gz` a spusť `./czek-ai`.
+- AppImage. `chmod +x czek-ai-0.15.47-linux-x86_64.AppImage` a spusť. Od 0.15.44 nepotřebuje `libfuse2`.
 
 Bash a git bere ze systému. Node.js, OpenCode a OmniRoute stáhne do profilu.
 
@@ -177,7 +177,7 @@ Windows je platforma, na kterou appka míří. Linux má sestavené balíčky a 
 - Část hlášek je jen česky.
 - Konzole OpenCode občas vypíše error i u kroku, který doběhl.
 - Windows exe a macOS DMG nejsou podepsané. Systém před spuštěním varuje.
-- Release 0.15.46 nemá linuxové balíčky. Linux zůstává na 0.15.44.
+- Release 0.15.53 nemá linuxové balíčky. Linux zůstává na 0.15.47.
 - macOS není ověřený na skutečném Macu. Aktualizace výměnou souboru tam není.
 - Ve škole bez vlastních klíčů agent narazí na společný limit IP.
 

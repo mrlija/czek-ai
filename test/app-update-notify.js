@@ -1,0 +1,104 @@
+// CELÁ appka (ze zdrojáků, skrytě, dočasný profil): kontrola aktualizací a karta o nové verzi v okně OpenCode (ne oznámení
+// Windows – uživatel 6. 12.: „notifikace mela byt in app“) proti falešnému GitHub API (CZEK_UPDATE_API).
+// 1) přenosná exe (CZEK_UPDATE_KIND=portable): vydání 9.9.9 → karta „Nová czek-ai 9.9.9“, „Vyšla nová verze“, hlavní body
+//    z poznámek, Stáhnout (neklikáme – otevřelo by prohlížeč); „Teď ne“ kartu schová a po minutě se nevrátí.
+// 2) nainstalovaná (setup): vydání 9.9.10 → stáhne setup.exe (SHA-256), karta „Stažená a připravená“ + Restartovat.
+// 3) restart: známá novější verze → kontrola hned (ne až za 6 h), karta znovu; zápis „karta v okně“ jen jednou za verzi.
+//   OPENCODE_BIN=<opencode> node test/app-update-notify.js
+'use strict';
+const assert = require('assert');
+const fs = require('fs'); const os = require('os'); const path = require('path'); const http = require('http'); const crypto = require('crypto');
+const { spawn, execFileSync } = require('child_process');
+const cdp = require('./app-cdp');
+
+const CDP = 9383, OC_PORT = 4477;
+const root = path.join(__dirname, '..');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-updnotify-'));
+const x = (k) => { const d = path.join(base, k); fs.mkdirSync(d, { recursive: true }); return d; };
+const ud = x('userdata'); const proj = x('proj'); const tmp = x('tmp');
+fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ router: 'zdarma', lang: 'cs', providers: {}, wizardDone: true, lastCwd: proj }));
+const P = `127.0.0.1:${OC_PORT}`;
+const ev = (js) => Promise.race([cdp.evaluate(CDP, P, js), wait(6000).then(() => null)]).catch(() => null);
+const readLog = () => { const p = path.join(ud, 'zdarma.log'); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''; };
+const settings = () => JSON.parse(fs.readFileSync(path.join(ud, 'settings.json'), 'utf8'));
+
+const setupBody = Buffer.from('MZ fake setup ' + 'y'.repeat(4000));
+let release = null; let apiHits = 0;
+const gh = http.createServer((req, res) => {
+  if (req.url === '/setup.exe') { res.writeHead(200, { 'content-type': 'application/octet-stream' }); res.end(setupBody); return; }
+  apiHits++;
+  res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(release));
+});
+const NOTES = '> [!WARNING]\n> alpha\n\n## Co je nového v 9.9.9\n\n- **Rychlejší start.** Okno je tu za 2 s.\n  - podbod se nepočítá\n- **Karta s novou verzí:** přímo v okně.\n\n## Stažení\n\n- **soubor.exe** nepatří sem\n';
+const rel = (v, port) => ({
+  tag_name: `v${v}-alpha`, draft: false, prerelease: false, html_url: `https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v${v}-alpha`, body: NOTES,
+  assets: [
+    { name: `czek-ai-${v}-portable.exe`, browser_download_url: `http://127.0.0.1:${port}/portable.exe`, size: 1 },
+    { name: `czek-ai-${v}-setup.exe`, browser_download_url: `http://127.0.0.1:${port}/setup.exe`, size: setupBody.length, digest: 'sha256:' + crypto.createHash('sha256').update(setupBody).digest('hex') },
+  ],
+});
+
+async function runApp(kind, until) {
+  const env = { ...process.env, ZDARMA_USER_DATA: ud, XDG_CONFIG_HOME: x('config'), XDG_DATA_HOME: x('data'), XDG_STATE_HOME: x('state'), XDG_CACHE_HOME: x('cache'), ZDARMA_OC_PORT: String(OC_PORT), ZDARMA_BRIDGE_PORT: '4478', ZDARMA_HIDDEN: '1',
+    CZEK_UPDATE_KIND: kind, CZEK_UPDATE_API: `http://127.0.0.1:${gh.address().port}/api`, CZEK_UPDATE_DELAY_MS: '1500', TEMP: tmp, TMP: tmp, CZEK_DESKTOP_DIR: x('desk') };
+  delete env.OPENCODE_CONFIG_DIR; delete env.CZEK_NO_AUTO_UPDATE;
+  const app = spawn(require('electron'), ['.', '--password-store=basic', `--remote-debugging-port=${CDP}`], { cwd: root, env, stdio: 'ignore' });
+  try { return await until(); } finally {
+    try { execFileSync('taskkill', ['/pid', String(app.pid), '/T', '/F'], { stdio: 'ignore' }); } catch {}
+    await wait(2500);
+  }
+}
+const CARD = `(() => { const c = document.querySelector('[data-czek-upgrade]'); if (!c) return null; const r = c.getBoundingClientRect(); const cs = getComputedStyle(c);
+  return { title: c.querySelector('.cu-title')?.textContent, sub: c.querySelector('.cu-sub')?.textContent, items: [...c.querySelectorAll('li')].map((l) => l.textContent),
+    go: c.querySelector('.cu-go')?.textContent, later: c.querySelector('.cu-later')?.textContent, pos: cs.position, right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom), w: Math.round(r.width) }; })()`;
+const card = async (re) => { let t = null; for (let i = 0; i < 150; i++) { t = await ev(CARD); if (t && re.test(t.title || '')) return t; await wait(1000); } return t; };
+
+(async () => {
+  await new Promise((r) => gh.listen(0, '127.0.0.1', r));
+  const port = gh.address().port;
+  try {
+    // 1) přenosná exe → karta se Stáhnout, Teď ne ji schová
+    release = rel('9.9.9', port);
+    await runApp('portable', async () => {
+      const c = await card(/9\.9\.9/);
+      console.log('karta (portable):', JSON.stringify(c));
+      assert.strictEqual(c?.title, 'Nová czek-ai 9.9.9');
+      assert.match(c.sub, /^Vyšla nová verze · teď běží [\d.]+$/);
+      assert.deepStrictEqual(c.items, ['Rychlejší start', 'Karta s novou verzí'], 'hlavní body z poznámek (bez podbodů a oddílu Stažení)');
+      assert.deepStrictEqual([c.go, c.later], ['Stáhnout', 'Teď ne']);
+      assert.deepStrictEqual([c.pos, c.right, c.bottom, c.w], ['fixed', 16, 16, 320], 'vpravo dole, 320 px');
+      if (process.env.SHOT) { await wait(400); await cdp.shot(CDP, P, process.env.SHOT).catch((e) => console.log('snímek nevyšel:', e.message)); console.log('snímek:', process.env.SHOT); }
+      await ev(`document.querySelector('[data-czek-upgrade] .cu-later').click(); 1`);
+      await wait(65000); // kontrola v okně běží každou minutu → karta se nesmí vrátit
+      assert.strictEqual(await ev(`!!document.querySelector('[data-czek-upgrade]')`), false, 'Teď ne: karta zmizí a nevrátí se');
+    });
+    assert.match(readLog(), /\[update\] karta v okně: nová czek-ai 9\.9\.9 \| body: Rychlejší start · Karta s novou verzí/);
+    assert.match(readLog(), /jen upozornit, stránka https:\/\/github\.com\/LukasVitek67\/czek-ai-alpha\/releases\/tag\/v9\.9\.9-alpha/);
+    assert.doesNotMatch(readLog(), /oznámení/, 'žádné oznámení Windows');
+    assert.strictEqual(settings().updateAvail.version, '9.9.9');
+    console.log('ok 1: přenosná exe – karta vpravo dole, body z poznámek, Stáhnout; Teď ne ji schová');
+
+    // 2) nainstalovaná → stáhne a nabídne restart
+    release = rel('9.9.10', port);
+    const c2 = await runApp('setup', () => card(/9\.9\.10/));
+    console.log('karta (setup):', JSON.stringify(c2));
+    assert.strictEqual(c2?.title, 'Nová czek-ai 9.9.10');
+    assert.match(c2.sub, /^Stažená a připravená · teď běží/);
+    assert.strictEqual(c2.go, 'Restartovat do nové verze');
+    assert.match(readLog(), /instalátor připraven .*czek-ai-9\.9\.10-setup\.exe SHA-256 OK/);
+    console.log('ok 2: nainstalovaná – stažení + SHA-256, karta s Restartovat');
+
+    // 3) restart: updateCheckedAt je čerstvý, ale novější verze je známá → kontrola hned, karta znovu
+    const hits = apiHits;
+    const c3 = await runApp('setup', () => card(/9\.9\.10/));
+    assert.strictEqual(c3?.title, 'Nová czek-ai 9.9.10');
+    assert.ok(apiHits > hits, 'po restartu se podívala hned');
+    assert.strictEqual((readLog().match(/karta v okně: nová czek-ai 9\.9\.10/g) || []).length, 1, 'zápis jen jednou za verzi');
+    console.log('ok 3: po restartu karta hned, zápis jednou za verzi');
+    console.log('app-update-notify OK');
+  } finally {
+    gh.close();
+    try { fs.rmSync(base, { recursive: true, force: true }); } catch {}
+  }
+})().catch((e) => { console.error(e); console.error(readLog().split('\n').filter((l) => /update|chyba|error/i.test(l)).slice(-15).join('\n')); process.exitCode = 1; }).finally(() => setTimeout(() => process.exit(), 300));

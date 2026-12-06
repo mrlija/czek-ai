@@ -469,34 +469,72 @@ function initVideoDock() {
   window.addEventListener('resize', place);
 }
 
-// ------------------------------------------------------------ Nová verze na ploše → lišta s restartem
+// ------------------------------------------------------------ Nová verze → karta v okně
+// Karta vpravo dole (uživatel 6. 12.: „notifikace mela byt in app, ne windows notifikace“): nová verze, co je v ní nového
+// (hlavní body z poznámek k vydání) a tlačítko podle druhu: nainstalovaná / plocha / dev = Restartovat do nové verze,
+// přenosná exe a Linux = Stáhnout (stránka vydání). „Teď ne“ kartu schová do dalšího spuštění (sessionStorage per verze).
+// Barvy = tokeny OpenCode (světlý i tmavý motiv), jeden akcent, žádné gradienty.
+const UPD_CSS = `
+[data-czek-upgrade]{position:fixed;right:16px;bottom:16px;z-index:60;width:320px;max-width:calc(100vw - 32px);box-sizing:border-box;padding:14px 16px 12px;border-radius:10px;
+  background:var(--surface-raised-base,#1c1c1c);color:var(--text-base,#a0a0a0);border:1px solid var(--border-weak-base,rgba(127,127,127,.3));
+  box-shadow:0 8px 28px rgba(0,0,0,.28);font-family:inherit;font-size:13px;line-height:18px;animation:czekUpdIn .22s cubic-bezier(.2,.8,.2,1)}
+@keyframes czekUpdIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){[data-czek-upgrade]{animation:none}}
+[data-czek-upgrade] .cu-top{display:flex;align-items:center;gap:8px}
+[data-czek-upgrade] .cu-dot{width:8px;height:8px;border-radius:50%;background:#2f9e5f;flex:none}
+[data-czek-upgrade] .cu-title{font-size:14px;font-weight:600;color:var(--text-strong,#ededed);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-czek-upgrade] .cu-x{background:transparent;border:0;color:var(--text-base,#a0a0a0);cursor:pointer;font-size:14px;line-height:1;padding:4px;border-radius:6px}
+[data-czek-upgrade] .cu-x:hover{background:var(--surface-base-hover,rgba(127,127,127,.12))}
+[data-czek-upgrade] .cu-sub{margin:2px 0 0 16px;font-size:12px}
+[data-czek-upgrade] ul{margin:10px 0 0 16px;padding:0 0 0 16px;list-style:disc}
+[data-czek-upgrade] li{display:list-item;margin:3px 0;color:var(--text-strong,#ededed)}
+[data-czek-upgrade] li::marker{color:var(--text-base,#a0a0a0)}
+[data-czek-upgrade] .cu-act{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
+[data-czek-upgrade] .cu-act button{border-radius:6px;padding:5px 12px;font:inherit;font-weight:600;cursor:pointer}
+[data-czek-upgrade] .cu-go{background:#2f9e5f;color:#fff;border:1px solid #2f9e5f}
+[data-czek-upgrade] .cu-go:hover{background:#278a52}
+[data-czek-upgrade] .cu-go:disabled{opacity:.7;cursor:default}
+[data-czek-upgrade] .cu-later{background:transparent;color:var(--text-strong,#ededed);border:1px solid var(--border-weak-base,rgba(127,127,127,.3))}
+[data-czek-upgrade] button:focus-visible{outline:2px solid #2f9e5f;outline-offset:2px}
+`;
 function initUpgradeBar() {
   let shown = '';
+  const key = (v) => 'czek-upd-later-' + v;
   const check = async () => {
     let u = null;
     try { u = await ipcRenderer.invoke('app:update'); } catch {}
     const old = document.querySelector('[data-czek-upgrade]');
     if (!u) { old?.remove(); shown = ''; return; }
-    if (shown === u.version && old) return;
+    if (shown === u.version) return; // zobrazená, nebo schovaná přes „Teď ne“
+    try { if (sessionStorage.getItem(key(u.version))) { shown = u.version; return; } } catch {}
     old?.remove();
     shown = u.version;
-    const bar = el('div');
-    bar.setAttribute('data-czek-upgrade', '');
-    bar.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:60;display:flex;align-items:center;gap:10px;padding:6px 12px;border-radius:8px;background:#1f6f43;color:#fff;font-size:13px;box-shadow:0 4px 14px rgba(0,0,0,.35)';
-    bar.append(el('span', null, u.dev ? T('oc.devUpgradeReady', { v: u.version, s: u.subject }) : T('oc.upgradeReady', { v: u.version, cur: u.current })));
-    const go = el('button', null, T('oc.upgradeGo'));
-    go.title = T(u.dev ? 'oc.devUpgradeGoTitle' : 'oc.upgradeGoTitle');
-    go.style.cssText = 'background:#fff;color:#1f6f43;border:0;border-radius:5px;padding:3px 10px;font-weight:600;cursor:pointer';
-    go.onclick = async () => { go.disabled = true; go.textContent = T('oc.upgradeBusy'); const ok = await ipcRenderer.invoke('app:upgrade').catch(() => false); if (!ok) { go.disabled = false; go.textContent = T('oc.upgradeGo'); } };
-    const later = el('button', null, '✕');
-    later.title = T('oc.upgradeLater');
-    later.style.cssText = 'background:transparent;color:#fff;border:0;cursor:pointer;font-size:13px';
-    later.onclick = () => bar.remove();
-    bar.append(go, later);
-    document.body.append(bar);
+    if (!document.getElementById('czek-upd-css')) { const st = el('style'); st.id = 'czek-upd-css'; st.textContent = UPD_CSS; document.head.append(st); }
+    const card = el('div');
+    card.setAttribute('data-czek-upgrade', '');
+    card.setAttribute('role', 'status');
+    const top = el('div', 'cu-top');
+    const x = el('button', 'cu-x', '✕');
+    x.title = T('oc.upgradeLater'); x.setAttribute('aria-label', T('oc.upgradeLater'));
+    top.append(el('span', 'cu-dot'), el('span', 'cu-title', u.dev ? T('oc.devUpgradeTitle', { v: u.version }) : T('oc.updCardTitle', { v: u.version })), x);
+    const sub = el('div', 'cu-sub', u.dev ? u.subject : T(u.manual ? 'oc.updCardManual' : u.release ? 'oc.updCardReady' : 'oc.updCardDesktop', { cur: u.current }));
+    card.append(top, sub);
+    const hl = Array.isArray(u.highlights) ? u.highlights.filter((h) => typeof h === 'string' && h).slice(0, 4) : [];
+    if (hl.length) { const ul = el('ul'); for (const h of hl) ul.append(el('li', null, h)); card.append(ul); }
+    const act = el('div', 'cu-act');
+    const later = el('button', 'cu-later', T('oc.upgradeLater'));
+    const go = el('button', 'cu-go', T(u.manual ? 'oc.upgradeDownload' : 'oc.upgradeGo'));
+    go.title = T(u.dev ? 'oc.devUpgradeGoTitle' : u.manual ? 'oc.upgradeDownloadTitle' : u.release ? 'oc.releaseUpgradeGoTitle' : 'oc.upgradeGoTitle');
+    // ruční stažení (přenosná exe, Linux): klik jen otevře stránku vydání, appka běží dál
+    go.onclick = async () => { if (u.manual) { ipcRenderer.invoke('app:upgrade').catch(() => {}); return; } go.disabled = true; go.textContent = T('oc.upgradeBusy'); const ok = await ipcRenderer.invoke('app:upgrade').catch(() => false); if (!ok) { go.disabled = false; go.textContent = T('oc.upgradeGo'); } };
+    const hide = () => { try { sessionStorage.setItem(key(u.version), '1'); } catch {} card.remove(); };
+    later.onclick = hide; x.onclick = hide;
+    act.append(later, go);
+    card.append(act);
+    document.body.append(card);
   };
   check();
-  setInterval(() => { if (!document.querySelector('[data-czek-upgrade]') || shown) check(); }, 60000);
+  setInterval(check, 60000);
 }
 
 // ------------------------------------------------------------ Presety chatu (uživatel 26. 11.)
@@ -524,12 +562,22 @@ const PRESET_CSS = `
 [data-czek-presets] .cp-status{margin:10px 2px 0;min-height:16px;font-size:12px;line-height:16px;color:var(--text-base,#a0a0a0);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 [data-czek-presets] .cp-status code{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;font-size:11.5px;color:var(--text-strong,#ededed)}
 [data-czek-presets] .cp-status.cp-fail{color:var(--text-strong,#ededed)}
+[data-czek-presets] .cp-cell{position:relative;min-width:0}
+[data-czek-presets] .cp-cell>.cp-opt{width:100%;padding-right:40px}
+[data-czek-presets] .cp-opt[data-extra="true"]{background:color-mix(in srgb,var(--c) 7%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--c) 45%,transparent)}
+[data-czek-presets] .cp-plus{all:unset;box-sizing:border-box;position:absolute;top:50%;right:7px;width:24px;height:24px;margin-top:-12px;border-radius:6px;display:grid;place-items:center;cursor:pointer;color:var(--text-base,#a0a0a0);font:500 15px/1 Inter,ui-sans-serif,system-ui,sans-serif;opacity:.55;transition:opacity .16s cubic-bezier(.25,1,.5,1),background-color .16s cubic-bezier(.25,1,.5,1),color .16s}
+[data-czek-presets] .cp-cell:hover .cp-plus,[data-czek-presets] .cp-plus:focus-visible{opacity:1}
+[data-czek-presets] .cp-plus:hover{color:var(--text-strong,#ededed);background:color-mix(in srgb,var(--text-strong,#888) 10%,transparent)}
+[data-czek-presets] .cp-plus:focus-visible{outline:2px solid var(--c);outline-offset:1px}
+[data-czek-presets] .cp-plus[aria-pressed="true"]{opacity:1;color:var(--text-strong,#ededed);background:color-mix(in srgb,var(--c) 22%,transparent)}
+[data-czek-presets] .cp-plus[hidden]{display:none}
 [data-czek-presets] .cp-add{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--text-strong,#888) 11%,transparent)}
 [data-czek-presets] .cp-add .cp-mark{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--text-strong,#888) 45%,transparent)}
 [data-czek-presets] .cp-add .cp-name{font-weight:400;color:var(--text-base,#a0a0a0)}
 [data-czek-presets] .cp-add:hover .cp-name{color:var(--text-strong,#ededed)}
 @media (max-height:720px){[data-czek-presets] .cp-grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}[data-czek-presets] .cp-desc,[data-czek-presets] .cp-hint{display:none}[data-czek-presets] .cp-opt{grid-template-columns:8px minmax(0,1fr);height:32px}[data-czek-presets] .cp-name{overflow:hidden;text-overflow:ellipsis}}
-@media (prefers-reduced-motion:reduce){[data-czek-presets] .cp-opt{transition:none}}`;
+@media (max-height:720px){[data-czek-presets] .cp-cell>.cp-opt{padding-right:34px}[data-czek-presets] .cp-plus{right:5px;width:22px;height:22px;margin-top:-11px}}
+@media (prefers-reduced-motion:reduce){[data-czek-presets] .cp-opt,[data-czek-presets] .cp-plus{transition:none}}`;
 
 function initPresetPicker() {
   const list = Array.isArray(PREFS.presets) ? PREFS.presets.filter((p) => p && typeof p.agent === 'string') : [];
@@ -548,22 +596,56 @@ function initPresetPicker() {
   const press = (e) => { e.dispatchEvent(new PointerEvent('pointerdown', ptr)); e.dispatchEvent(new MouseEvent('mousedown', ptr)); e.dispatchEvent(new PointerEvent('pointerup', ptr)); e.dispatchEvent(new MouseEvent('mouseup', ptr)); e.click(); };
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const focusPrompt = () => { try { promptBox()?.focus(); } catch {} };
+  // Kombinace presetů (uživatel 27. 11.): „+“ u dlaždice (nebo Shift+klik) přidá preset k primárnímu (agent relace).
+  // Výběr v rozepsaném chatu = pending v main (preset-extras.json čte guard); po odeslání 1. zprávy ho převezme relace.
+  const combinable = new Set(list.filter((p) => p.agent !== 'build' && p.agent !== 'plan' && p.skills > 0).map((p) => p.agent));
+  let extras = [];
+  let maxUntil = 0;
+  ipcRenderer.invoke('presets:extras:get', null).then((r) => { if (r && Array.isArray(r.extras)) { extras = r.extras.filter((a) => combinable.has(a)); shown = ''; update(); } }).catch(() => {});
+  const saveExtras = () => ipcRenderer.invoke('presets:extras:set', { extras }).catch(() => null);
+  function toggleExtra(agent) {
+    if (!combinable.has(agent) || agent === (current() || 'build')) return;
+    if (extras.includes(agent)) extras = extras.filter((a) => a !== agent);
+    else if (extras.length >= 4) { maxUntil = Date.now() + 4000; shown = ''; update(); setTimeout(() => { shown = ''; update(); }, 4100); return; }
+    else extras = [...extras, agent];
+    saveExtras();
+    shown = ''; update();
+  }
 
   // zapisuje jen při změně (stavový řádek je mutace DOM → observer → update by jinak běžel každý snímek)
   let shown = '';
   function update() {
     if (!host) return;
     const cur = current() || 'build';
-    for (const b of host.querySelectorAll('.cp-opt[data-agent]')) { const v = String(b.dataset.agent === cur); if (b.getAttribute('aria-checked') !== v) b.setAttribute('aria-checked', v); }
+    // primární preset nemůže být zároveň přidaný
+    if (extras.includes(cur)) { extras = extras.filter((a) => a !== cur); saveExtras(); }
+    for (const b of host.querySelectorAll('.cp-opt[data-agent]')) {
+      const a = b.dataset.agent;
+      const v = String(a === cur); if (b.getAttribute('aria-checked') !== v) b.setAttribute('aria-checked', v);
+      const x = String(extras.includes(a)); if (b.dataset.extra !== x) b.dataset.extra = x;
+      const plus = b.parentElement?.querySelector('.cp-plus');
+      if (plus) {
+        const hide = a === cur || !combinable.has(a);
+        if (plus.hidden !== hide) plus.hidden = hide;
+        if (plus.getAttribute('aria-pressed') !== x) { plus.setAttribute('aria-pressed', x); plus.textContent = x === 'true' ? '−' : '+'; plus.title = T(x === 'true' ? 'oc.presetUncombine' : 'oc.presetCombine'); plus.setAttribute('aria-label', `${plus.title}: ${b.querySelector('.cp-name')?.textContent || a}`); }
+      }
+    }
     const failing = Date.now() < failUntil;
-    const want = failing ? 'fail' : `active:${cur}`;
+    const maxed = Date.now() < maxUntil;
+    const want = failing ? 'fail' : maxed ? 'max' : `active:${cur}:${extras.join('+')}`;
     if (want === shown) return;
     shown = want;
     const status = host.querySelector('.cp-status');
-    status.classList.toggle('cp-fail', failing);
+    status.classList.toggle('cp-fail', failing || maxed);
     if (failing) { status.textContent = T('oc.presetFail'); return; }
+    if (maxed) { status.textContent = T('oc.presetMax'); return; }
     const p = list.find((x) => x.agent === cur) || { agent: cur, skills: 0 };
-    status.replaceChildren(`${T('oc.presetActive')} `, el('code', '', p.agent), ` · ${p.skills ? T('oc.presetSkills', { n: p.skills }) : T('oc.presetAuto')}`);
+    const ex = extras.map((a) => list.find((x) => x.agent === a)).filter(Boolean);
+    const skills = p.skills + ex.reduce((n, x) => n + x.skills, 0);
+    const parts = [`${T('oc.presetActive')} `, el('code', '', p.agent)];
+    if (ex.length) parts.push(` ${T('oc.presetCombined', { names: ex.map((x) => x.name).join(' + ') })}`);
+    parts.push(` · ${skills ? T('oc.presetSkills', { n: skills }) : T('oc.presetAuto')}`);
+    status.replaceChildren(...parts);
   }
   const fail = () => { failUntil = Date.now() + 8000; update(); setTimeout(update, 8100); };
 
@@ -611,7 +693,7 @@ function initPresetPicker() {
       b.style.setProperty('--c', /^#[0-9a-f]{6}$/i.test(p.color || '') ? p.color : '#8A8F98');
       b.title = p.desc || '';
       b.append(el('span', 'cp-mark'), el('span', 'cp-name', p.name || p.agent), el('span', 'cp-desc', p.tag || ''));
-      b.addEventListener('click', () => choose(p.agent));
+      b.addEventListener('click', (e) => { if (e.shiftKey && combinable.has(p.agent)) { toggleExtra(p.agent); focusPrompt(); } else choose(p.agent); });
       // náhled: plný popis ve stavovém řádku při najetí / fokusu
       const peek = () => { if (!busy && Date.now() >= failUntil) { status.classList.remove('cp-fail'); status.textContent = p.desc || p.name; shown = 'peek'; } };
       b.addEventListener('mouseenter', peek);
@@ -626,7 +708,18 @@ function initPresetPicker() {
         e.preventDefault();
         all[(to + all.length) % all.length].focus();
       });
-      grid.append(b);
+      // „+“ = přidat do kombinace (samostatné tlačítko vedle dlaždice, tlačítko v tlačítku HTML nedovolí)
+      const cell = el('div', 'cp-cell');
+      cell.style.setProperty('--c', b.style.getPropertyValue('--c'));
+      cell.append(b);
+      if (combinable.has(p.agent)) {
+        const plus = el('button', 'cp-plus');
+        plus.type = 'button';
+        plus.hidden = true; // zobrazí update() podle primárního presetu
+        plus.addEventListener('click', () => toggleExtra(p.agent));
+        cell.append(plus);
+      }
+      grid.append(cell);
     }
     // vlastní presety: editor (dialog) – nový preset, úprava, smazání
     const add = el('button', 'cp-opt cp-add');
@@ -642,8 +735,26 @@ function initPresetPicker() {
     return h;
   }
 
+  let wasNew = isNew();
+  // odeslání z rozepsaného chatu (Enter v poli promptu / tlačítko odeslat) – jen pak patří kombinace vzniklé relaci
+  let sentAt = 0;
+  document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && isNew() && e.target?.closest?.('form')?.contains(promptBox())) sentAt = Date.now(); }, true);
+  document.addEventListener('click', (e) => { if (isNew() && e.target?.closest?.('form button[type="submit"], form [data-action="prompt-submit"]')) sentAt = Date.now(); }, true);
+  document.addEventListener('submit', () => { if (isNew()) sentAt = Date.now(); }, true);
   const check = () => {
-    if (!isNew()) {
+    const nowNew = isNew();
+    if (nowNew !== wasNew) {
+      wasNew = nowNew;
+      const sid = location.pathname.match(/\/session\/([\w-]{4,80})/)?.[1];
+      if (nowNew) { if (extras.length) saveExtras(); }
+      else if (extras.length) {
+        // rozepsaný chat se právě stal relací → kombinace patří jí (guard ji mezitím převzal z pending)
+        if (sid && Date.now() - sentAt < 60000) { ipcRenderer.invoke('presets:extras:set', { sid, extras, adopt: true }).catch(() => null); extras = []; }
+        // odchod do jiného chatu bez odeslání → pending pryč (jinak by ho převzal starý chat), výběr zůstane rozepsanému
+        else ipcRenderer.invoke('presets:extras:set', { extras: [] }).catch(() => null);
+      }
+    }
+    if (!nowNew) {
       if (host) { host.remove(); host = null; }
       if (logo) { logo.style.display = ''; logo = null; }
       return;
@@ -923,6 +1034,78 @@ function initTeacherSwitch() {
   window.addEventListener('resize', place);
 }
 
+// ------------------------------------------------------------ Plátno: FigCraft v panelu vedle chatu (uživatel 2. 12.:
+// „integrované v appce samotné, ne další okno“). Editor = webové vydání FigCraftu (src/figcraft.js) v iframe; agent ho
+// ovládá přes main (src/designMain.js → window.figcraft v rámu). Tlačítko „Plátno“ vpravo nahoře, Ctrl+Shift+G (menu).
+const FC_CSS = `[data-czek-fc]{position:fixed;top:0;right:0;bottom:0;z-index:44;display:none;flex-direction:column;width:var(--czek-fc-w,50vw);min-width:360px;max-width:calc(100vw - 360px);background:var(--background-base,#0c0c0c);box-shadow:-1px 0 0 color-mix(in srgb,var(--text-strong,#ededed) 14%,transparent)}
+html.czek-fc-open [data-czek-fc]{display:flex}
+html.czek-fc-open body{margin-right:var(--czek-fc-w,50vw)!important;width:auto!important}
+[data-czek-fc] .fc-bar{display:flex;align-items:center;gap:8px;height:36px;padding:0 8px 0 12px;font:500 12px/1 Inter,ui-sans-serif,system-ui,sans-serif;color:var(--text-base,#a0a0a0)}
+[data-czek-fc] .fc-bar b{color:var(--text-strong,#ededed);font-weight:600}
+[data-czek-fc] .fc-sp{flex:1}
+[data-czek-fc] .fc-x{all:unset;width:26px;height:26px;border-radius:7px;display:grid;place-items:center;cursor:pointer;color:var(--text-base,#a0a0a0)}
+[data-czek-fc] .fc-x:hover{color:var(--text-strong,#ededed);background:color-mix(in srgb,var(--text-strong,#ededed) 8%,transparent)}
+[data-czek-fc] .fc-x:focus-visible,[data-czek-fc-btn]:focus-visible{outline:2px solid var(--text-strong,#ededed);outline-offset:2px}
+[data-czek-fc] iframe{flex:1;width:100%;border:0;background:#2c2c2c}
+[data-czek-fc] .fc-msg{flex:1;display:grid;place-items:center;padding:24px;text-align:center;font:13px/1.5 Inter,ui-sans-serif,system-ui,sans-serif;color:var(--text-base,#a0a0a0)}
+[data-czek-fc] .fc-grip{position:absolute;left:-3px;top:0;bottom:0;width:6px;cursor:col-resize}
+[data-czek-fc-btn]{position:fixed;top:12px;right:56px;z-index:45;display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:0;border-radius:7px;background:var(--surface-raised-base,#1c1c1c);box-shadow:0 0 0 .5px color-mix(in srgb,var(--text-strong,#ededed) 16%,transparent);color:var(--text-base,#a0a0a0);font:500 12px/1 Inter,ui-sans-serif,system-ui,sans-serif;cursor:pointer}
+[data-czek-fc-btn]:hover,[data-czek-fc-btn][aria-pressed="true"]{color:var(--text-strong,#ededed)}
+html.czek-fc-open [data-czek-fc-btn]{display:none}`;
+function initFigcraftDock() {
+  if (window.__CZEK_WEB__) return; // ve VS Code (webový most) agent rám panelu nevidí → jen v okně czek-ai
+  const style = document.createElement('style');
+  style.textContent = FC_CSS;
+  document.head.append(style);
+  const W_KEY = 'czek-fc-w';
+  let w = 0; try { w = Number(localStorage.getItem(W_KEY)) || 0; } catch {}
+  const setW = (px) => { w = Math.max(360, Math.min(innerWidth - 360, Math.round(px))); document.documentElement.style.setProperty('--czek-fc-w', w + 'px'); };
+  setW(w || innerWidth * 0.55);
+  const dock = el('div'); dock.setAttribute('data-czek-fc', '');
+  const bar = el('div', 'fc-bar');
+  const title = el('b', '', T('oc.fcTitle'));
+  const close = el('button', 'fc-x', '\u00d7'); close.type = 'button'; close.title = T('oc.fcClose'); close.setAttribute('aria-label', T('oc.fcClose'));
+  bar.append(title, el('span', '', 'FigCraft'), el('span', 'fc-sp'), close);
+  const body = el('div', 'fc-msg', T('oc.fcLoading'));
+  const grip = el('div', 'fc-grip');
+  dock.append(grip, bar, body);
+  const btn = el('button'); btn.type = 'button'; btn.setAttribute('data-czek-fc-btn', ''); btn.textContent = T('oc.fcTitle'); btn.title = T('oc.fcBtnTitle');
+  document.body.append(dock, btn);
+  let frame = null; let url = null;
+  const mount = (u) => {
+    if (!u) return;
+    url = u;
+    if (frame && frame.src === u) return;
+    frame = document.createElement('iframe');
+    frame.title = T('oc.fcTitle');
+    frame.allow = 'clipboard-read; clipboard-write; fullscreen';
+    frame.addEventListener('load', () => { let n = 0; const t = setInterval(() => { ipcRenderer.invoke('fc:loaded').catch(() => {}); if (++n > 40) clearInterval(t); }, 1500); });
+    frame.src = u;
+    body.replaceWith(frame);
+  };
+  const open = async (u) => {
+    document.documentElement.classList.add('czek-fc-open');
+    btn.setAttribute('aria-pressed', 'true');
+    mount(u || url || await ipcRenderer.invoke('fc:url').catch(() => null));
+    if (!url) body.textContent = T('oc.fcDownloading');
+  };
+  const hide = () => { document.documentElement.classList.remove('czek-fc-open'); btn.setAttribute('aria-pressed', 'false'); };
+  btn.addEventListener('click', () => open());
+  close.addEventListener('click', hide);
+  ipcRenderer.on('fc:show', (_e, u) => open(u));
+  ipcRenderer.on('fc:toggle', (_e, u) => (document.documentElement.classList.contains('czek-fc-open') ? hide() : open(u)));
+  ipcRenderer.on('fc:url', (_e, u) => { if (document.documentElement.classList.contains('czek-fc-open')) mount(u); else url = u; });
+  ipcRenderer.on('fc:error', (_e, msg) => { if (!frame) body.textContent = T('oc.fcError', { err: String(msg || '') }); });
+  grip.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); grip.setPointerCapture(e.pointerId);
+    if (frame) frame.style.pointerEvents = 'none';
+    const mv = (m) => setW(innerWidth - m.clientX);
+    const up = () => { grip.removeEventListener('pointermove', mv); grip.removeEventListener('pointerup', up); if (frame) frame.style.pointerEvents = ''; try { localStorage.setItem(W_KEY, String(w)); } catch {} };
+    grip.addEventListener('pointermove', mv); grip.addEventListener('pointerup', up);
+  });
+  addEventListener('resize', () => setW(w));
+}
+
 // ------------------------------------------------------------ Vložení textu z VS Code (rozšíření czek-ai, src/webBridge.js)
 // „Zeptat se na výběr“, „Opravit chybu“ … ve VS Code → text do pole promptu (jen stránka se stejnou složkou projektu).
 function initVscodeInsert() {
@@ -935,12 +1118,12 @@ function initVscodeInsert() {
     return '';
   };
   const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  ipcRenderer.on('vscode:insert', (_e, d) => {
-    if (!d || typeof d.text !== 'string') return;
+  let waiting = null; // text čekající na pole promptu (okno se zrovna načítá / přechází do projektu – plátno, 2. 12.)
+  const insert = (d) => {
     const here = dirOfPage();
-    if (d.dir && here && norm(d.dir) !== norm(here)) return;
+    if (d.dir && here && norm(d.dir) !== norm(here)) return false;
     const box = document.querySelector('[aria-label="Prompt"]') || document.querySelector('form [contenteditable="true"]') || document.querySelector('textarea');
-    if (!box) return;
+    if (!box) return false;
     box.focus();
     const sel = window.getSelection();
     if (box.isContentEditable && sel) { sel.selectAllChildren(box); sel.collapseToEnd(); }
@@ -949,6 +1132,14 @@ function initVscodeInsert() {
       if (box.isContentEditable) box.append(document.createTextNode(pre + d.text)); else box.value += pre + d.text;
       box.dispatchEvent(new InputEvent('input', { bubbles: true }));
     }
+    return true;
+  };
+  ipcRenderer.on('vscode:insert', (_e, d) => {
+    if (!d || typeof d.text !== 'string') return;
+    if (insert(d)) return;
+    if (waiting) clearInterval(waiting.timer);
+    const until = Date.now() + 60000;
+    waiting = { d, timer: setInterval(() => { if (insert(waiting.d) || Date.now() > until) { clearInterval(waiting.timer); waiting = null; } }, 300) };
   });
 }
 
@@ -969,7 +1160,7 @@ function initBlankWatch() {
   let card = null; let auto = false; let busy = false;
   // obsah OpenCode bez vlastních prvků czek-ai (tento stav, přehrávač, lišty) – jinak by se stav sám „vyplnil“ a blikal
   // noscript: jeho text („You need to enable JavaScript…“) innerText vrací, i když se nekreslí → prázdná stránka by nebyla prázdná
-  const OWN = 'script,style,noscript,[data-czek-blank],[data-czek-video],[data-czek-upgrade],[data-czek-teacher],dialog[data-czek-cpe]';
+  const OWN = 'script,style,noscript,[data-czek-blank],[data-czek-video],[data-czek-upgrade],[data-czek-teacher],dialog[data-czek-cpe],[data-czek-fc],[data-czek-fc-btn]';
   const empty = () => {
     const b = document.body;
     if (!b) return true;
@@ -1016,7 +1207,7 @@ function initBlankWatch() {
 
 // každá část zvlášť: chyba jedné (např. v prohlížeči přes most bez Electronu) nesmí vypnout ostatní
 window.addEventListener('DOMContentLoaded', () => {
-  for (const f of [initLimits, initActive, initModelPopupBar, initNoModelsWatch, initVideoDock, initUpgradeBar, initPresetPicker, initTeacherSwitch, initVscodeInsert, initBlankWatch]) {
+  for (const f of [initLimits, initActive, initModelPopupBar, initNoModelsWatch, initVideoDock, initUpgradeBar, initPresetPicker, initTeacherSwitch, initVscodeInsert, initBlankWatch, initFigcraftDock]) {
     try { f(); } catch (e) { try { console.error('[czek-ai]', f.name, e); window.__czekErr = `${f.name}: ${e && e.message}`; } catch {} }
   }
 });

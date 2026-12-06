@@ -31,7 +31,7 @@ async function run(oc, env, proj, port, upPort) {
   const q = '?directory=' + encodeURIComponent(proj);
   const post = async (p, body) => (await fetch(u + p + q, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
   try {
-    for (let i = 0; i < 80; i++) { try { if ((await fetch(u + '/')).ok) break; } catch {} await new Promise((r) => setTimeout(r, 500)); }
+    for (let i = 0; i < 80; i++) { try { if ((await fetch(u + '/', { signal: AbortSignal.timeout(3000) })).ok) break; } catch {} await new Promise((r) => setTimeout(r, 500)); }
     const s = await post('/session', {});
     for (const text of ['hi', 'second message']) await post(`/session/${s.id}/message`, { model: { providerID: 'zdarma', modelID: 'max' }, parts: [{ type: 'text', text }] });
     return seen;
@@ -72,7 +72,12 @@ async function run(oc, env, proj, port, upPort) {
     assert.ok(off.length >= 1 && off.every((sys) => !/How you work \(always on\)/.test(sys)), 'no method when off');
     // každý skill zmíněný ve směrovači existuje ve skills/ (jinak by ho agent nemohl načíst)
     const routed = [...fs.readFileSync(SKILL, 'utf8').split('## Skill router')[1].matchAll(/`([a-z0-9-]+)`/g)].map((m) => m[1]);
-    const missing = [...new Set(routed)].filter((n) => !fs.existsSync(path.join(__dirname, '..', 'skills', n, 'SKILL.md')));
+    const remote = new Set(require('../src/remoteSkills').manifest(path.join(__dirname, '..', 'skills')).map((x) => x.name)); // stahované na pozadí
+    // OpenCode zná skill pod jménem z frontmatteru (`name:`), ne podle složky (6. 12.: vercel-* ve složkách bez předpony)
+    const bundleDir = path.join(__dirname, '..', 'skills');
+    const known = new Set(fs.readdirSync(bundleDir).filter((d) => fs.existsSync(path.join(bundleDir, d, 'SKILL.md')))
+      .map((d) => (fs.readFileSync(path.join(bundleDir, d, 'SKILL.md'), 'utf8').match(/^name:\s*["']?([a-z0-9-]+)/m) || [])[1]).filter(Boolean));
+    const missing = [...new Set(routed)].filter((n) => !remote.has(n) && !known.has(n));
     assert.deepStrictEqual(missing, [], 'every routed skill is bundled');
     console.log(`oc-method OK (zapnuto: postup + směrovač v systémovém promptu všech ${on.length} dotazů; vypnuto: pryč; ${new Set(routed).size} skills ve směrovači existuje)`);
   } finally {

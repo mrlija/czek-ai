@@ -25,7 +25,9 @@ try {
   for (const p of spec.presets) {
     assert.ok(p.name.cs && p.name.en && p.desc.cs && p.desc.en, `${p.id}: texty cs/en`);
     assert.match(p.color, /^#[0-9a-f]{6}$/i, `${p.id}: barva`);
-    for (const s of p.skills) assert.ok(fs.existsSync(path.join(root, 'skills', s, 'SKILL.md')), `${p.id}: skill ${s} existuje`);
+    // skill přibalený, nebo stahovaný na pozadí (skills/remote.json, připnutý commit)
+    const remote = new Set(require('../src/remoteSkills').manifest(path.join(root, 'skills')).map((x) => x.name));
+    for (const s of p.skills) assert.ok(fs.existsSync(path.join(root, 'skills', s, 'SKILL.md')) || remote.has(s), `${p.id}: skill ${s} existuje`);
     if (p.agent !== 'build') assert.ok(!['plan', 'general', 'explore', 'title', 'summary', 'compaction'].includes(p.agent), `${p.id}: agent nekoliduje s vestavěným`);
   }
   const data = oc.presetsData('cs');
@@ -41,7 +43,7 @@ try {
 
   // 2) konfigurace: primární agenti bez promptu, reviewer zachován, agent uživatele nepřepsán, presets.json pro guard
   const cfg = { agent: { reviewer: { mode: 'subagent', description: 'Independent reviewer' }, backend: { mode: 'primary', description: 'Můj vlastní backend agent', prompt: 'moje' } } };
-  const on = oc.applyPresets(cfg, true, new Set(['impeccable', 'ui-ux-pro-max', 'czek-frontend', 'czek-debugging']));
+  const on = oc.applyPresets(cfg, true, new Set(['impeccable', 'antislop-ui', 'czek-frontend', 'czek-debugging']));
   assert.ok(cfg.agent.reviewer, 'reviewer zůstal');
   assert.strictEqual(cfg.agent.backend.prompt, 'moje', 'vlastní agent uživatele se stejným jménem nepřepsán');
   assert.ok(!on.includes('backend'), 'preset kolidující s agentem uživatele vynechán');
@@ -49,7 +51,7 @@ try {
   assert.ok(wd && wd.mode === 'primary' && wd.description.startsWith(oc.PRESET_MARK) && !('prompt' in wd), 'web-design = primární agent bez vlastního promptu');
   assert.strictEqual(on.length, withPlan.length - 1, 'všechny presety s plánem kromě kolidujícího');
   const g = JSON.parse(fs.readFileSync(path.join(oc.GUARD_DIR(), 'presets.json'), 'utf8'));
-  assert.deepStrictEqual(g.agents['web-design'].skills, ['czek-frontend', 'ui-ux-pro-max', 'impeccable'], 'jen povolené skills, v pořadí presetu');
+  assert.deepStrictEqual(g.agents['web-design'].skills, ['czek-frontend', 'impeccable', 'antislop-ui'], 'jen povolené skills, v pořadí presetu');
   assert.ok(g.agents['web-design'].plan.includes('## Plan'));
   assert.ok(!g.agents.build && !g.agents.general, 'obecný chat bez dat');
 

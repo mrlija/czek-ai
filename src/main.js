@@ -225,9 +225,16 @@ function decLegacy(s) {
   } catch { return ''; }
 }
 
+let plainKeysWarned = false;
 function enc(s) {
   if (!s) return '';
   if (safeStorage.isEncryptionAvailable()) return 'enc:' + safeStorage.encryptString(s).toString('base64');
+  // Bez keyringu (headless Linux, zamčená schránka) safeStorage nešifruje a klíče by zůstaly v
+  // settings.json čitelně – aspoň to explicitně nahlásit do logu, nikdy ne mlčky (hlídá test/keysync.js).
+  if (!plainKeysWarned) {
+    plainKeysWarned = true;
+    logLine('[keys] safeStorage není k dispozici (žádný keyring) – klíče se ukládají nešifrovaně do settings.json');
+  }
   return s;
 }
 function dec(s) {
@@ -855,7 +862,7 @@ function sysInfo() {
 function leanSkills() {
   if (settings.ocAllSkills === true) return null;
   // czek-method je trvale v pokynech (instructions) → v seznamu skills by byl podruhé
-  const names = skills.bundled(SKILLS_BUNDLE()).filter((n) => !/^(caveman|cavecrew)/.test(n) && n !== 'czek-method');
+  const names = [...skills.bundled(SKILLS_BUNDLE()), ...remoteSkillExtras().map((x) => x.name)].filter((n) => !/^(caveman|cavecrew)/.test(n) && n !== 'czek-method');
   return names.length ? [...names, 'customize-opencode'] : null;
 }
 
@@ -878,6 +885,7 @@ async function syncOpencodeConfig(so = {}) {
         reviewer: settings.ocReviewer !== false, // kontroloví subagenti reviewer a reviewer-alt (výchozí zapnuto)
         caveman: settings.caveman !== false, // skill caveman trvale zapnutý (vypíná se v menu)
         presets: settings.presets !== false, // presety chatu: agenti + plán a skills přes czek-guard (vypíná se v menu)
+        extrasState: extrasState(), // kombinace presetů po relacích
         teacher: settings.teacher !== false && opencode.teacherAvailable(), teacherState: teacherState(), // pravidla učitele: příkazy kitu + stav po relacích
         customPresets: settings.customPresets, // vlastní presety uživatele (editor ve výběru presetu)
         cavemanSkill: path.join(SKILLS_BUNDLE(), 'caveman', 'SKILL.md'),
@@ -897,7 +905,7 @@ async function syncOpencodeConfig(so = {}) {
     migrateDefault: !settings.ocDefaultMaxDone, // jednou: dřívější výchozí High → Max
     fullAuto: settings.ocFullAuto === true,
     presets: settings.presets !== false,
-    teacher: settings.teacher !== false && opencode.teacherAvailable(), teacherState: teacherState(),
+    teacher: settings.teacher !== false && opencode.teacherAvailable(), teacherState: teacherState(), extrasState: extrasState(),
     customPresets: settings.customPresets,
     sysInfo: settings.sysContext !== false ? sysInfo() : null,
     settings,
@@ -960,6 +968,7 @@ function opencodeMenu() {
           click: (item) => { settings.fullLog = item.checked; saveSettings(); if (item.checked) startFullLog(); else stopFullLog(); },
         },
         { label: I18N.t('menu.monitor'), accelerator: 'Ctrl+Shift+D', click: () => openMonitorWindow() },
+        { label: I18N.t('menu.design'), accelerator: 'Ctrl+Shift+G', click: () => designCanvas?.toggle() },
         { label: I18N.t('menu.openLogs'), click: () => { fs.mkdirSync(FULLLOG_DIR(), { recursive: true }); shell.openPath(FULLLOG_DIR()); } },
         {
           label: I18N.t('menu.selfReport'),
@@ -1270,8 +1279,20 @@ let skillStatus = [];
 let skillsWin = null;
 
 /** Nainstaluje / aktualizuje přibalené skills do složky skills v konfiguraci OpenCode. */
+// Skills stažené na pozadí (skills/remote.json, src/remoteSkills.js – taste-skill ~36 MB se do instalátoru nevejde)
+const REMOTE_SKILLS = () => path.join(DATA(), 'skills-remote');
+const remoteSkillExtras = () => { try { const rs = require('./remoteSkills'); return rs.extras(REMOTE_SKILLS(), rs.manifest(SKILLS_BUNDLE())); } catch { return []; } };
+async function ensureRemoteSkills() {
+  if (settings.remoteSkills === false || process.env.ZDARMA_SKIP_NET || (process.env.ZDARMA_USER_DATA && !process.env.CZEK_REMOTE_SKILLS)) return null;
+  const rs = require('./remoteSkills');
+  const list = rs.manifest(SKILLS_BUNDLE()).filter((s) => !rs.ready(REMOTE_SKILLS(), s));
+  if (!list.length) return [];
+  const r = await rs.ensureAll(REMOTE_SKILLS(), list, { log: logLine, base: process.env.CZEK_REMOTE_SKILLS_BASE || undefined });
+  if (r.some((x) => x.ok)) { syncSkills(); refreshOpencodeModels().catch(() => {}); } // nové skills + presety s nimi → OpenCode je načte (restart až nic neběží)
+  return r;
+}
 function syncSkills() {
-  try { skillStatus = skills.sync({ bundleDir: SKILLS_BUNDLE(), targetDir: SKILLS_TARGET(), version: VERSION }); } catch (e) { console.warn('[skills]', e.message); }
+  try { skillStatus = skills.sync({ bundleDir: SKILLS_BUNDLE(), targetDir: SKILLS_TARGET(), version: VERSION, extra: remoteSkillExtras() }); } catch (e) { console.warn('[skills]', e.message); }
   return skillStatus;
 }
 
@@ -1410,6 +1431,16 @@ ipcMain.handle('monitor:report', async (e) => { if (!fromMonitor(e)) return ''; 
 ipcMain.handle('monitor:copy', (e, text) => { if (fromMonitor(e) && typeof text === 'string') require('electron').clipboard.writeText(text.slice(0, 2_000_000)); });
 ipcMain.handle('monitor:fullLog', (e, on) => { if (!fromMonitor(e)) return false; settings.fullLog = !!on; saveSettings(); if (on) startFullLog(); else stopFullLog(); return !!fullLog; });
 ipcMain.handle('oc:openMonitor', (e) => { if (fromOcOrBridge(e)) { openMonitorWindow(); return true; } return false; });
+// Plátno (uživatel 2. 12.: „ekvivalent Claude Design přímo v appce, který agent umí perfektně ovládat“; jádro = FigCraft,
+// panel v okně OpenCode, ne další okno): src/figcraft.js, src/designMain.js, ocPreload.js initFigcraftDock
+ipcMain.handle('fc:url', (e) => (fromOc(e) && designCanvas ? designCanvas.url() : null));
+ipcMain.handle('fc:loaded', (e) => { if (fromOc(e) && designCanvas) designCanvas.panelReady(); return true; });
+let designCanvas = null;
+async function startDesign() {
+  if (designCanvas || settings.design === false) return;
+  designCanvas = require('./designMain').initDesign({ settings: () => settings, log: logLine, ocWin: () => ocWin, dataDir: DATA() });
+  try { await designCanvas.start(); } catch (e) { logLine('[plátno] server se nespustil', e.message); }
+}
 
 // Hlavní skript rozhraní OpenCode se při načtení upraví (viz ocPatch.js); ostatní požadavky projdou beze změny.
 let ocPatchInstalled = false;
@@ -1428,11 +1459,12 @@ function installOcPatch() {
   });
   ses.protocol.handle('http', async (req) => {
     const res = await ses.fetch(req, { bypassCustomProtocolHandlers: true });
-    // mini přehrávač nad promptem (ocPreload.initVideoDock): povolit jen rámeček YouTube, nic dalšího
+    // mini přehrávač nad promptem (ocPreload.initVideoDock): rámeček YouTube; plátno (FigCraft v panelu): server plátna
     const csp = res.headers.get('content-security-policy');
     if (csp && req.url.startsWith(ocOrigin()) && !/frame-src/i.test(csp)) {
       const headers = new Headers(res.headers);
-      headers.set('content-security-policy', csp + '; frame-src https://www.youtube-nocookie.com https://www.youtube.com');
+      const canvas = designCanvas?.server?.port ? ` http://127.0.0.1:${designCanvas.server.port}` : '';
+      headers.set('content-security-policy', csp + '; frame-src https://www.youtube-nocookie.com https://www.youtube.com' + canvas);
       headers.delete('content-length');
       headers.delete('content-encoding');
       return new Response(await res.arrayBuffer(), { status: res.status, headers });
@@ -1551,6 +1583,36 @@ ipcMain.handle('teacher:set', (e, d) => {
   logLine('[učitel] pravidla učitele', d.on ? 'zapnutá' : 'vypnutá', d.sid ? 'v relaci ' + d.sid : 'v rozepsaném chatu');
   return { on: d.on, explicit: true, default: settings.teacherDefault === true };
 });
+// Kombinace presetů (uživatel 27. 11.): k presetu chatu (agent relace) přidané další presety. Stav po relacích
+// settings.presetExtras; výběr v rozepsaném chatu (bez id) = pending, převezme ho 1. zpráva (guard, preset-extras.json).
+const EXTRA_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const cleanExtras = (a) => (Array.isArray(a) ? [...new Set(a.filter((x) => typeof x === 'string' && EXTRA_RE.test(x)))].slice(0, 4) : []);
+function extrasState() {
+  const sessions = settings.presetExtras && typeof settings.presetExtras === 'object' ? settings.presetExtras : {};
+  const p = settings.presetExtrasPending;
+  return { sessions, pending: p && Date.now() - p.at < 15 * 60e3 ? p : null };
+}
+const saveExtras = () => { saveSettings(); if (settings.presets !== false) opencode.writeExtrasState(extrasState(), true); };
+ipcMain.handle('presets:extras:get', (e, sid) => {
+  if (!fromOcOrBridge(e)) return null;
+  const st = extrasState();
+  if (typeof sid === 'string' && Object.prototype.hasOwnProperty.call(st.sessions, sid)) return { extras: st.sessions[sid], explicit: true };
+  return { extras: typeof sid === 'string' ? [] : (st.pending?.extras || []), explicit: false };
+});
+ipcMain.handle('presets:extras:set', (e, d) => {
+  if (!fromOcOrBridge(e) || !Array.isArray(d?.extras)) return null;
+  const extras = cleanExtras(d.extras);
+  if (typeof d.sid === 'string' && /^[\w-]{4,80}$/.test(d.sid)) {
+    const s = { ...(settings.presetExtras || {}) };
+    delete s[d.sid]; s[d.sid] = extras;
+    const keys = Object.keys(s); if (keys.length > 500) for (const k of keys.slice(0, keys.length - 500)) delete s[k];
+    settings.presetExtras = s;
+    if (d.adopt) settings.presetExtrasPending = null;
+  } else settings.presetExtrasPending = extras.length ? { extras, at: Date.now() } : null;
+  saveExtras();
+  logLine('[presety] kombinace', extras.length ? extras.join(' + ') : 'žádná', d.sid ? 'v relaci ' + d.sid : 'v rozepsaném chatu');
+  return { extras, explicit: true };
+});
 // Presety chatu pro výběr v nové relaci (src/presets): jen ty s plánem (= agent v konfiguraci OpenCode) + obecný chat
 function uiPresets() {
   try {
@@ -1656,6 +1718,15 @@ ipcMain.handle('presets:generate', async (e, p) => {
     return { ok: false, error: I18N.t('oc.cpErrGen', { why: err.name === 'TimeoutError' ? 'timeout' : err.message }) };
   }
 });
+// ---------------------------------------------------------------- agent-browser (vercel-labs, Apache-2.0)
+async function ensureAgentBrowser() {
+  if (settings.agentBrowser === false || process.env.ZDARMA_SKIP_NET || (process.env.ZDARMA_USER_DATA && !process.env.CZEK_AGENT_BROWSER)) return null;
+  const ab = require('./agentBrowser');
+  if (ab.ready(DATA())) return { ok: true, skipped: true };
+  const nd = findNode();
+  const npmCli = nd?.node ? require('./installer').npmCliFor(nd.node) : null;
+  return ab.install(DATA(), { node: nd?.node, npmCli, log: logLine });
+}
 // ---------------------------------------------------------------- integrace do VS Code (src/webBridge.js, vscode/czek-ai)
 // Rozšíření czek-ai ve VS Code čte <userData>/vscode.json { port, token } a ukazuje stránku mostu (OpenCode + funkce
 // czek-ai) v panelu; modely czek-ai nabízí i vestavěnému chatu VS Code (/__czek/v1, stejná cesta jako agent).
@@ -1724,14 +1795,66 @@ const devUpdate = require('./devUpdate');
 const DEV_DIR = app.isPackaged ? null : devUpdate.devRoot(path.join(__dirname, '..'));
 let devPending = null;
 const devArgs = () => process.argv.slice(1).filter((a) => a !== '--dev-updated');
+// Nainstalovaná verze (czek-ai-X.Y.Z-setup.exe): nové vydání z GitHubu stáhne na pozadí (src/releaseUpdate.js),
+// lišta pak nabídne restart do něj. Kontrola 30 s po startu a pak každých 6 h; CZEK_NO_AUTO_UPDATE=1 vypne.
+const releaseUpdate = require('./releaseUpdate');
+// Přenosná exe a Linux (uživatel 6. 12.: „chci aby appka sama kontrolovala aktualizace, a pripadne aby na uzivatele
+// vyskocila notifikace na update“) se jen podívají a upozorní: lišta + oznámení s odkazem na stránku vydání.
+// CZEK_UPDATE_KIND=setup|portable|linux vynutí druh (testy ze zdrojáků), CZEK_UPDATE_API = jiná adresa API (testy).
+const UPDATE_KIND = process.env.CZEK_NO_AUTO_UPDATE ? null : process.env.CZEK_UPDATE_KIND
+  || (!app.isPackaged ? null : process.platform === 'win32' ? (process.env.PORTABLE_EXECUTABLE_FILE ? 'portable' : 'setup') : process.platform === 'linux' ? 'linux' : null);
+const INSTALLED = UPDATE_KIND === 'setup';
+// Oznámení Windows patří k zástupci ze Start menu (instalátor mu dá AUMID = appId). Bez toho by po tiché instalaci
+// (appku spustí instalátor, ne zástupce) oznámení nemusela jít zobrazit.
+if (process.platform === 'win32' && app.isPackaged && !process.env.PORTABLE_EXECUTABLE_FILE) app.setAppUserModelId('cz.lukasvitek.czekai');
+let relPending = null; // { version, file } – stažený instalátor (setup)
+let relAvail = null;   // { version, page } – novější vydání ke stažení ručně (portable, linux)
+let relBusy = false;
+async function releaseCheck() {
+  if (!UPDATE_KIND || relBusy) return;
+  relBusy = true;
+  try {
+    const rel = await releaseUpdate.check(VERSION, { kind: UPDATE_KIND });
+    settings.updateCheckedAt = Date.now(); saveSettings();
+    if (!rel) return;
+    if (!INSTALLED) {
+      if (relAvail?.version !== rel.version) logLine('[update] nové vydání', rel.version, '(běží', VERSION + ') → jen upozornit, stránka', rel.page);
+      relAvail = { version: rel.version, page: rel.page, highlights: rel.highlights || [] };
+      rememberUpdate(rel);
+      return;
+    }
+    if (relPending && relPending.version === rel.version) return;
+    logLine('[update] nové vydání', rel.version, '(běží', VERSION + ') → stahuji', rel.name);
+    const file = await releaseUpdate.download(rel, path.join(app.getPath('temp'), 'czek-ai-update'));
+    relPending = { version: rel.version, file, highlights: rel.highlights || [] };
+    logLine('[update] instalátor připraven', file, rel.sha256 ? 'SHA-256 OK' : '(bez SHA-256 z GitHubu, jen velikost)');
+    rememberUpdate(rel);
+  } catch (e) {
+    logLine('[update] kontrola/stažení nevyšlo:', e.message);
+  } finally { relBusy = false; }
+}
+// Oznámení o nové verzi je karta v okně OpenCode (src/ocPreload.js initUpgradeBar; uživatel 6. 12.: „notifikace mela byt
+// in app, ne windows notifikace“). Známou novější verzi si pamatujeme (settings.updateAvail) → po restartu se karta
+// ukáže hned (kontrola proběhne bez čekání na 6 h), ne až za dalších 6 h.
+function rememberUpdate(rel) {
+  if (settings.updateAvail?.version === rel.version) return;
+  settings.updateAvail = { version: rel.version }; saveSettings();
+  logLine('[update] karta v okně: nová czek-ai', rel.version, '| body:', (rel.highlights || []).join(' · ') || '–');
+}
+// Kontrola 30 s po startu, pak každou hodinu; dotaz na GitHub nejvýš jednou za 6 h (i přes restarty a spánek PC)
+if (UPDATE_KIND) app.whenReady().then(() => {
+  const known = () => settings.updateAvail?.version && upgrade.cmp(settings.updateAvail.version, VERSION) > 0;
+  const due = () => known() || Date.now() - (settings.updateCheckedAt || 0) > 6 * 3600000;
+  setTimeout(() => { if (due()) releaseCheck(); }, Number(process.env.CZEK_UPDATE_DELAY_MS) || 30000);
+  setInterval(() => { if (Date.now() - (settings.updateCheckedAt || 0) > 6 * 3600000) releaseCheck(); }, 3600000);
+});
 ipcMain.handle('app:update', () => {
   if (DEV_DIR) return devPending ? { dev: true, current: devPending.head, version: devPending.up, subject: devPending.subject.slice(0, 80) } : null;
-  // macOS/Linux: aktualizace přes DMG/balíček, ne výměnou .exe (upgrade.js je Windows-only).
-  if (!WIN) return null;
-  // nainstalovaná verze (instalátor czek-ai-X.Y.Z-setup.exe) se aktualizuje novým instalátorem, ne výměnou exe
-  if (app.isPackaged && !process.env.PORTABLE_EXECUTABLE_FILE) return null;
-  const nb = upgrade.newerBuild(DESKTOP_DIR(), VERSION);
-  return nb ? { current: VERSION, version: nb.version } : null;
+  if (INSTALLED) return relPending ? { release: true, current: VERSION, version: relPending.version, highlights: relPending.highlights } : null;
+  // Výměna .exe na ploše je jen Windows portable. macOS a Linux jedou přes stránku vydání.
+  const nb = WIN && (!app.isPackaged || process.env.PORTABLE_EXECUTABLE_FILE) ? upgrade.newerBuild(DESKTOP_DIR(), VERSION) : null;
+  if (nb) return { current: VERSION, version: nb.version };
+  return relAvail ? { release: true, manual: true, current: VERSION, version: relAvail.version, highlights: relAvail.highlights } : null;
 });
 ipcMain.handle('app:upgrade', (e) => {
   if (!fromOcOrBridge(e)) return false;
@@ -1742,8 +1865,21 @@ ipcMain.handle('app:upgrade', (e) => {
     setTimeout(() => app.quit(), 300);
     return true;
   }
-  if (!WIN) return false; // na macOS/Linux se .app/.balíček nemění cmd skriptem
+  if (INSTALLED) {
+    if (!relPending || !fs.existsSync(relPending.file)) { relPending = null; return false; }
+    logLine('[update] tichá instalace', relPending.version, relPending.file);
+    // instalátor počká na ukončení appky (electron-builder NSIS) a po instalaci ji sám spustí
+    require('child_process').spawn(relPending.file, releaseUpdate.installArgs(), { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    setTimeout(() => app.quit(), 300);
+    return true;
+  }
+  if (!WIN) {
+    // na macOS/Linux se .app/.balíček nemění cmd skriptem
+    if (relAvail?.page) { shell.openExternal(relAvail.page); logLine('[update] otevřena stránka vydání', relAvail.version); return 'opened'; }
+    return false;
+  }
   const nb = upgrade.newerBuild(DESKTOP_DIR(), VERSION);
+  if (!nb && relAvail) { shell.openExternal(relAvail.page); logLine('[update] otevřena stránka vydání', relAvail.version); return 'opened'; }
   // spuštěná přenosná exe (electron-builder portable); nová jde vždy na czek-ai.exe (viz upgradeTarget)
   const { to: target, old } = upgrade.upgradeTarget(process.env.PORTABLE_EXECUTABLE_FILE);
   if (!nb || !target) { logLine('[app] přechod na novou verzi nejde:', !nb ? 'žádná novější na ploše' : 'neběží přenosná exe'); return false; }
@@ -2589,6 +2725,8 @@ const NODE_LOCAL_DIR = () => path.join(DATA(), 'node');
 const OMNI_LOCAL_DIR = () => path.join(DATA(), 'omniroute-app');
 function setLocalToolDirs() {
   setOcLocalDir(OC_LOCAL_DIR());
+  // agent-browser (src/agentBrowser.js): agent ho najde v PATH (server OpenCode dědí prostředí appky), i když se teprve instaluje
+  if (settings.agentBrowser !== false) try { require('./agentBrowser').applyEnv(DATA()); } catch {}
   setLocalGitDir(GIT_LOCAL_DIR());
   setOmniLocal({ omniDir: OMNI_LOCAL_DIR(), nodeDir: NODE_LOCAL_DIR() });
   // Profil s diakritikou: i `omniroute serve` při každém dalším startu musí běžet na Node, který nepadá na fs.cpSync
@@ -2823,6 +2961,14 @@ async function ensureOpencode() {
 /** Hlavní okno: OpenCode. Když OpenCode chybí nebo nejde spustit, otevře se původní chat se zprávou. */
 async function openMain() {
   syncSkills(); // před startem serveru OpenCode, ať skills rovnou načte
+  // ripgrep pro guard glob/grep (Linux: OpenCode 1.19.5 ho nestahuje) – před startem serveru, ať ho plugin najde;
+  // nejvýš 8 s, chyba nic nezastaví (guard pak nechá vestavěné hledání OpenCode)
+  const rgT0 = Date.now();
+  await Promise.race([
+    require('./installer').ensureRipgrep().then((p) => { if (p && Date.now() - rgT0 > 50) logLine('[install] ripgrep', p, `${Date.now() - rgT0} ms`); },
+      (e) => logLine('[install] ripgrep se nepodařilo doplnit:', e.message)),
+    new Promise((r) => setTimeout(r, 8000)),
+  ]);
   try {
     installOcPatch();
     await openOpencodeWindow();
@@ -2877,7 +3023,7 @@ app.on('second-instance', (_e, argv) => {
   }, 0);
 });
 
-app.on('will-quit', () => { try { webBridge?.close(); } catch {} omniInstall.abort?.abort(); clearTimeout(refreshTimer); ocEvAbort?.abort(); ocServer.stop(); stopOmni(); });
+app.on('will-quit', () => { try { webBridge?.close(); } catch {} try { designCanvas?.close(); } catch {} omniInstall.abort?.abort(); clearTimeout(refreshTimer); ocEvAbort?.abort(); ocServer.stop(); stopOmni(); });
 // Proč Zdarma skončila: 8. 11. 0.12.11 po 50 s zmizela a log neřekl nic (zavřené okno? pád?).
 let quitting = false;
 app.on('before-quit', () => { quitting = true; logLine('[app] ukončení (before-quit)'); });
@@ -2896,7 +3042,7 @@ app.whenReady().then(async () => {
       const r = await devUpdate.startup(DEV_DIR, { log: logLine,
         helper: { pid: process.pid, exe: process.execPath, args: devArgs(), log: path.join(logs, 'dev-update.log') } });
       if (r === 'relaunch') { app.relaunch({ args: [...devArgs(), '--dev-updated'] }); app.exit(0); return; }
-      if (r === 'helper') { app.exit(0); return; }
+      if (r === 'helper' || r === 'busy') { app.exit(0); return; }
     }
     logLine('[dev] verze ze zdrojáků', (await devUpdate.git(DEV_DIR, ['rev-parse', '--short', 'HEAD'])).out, DEV_DIR);
   }
@@ -2955,6 +3101,9 @@ app.whenReady().then(async () => {
   splashSet('setup', 'done');
   // OpenCode a Git Bash (stažení, když chybí) a OmniRoute (~60 s) najednou – jinak by se čekalo postupně
   const toolsReady = Promise.all([ensureOpencode(), ensureGit()]);
+  // agent-browser na pozadí (prohlížeč pro agenta: kontrola webu na mobilu/desktopu, klikání, chyby v konzoli)
+  toolsReady.then(() => ensureAgentBrowser()).catch(() => {});
+  toolsReady.then(() => ensureRemoteSkills()).catch((e) => logLine('[skills] stažení selhalo', e.message));
   let omniReady = null;
   if (settings.router === 'zdarma') splashSet('omni', 'skip', I18N.t('splash.omniOff'));
   else if (!findOmni()) {
@@ -2984,6 +3133,7 @@ app.whenReady().then(async () => {
   // hned vedle úvodního okna, ať student mezitím založí účty a vloží klíče (ověření klíče OmniRoute nepotřebuje).
   if (omniReady) openWizardIfNeeded('(během instalace OmniRoute)');
   await omniReady; // instalace OmniRoute (jen když chyběl); po ní OpenCode rovnou s OmniRoute
+  await startDesign(); // před OpenCode: CZEK_DESIGN_URL pro nástroj design v guardu
   await openMain();
   openWizardIfNeeded('');
   // Průvodce otevřený během instalace OmniRoute by teď zůstal ZA nově otevřeným oknem OpenCode a student by ho
