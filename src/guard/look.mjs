@@ -14,6 +14,20 @@ const PS1 = () => path.join(path.dirname(fileURLToPath(import.meta.url)), 'look.
 
 /** Snímek okna → { file, title, process, width, height, method } nebo { error, windows }. */
 export function capture({ target = '', pid = 0, out }, timeoutMs = 30000) {
+  if (process.platform === 'darwin') {
+    const url = process.env.CZEK_LOOK_URL;
+    if (!url) return Promise.resolve({ error: 'look unavailable' });
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ target, pid, out }),
+      signal: AbortSignal.timeout(timeoutMs),
+    }).then(async (r) => {
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) return { error: j.error || 'look unavailable' };
+      return j;
+    }).catch((e) => ({ error: e.message }));
+  }
   return new Promise((resolve) => {
     let so = '';
     const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', PS1(), '-Target', String(target), '-Out', out, '-ProcId', String(pid || 0)], { windowsHide: true });
@@ -62,6 +76,9 @@ export function lookTool(plug, ctx, o) {
       const out = path.join(dir, `look-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.png`);
       let shot = await capture({ target, out });
       for (let i = 0; i < 4 && shot.error === 'not found'; i++) { await new Promise((r) => setTimeout(r, 2000)); shot = await capture({ target, out }); } // appka se teprve otevírá
+      if (shot.error === 'screen recording denied') {
+        return 'Screen Recording is off for czek-ai. Turn it on for czek-ai in System Settings, Privacy & Security, Screen Recording, then call look again.';
+      }
       if (shot.error) {
         return `No visible window found for "${target}"${shot.error === 'not found' ? '' : ` (${shot.error})`}. Is the app running (start it with the bash tool), did it crash (read its log), or is the name different? Processes with windows now: ${(shot.windows || []).join(', ') || 'none'}.`;
       }

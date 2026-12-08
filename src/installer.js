@@ -251,16 +251,36 @@ async function fetchVerified(what, url, sha256, progress, signal) {
   return buf;
 }
 
-// ---------------------------------------------------------------- ripgrep (Linux x64)
+// ---------------------------------------------------------------- ripgrep (Linux x64, macOS arm64 a x64)
 // czek-guard nasazuje glob/grep (strop času, vyloučení node_modules/target) jen s ripgrepem (src/guard/search.mjs
 // findRg). Na Windows si rg stáhne OpenCode sám, OpenCode 1.19.5 na Linuxu ale hledá vlastním fff a rg nestahuje →
 // guard glob/grep se na Linuxu od 1. 12. nenasadil ani jednou (log appky 5. 12.). Stejná verze, jakou má v sobě
 // OpenCode (ripgrep 15.1.0, 22. 10. 2025), součet z oficiálního .sha256 vedle souboru na GitHubu.
+// macOS: stejné vydání, součty z ripgrep-15.1.0-aarch64-apple-darwin.tar.gz.sha256 a
+// ripgrep-15.1.0-x86_64-apple-darwin.tar.gz.sha256.
 const RG = {
   version: '15.1.0',
   linuxSha256: '1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599',
   linuxUrl: () => `https://github.com/BurntSushi/ripgrep/releases/download/${RG.version}/ripgrep-${RG.version}-x86_64-unknown-linux-musl.tar.gz`,
+  darwinArm64Sha256: '378e973289176ca0c6054054ee7f631a065874a352bf43f0fa60ef079b6ba715',
+  darwinX64Sha256: '64811cb24e77cac3057d6c40b63ac9becf9082eedd54ca411b475b755d334882',
+  darwinArm64Url: () => `https://github.com/BurntSushi/ripgrep/releases/download/${RG.version}/ripgrep-${RG.version}-aarch64-apple-darwin.tar.gz`,
+  darwinX64Url: () => `https://github.com/BurntSushi/ripgrep/releases/download/${RG.version}/ripgrep-${RG.version}-x86_64-apple-darwin.tar.gz`,
 };
+/** Který archiv ripgrep stáhnout pro tento systém. null = tato funkce ho nedoplňuje. */
+function rgRelease() {
+  const v = RG.version;
+  if (process.platform === 'linux' && process.arch === 'x64') {
+    return { url: RG.linuxUrl(), sha256: RG.linuxSha256, member: `ripgrep-${v}-x86_64-unknown-linux-musl/rg` };
+  }
+  if (process.platform === 'darwin' && process.arch === 'arm64') {
+    return { url: RG.darwinArm64Url(), sha256: RG.darwinArm64Sha256, member: `ripgrep-${v}-aarch64-apple-darwin/rg` };
+  }
+  if (process.platform === 'darwin' && process.arch === 'x64') {
+    return { url: RG.darwinX64Url(), sha256: RG.darwinX64Sha256, member: `ripgrep-${v}-x86_64-apple-darwin/rg` };
+  }
+  return null;
+}
 const isExe = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 /** Kam rg patří a kde ho guard hledá (stejné pořadí jako findRg v src/guard/search.mjs). */
 function rgPaths(env = process.env) {
@@ -272,20 +292,23 @@ function rgPaths(env = process.env) {
   return { target, found };
 }
 /**
- * Na Linuxu x64 doplní ripgrep do ~/.cache/opencode/bin/rg (XDG_CACHE_HOME), když ho guard nikde nenajde.
- * Vrací cestu k rg, nebo null (jiný systém / chyba – appka jede dál, guard pak nechá vestavěné hledání).
+ * Na Linuxu x64 a macOS (arm64, x64) doplní ripgrep do ~/.cache/opencode/bin/rg (XDG_CACHE_HOME),
+ * když ho guard nikde nenajde. Vrací cestu k rg, nebo null (jiný systém – appka jede dál,
+ * guard pak nechá vestavěné hledání). Chyba stažení nebo součtu se vyhodí volajícímu.
  */
 async function ensureRipgrep(o = {}) {
   const env = o.env || process.env;
   const { target, found } = rgPaths(env);
   if (found) return found;
-  if (process.platform !== 'linux' || process.arch !== 'x64') return null;
-  const buf = await fetchVerified('ripgrep', o.url || RG.linuxUrl(), o.sha256 || RG.linuxSha256, o.onProgress || (() => {}), o.signal);
-  const exe = untarFile(zlib.gunzipSync(buf), `ripgrep-${RG.version}-x86_64-unknown-linux-musl/rg`);
+  const art = rgRelease();
+  if (!art) return null;
+  const buf = await fetchVerified('ripgrep', o.url || art.url, o.sha256 || art.sha256, o.onProgress || (() => {}), o.signal);
+  const exe = untarFile(zlib.gunzipSync(buf), art.member);
   if (!exe) throw new Error('v archivu ripgrep chybí rg');
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const part = target + '.part';
   fs.writeFileSync(part, exe, { mode: 0o755 });
+  if (process.platform === 'darwin') fs.chmodSync(part, 0o755);
   const v = spawnSync(part, ['--version'], { encoding: 'utf8', timeout: 15000 }).stdout || '';
   if (!v.startsWith('ripgrep ' + RG.version)) { rmrf(part); throw new Error('stažený ripgrep se nespustil'); }
   fs.renameSync(part, target);

@@ -11,17 +11,27 @@ const { cmp } = require('./upgrade');
 const REPO = 'LukasVitek67/czek-ai-alpha';
 const API = `https://api.github.com/repos/${REPO}/releases/latest`;
 
-// Druh sestavení → soubor ve vydání: setup = nainstalovaná (stáhne a nainstaluje sama), portable, linux a mac jen upozorní
+// Druh sestavení → soubor ve vydání: setup a mac zip se stáhnou (bez SHA-256 ne), portable a linux jen upozorní
 // a otevřou stránku vydání (vydání bez souboru pro tento druh se přeskočí – Linux a macOS se staví zvlášť a můžou chybět).
-// Neznámý druh spadne na setup.exe, ať se dmg/zip nespárují omylem.
+// U mac zip vyhraje nad dmg, když jsou ve vydání oba. Neznámý druh spadne na setup.exe, ať se dmg/zip nespárují omylem.
 const ASSET = { setup: /-setup\.exe$/i, portable: /-portable\.exe$/i, linux: /\.(AppImage|deb|tar\.gz)$/i, mac: /\.(dmg|zip)$/i };
+
+function pickAsset(assets, kind) {
+  const re = ASSET[kind] || ASSET.setup;
+  const hits = (assets || []).filter((x) => re.test(x.name || '') && x.browser_download_url);
+  if (kind === 'mac') {
+    const zip = hits.find((x) => /\.zip$/i.test(x.name || ''));
+    if (zip) return zip;
+  }
+  return hits[0] || null;
+}
 
 /** Z odpovědi GitHub API (releases/latest) novější vydání než `current` se souborem pro `kind`, jinak null. */
 function pickRelease(rel, current, kind = 'setup') {
   if (!rel || rel.draft || rel.prerelease) return null;
   const m = /^v?(\d+\.\d+\.\d+)/.exec(String(rel.tag_name || ''));
   if (!m || cmp(m[1], current) <= 0) return null;
-  const a = (rel.assets || []).find((x) => (ASSET[kind] || ASSET.setup).test(x.name || ''));
+  const a = pickAsset(rel.assets, kind);
   if (!a || !a.browser_download_url) return null;
   const sha = /^sha256:([0-9a-f]{64})$/i.exec(a.digest || '');
   const page = /^https:\/\/github\.com\//.test(rel.html_url || '') ? rel.html_url : `https://github.com/${REPO}/releases/latest`;
@@ -43,7 +53,7 @@ async function check(current, { fetchFn = fetch, kind = 'setup', api = process.e
   let apiErr;
   try {
     const r = await fetchFn(api, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'czek-ai' }, signal: AbortSignal.timeout(15000) });
-    if (r.ok) return pickRelease(await r.json(), current, kind);
+    if (r.ok) return requireMacSha(pickRelease(await r.json(), current, kind), kind);
     apiErr = new Error(`GitHub API ${r.status}`);
   } catch (e) { apiErr = e; }
   // API bez přihlášení má limit 60 dotazů/h na IP – třída za jednou NAT ho vyčerpá (403). Záloha: webové stránky
@@ -95,12 +105,18 @@ async function checkWeb(current, { fetchFn = fetch, kind = 'setup', web = WEB } 
   const notes = notesFromHtml(html);
   for (const a of assets) if (!a.digest) { const m = new RegExp(`([0-9a-f]{64})\\s+${a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').exec(notes); if (m) a.digest = 'sha256:' + m[1].toLowerCase(); }
   const rel = pickRelease({ tag_name: t, html_url: `https://github.com/${REPO}/releases/tag/${t}`, body: notes, assets }, current, kind);
-  if (!rel || kind !== 'setup') return rel;
+  const macZip = !!(rel && kind === 'mac' && /\.zip$/i.test(rel.name || ''));
+  if (!rel || (kind !== 'setup' && !macZip)) return rel;
   if (!rel.sha256) throw new Error('bez SHA-256 – instalátor se nestáhne');
   const head = await get(rel.url, 'HEAD');
   const size = Number(head.headers && head.headers.get('content-length'));
   if (!head.ok || !(size > 0)) throw new Error(`velikost instalátoru ${head.status}`);
   return { ...rel, size, via: 'web' };
+}
+
+function requireMacSha(rel, kind) {
+  if (kind === 'mac' && rel && /\.zip$/i.test(rel.name || '') && !rel.sha256) throw new Error('bez SHA-256 – instalátor se nestáhne');
+  return rel;
 }
 
 const sha256File = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -119,8 +135,15 @@ async function download(rel, dir, { fetchFn = fetch } = {}) {
   fs.writeFileSync(part, Buffer.from(await r.arrayBuffer()));
   fs.renameSync(part, file);
   if (!valid(file, rel)) { try { fs.unlinkSync(file); } catch {} throw new Error('stažený instalátor nesedí (velikost/SHA-256)'); }
-  // staré instalátory pryč
-  for (const f of fs.readdirSync(dir)) if (f !== path.basename(file) && /-setup\.exe(\.part)?$/i.test(f)) { try { fs.unlinkSync(path.join(dir, f)); } catch {} }
+  // staré instalátory pryč. -setup.exe pořád jen u setup souborů. Mac zip/dmg se uklízí podle přípony, ne podle -setup.exe.
+  const base = path.basename(file);
+  const mac = /\.(dmg|zip)$/i.test(base);
+  for (const f of fs.readdirSync(dir)) {
+    if (f === base) continue;
+    const setupOld = /-setup\.exe(\.part)?$/i.test(f);
+    const macOld = mac && /\.(dmg|zip)(\.part)?$/i.test(f);
+    if (setupOld || macOld) { try { fs.unlinkSync(path.join(dir, f)); } catch {} }
+  }
   return file;
 }
 

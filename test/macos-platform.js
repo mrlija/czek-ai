@@ -6,7 +6,7 @@ const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
 const { nodeRel, nodeIn, npmGlobalRoots, fileUrl, spawnDetached, killTree, prefixDevBins, shellLabel } = require('../src/platform');
-const { findSystemGit } = require('../src/opencodeServer');
+const { findSystemGit, toolIncluded, isOpencodePage, redactOpencodeLog, opencodeBasicHeader, opencodeConnectUrl, parseSessionCookie } = require('../src/opencodeServer');
 const { NODE, OC_INTEGRITY } = require('../src/installer');
 const pkg = require('../package.json');
 
@@ -47,9 +47,29 @@ assert.notEqual(NODE.darwinSha256('arm64'), NODE.darwinSha256('x64'));
 assert.ok(shellLabel('darwin').includes('bash'));
 assert.ok(shellLabel('win32').includes('PowerShell'));
 
+// ~/.cargo/bin na začátku PATH, když složka existuje. Domov bez ní ji nevloží.
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-cargo-'));
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-nocargo-'));
+  try {
+    const cargo = path.join(home, '.cargo', 'bin');
+    fs.mkdirSync(cargo, { recursive: true });
+    const env = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home };
+    prefixDevBins(env, 'darwin');
+    assert.equal(env.PATH.split(path.delimiter)[0], cargo, env.PATH);
+    const env2 = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: bare };
+    prefixDevBins(env2, 'darwin');
+    assert.ok(!env2.PATH.split(path.delimiter).includes(path.join(bare, '.cargo', 'bin')), env2.PATH);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(bare, { recursive: true, force: true });
+  }
+}
+
 // Finder PATH neobsahuje Homebrew. prefixDevBins předřadí existující bin, findSystemGit z něj vrátí git.
 if (process.platform === 'darwin') {
-  const finder = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-prefix-'));
+  const finder = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home };
   prefixDevBins(finder);
   const present = ['/opt/homebrew/bin', '/usr/local/bin'].filter((d) => { try { return fs.statSync(d).isDirectory(); } catch { return false; } });
   assert.ok(present.length, 'na tomhle Macu má být aspoň jeden Homebrew bin');
@@ -72,6 +92,7 @@ if (process.platform === 'darwin') {
     });
     assert.equal(got, gitFile);
   }
+  fs.rmSync(home, { recursive: true, force: true });
 }
 // Záskok /usr/bin/git existuje i bez Command Line Tools. Když žádný skutečný kandidát není, nesmí se spustit.
 {
@@ -98,8 +119,30 @@ if (process.platform === 'darwin' && ['/opt/homebrew/bin/node', '/usr/local/bin/
   assert.match(r.stdout, /^(\/opt\/homebrew\/bin\/node|\/usr\/local\/bin\/node) v(22\.22\.[2-9]|22\.(2[3-9]|[3-9]\d)|24\.|25\.|26\.)/, r.stdout);
 }
 
+// Na macOS se git počítá jen když findSystemGit vrátí cestu. Ostatní nástroje jdou přes has(). /usr/bin/git se nespouští.
+{
+  const calls = [];
+  const finder = () => { calls.push('find'); return null; };
+  assert.equal(toolIncluded('git', () => true, finder, 'darwin'), false);
+  assert.equal(toolIncluded('git', () => true, () => '/opt/homebrew/bin/git', 'darwin'), true);
+  assert.equal(toolIncluded('node', () => true, () => null, 'darwin'), true);
+  assert.equal(toolIncluded('cargo', () => false, () => '/opt/homebrew/bin/git', 'darwin'), false);
+  assert.equal(toolIncluded('git', () => true, () => null, 'win32'), true);
+  assert.deepEqual(calls, ['find']);
+}
+
 // Build target existuje (sestavení samotné nejde ověřit na Linuxu – dmg/zip vyžaduje macOS).
-assert.equal(pkg.scripts['dist:mac'], 'electron-builder --mac dmg zip --arm64 --x64');
+assert.equal(pkg.scripts['dist:mac'], 'electron-builder --mac dmg --arm64');
+assert.equal(pkg.build.mac.identity, '-');
+assert.equal(pkg.build.mac.hardenedRuntime, false);
+assert.equal(isOpencodePage('<title>OpenCode</title>'), true);
+assert.equal(isOpencodePage('<title data-sm>OpenCode</title>'), true);
+assert.equal(isOpencodePage('<title>Not OpenCode</title>'), false);
+assert.equal(redactOpencodeLog('server listening\nserver password secret-token-value\n'), 'server listening\nserver password <skryto>\n');
+assert.equal(Buffer.from(opencodeBasicHeader('pw:secret').authorization.slice('Basic '.length), 'base64').toString('utf8'), 'opencode:pw:secret');
+assert.equal(opencodeConnectUrl('http://127.0.0.1:4096/', 'abc'), 'http://127.0.0.1:4096/auth/connect/abc');
+assert.deepEqual(parseSessionCookie('opencode_session_4096=tok; Max-Age=2592000; Path=/; HttpOnly'), { name: 'opencode_session_4096', value: 'tok' });
+assert.equal(parseSessionCookie('other=tok'), null);
 assert.ok(pkg.build.mac.target.includes('dmg'));
 assert.ok(pkg.build.mac.target.includes('zip'));
 

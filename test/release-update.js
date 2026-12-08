@@ -43,12 +43,17 @@ const rel = (tag, extra = {}) => ({
   assert.strictEqual(pickRelease(rel('v0.15.50-alpha'), '0.15.49', 'mac'), null, 'Windows-only release → nothing for Mac');
   assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.dmg', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'mac').version, '0.15.50', 'Mac dmg');
   assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.zip', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'mac').name, 'czek-ai-0.15.50-mac-arm64.zip', 'Mac zip');
+  assert.strictEqual(pickRelease({ tag_name: 'v0.15.50', assets: [
+    { name: 'czek-ai-0.15.50-mac-arm64.dmg', browser_download_url: 'd', size: 1 },
+    { name: 'czek-ai-0.15.50-mac-arm64.zip', browser_download_url: 'z', size: 2, digest: 'sha256:' + sha },
+  ] }, '0.15.49', 'mac').name, 'czek-ai-0.15.50-mac-arm64.zip', 'zip preferred over dmg');
   assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.dmg', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'nope'), null, 'unknown kind does not match dmg');
   assert.strictEqual(pickRelease(rel('v0.15.50', { html_url: 'https://evil.example/x' }), '0.15.49').page, 'https://github.com/LukasVitek67/czek-ai-alpha/releases/latest', 'only github.com pages opened');
 
   // check přes falešné fetch
   const api = (status, json) => async (url) => { assert.ok(url.includes('/releases/latest')); return { ok: status === 200, status, json: async () => json }; };
   assert.strictEqual((await check('0.15.48', { fetchFn: api(200, rel('v0.15.50-alpha')) })).version, '0.15.50');
+  await assert.rejects(check('0.15.49', { kind: 'mac', fetchFn: api(200, { tag_name: 'v0.15.50', assets: [{ name: 'czek-ai-0.15.50-mac-arm64.zip', browser_download_url: 'z', size: 2 }] }) }), /bez SHA-256/, 'mac zip without digest → not downloaded');
   await assert.rejects(check('0.15.48', { fetchFn: api(403, {}) }), /GitHub API 403; web: stránka vydání 403/, 'rate limit + web down → error, not crash');
 
   // záloha přes web GitHubu (API v limitu 60/h na IP): tag z přesměrování, soubory + digest z expanded_assets, velikost z HEAD
@@ -92,11 +97,13 @@ const rel = (tag, extra = {}) => ({
   // stažení
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'czek-relupd-'));
   fs.writeFileSync(path.join(dir, 'czek-ai-0.15.40-setup.exe'), 'old');
+  fs.writeFileSync(path.join(dir, 'keep-mac.zip'), 'zip');
   let calls = 0;
   const dl = (buf) => async () => { calls++; return { ok: true, status: 200, arrayBuffer: async () => buf }; };
   const file = await download(p, dir, { fetchFn: dl(body) });
   assert.ok(fs.readFileSync(file).equals(body), 'file written');
   assert.ok(!fs.existsSync(path.join(dir, 'czek-ai-0.15.40-setup.exe')), 'old installer removed');
+  assert.ok(fs.existsSync(path.join(dir, 'keep-mac.zip')), 'mac zip is not removed just because the name lacks -setup.exe');
   await download(p, dir, { fetchFn: dl(body) });
   assert.strictEqual(calls, 1, 'valid file reused, no second download');
   fs.unlinkSync(file);

@@ -79,7 +79,7 @@ const LIVE_FILE = () => path.join(DIAG_DIR(), 'live.jsonl');
 const FULL_FILE = () => path.join(DIAG_DIR(), 'full.jsonl');
 const liveWrite = (r) => (liveW ||= diag.jsonlWriter(LIVE_FILE(), 20 * 1024 * 1024))(r);
 const fullWrite = (r) => (fullW ||= diag.jsonlWriter(FULL_FILE(), 60 * 1024 * 1024))(r);
-const { findOpencode, findGitBash, findSystemGit, setLocalDir: setOcLocalDir, setLocalGitDir } = require('./opencodeServer');
+const { findOpencode, findGitBash, findSystemGit, toolIncluded, setLocalDir: setOcLocalDir, setLocalGitDir } = require('./opencodeServer');
 const { installOpencode, installNode, installGit, installOmniroute, prepareClassCache, findClassCache, setClassCache, cpSyncBroken, classTar, NODE: PORTABLE_NODE } = require('./installer');
 
 const VERSION = require('../package.json').version;
@@ -376,6 +376,7 @@ async function startRace() {
     // každé hotové volání celé do úplného záznamu (dotaz, odpověď, časy, závod)
     onCall: (rec) => { if (callLog) callLog.record(rec); },
     vision: (images, prompt) => visionDescribe(images, prompt),
+    look: (req) => require('./look-darwin').captureWindow(req),
     imageDir: () => path.join(DATA(), 'obrazky'),
     log: (msg, data) => {
       if (fullLog) fullLog.write('race', 'race', msg, data);
@@ -385,6 +386,7 @@ async function startRace() {
   try {
     raceUrl = await raceProxy.listen(RACE_PORT);
     process.env.CZEK_VISION_URL = raceUrl + '/czek/vision'; // nástroj look v czek-guard (proces OpenCode dědí prostředí)
+    process.env.CZEK_LOOK_URL = raceUrl + '/czek/look';
     logLine('[závod] proxy', raceUrl, raceN() >= 2 ? `${raceN()} modely` : 'vypnutý');
   }
   catch (e) { logLine('[závod] proxy nenaběhla:', e.message); raceUrl = null; }
@@ -777,7 +779,7 @@ let ocHangSince = 0;
 const blankFixes = [];
 async function ocServerAlive(ms = 15000) { // pomalý start projektu (velká složka) odpovídá i 6 s – restart by jen uškodil
   if (!ocServer.url) return false;
-  try { const r = await fetch(ocServer.url.replace(/\/$/, '') + '/path', { signal: AbortSignal.timeout(ms) }); return r.ok; } catch { return false; }
+  try { const r = await fetch(ocServer.url.replace(/\/$/, '') + '/path', { headers: ocServer.authHeaders(), signal: AbortSignal.timeout(ms) }); return r.ok; } catch { return false; }
 }
 async function recoverBlank(why) {
   if (settings.ocAutoRecover === false || quitting || !ocWin || ocWin.isDestroyed()) return { ok: false, why: 'off' };
@@ -794,13 +796,13 @@ async function recoverBlank(why) {
   }
   logLine('[opencode] prázdné okno →', why, '→ server OpenCode neodpovídá → restart');
   await ocServer.restart();
-  if (ocWin && !ocWin.isDestroyed()) await ocWin.loadURL(ocServer.url).catch(() => {});
+  if (ocWin && !ocWin.isDestroyed()) await loadOpencodePage(ocWin).catch(() => {});
   return { ok: true, action: 'restart' };
 }
 ipcMain.handle('oc:blank', async (e, d) => {
   if (!fromOcOrBridge(e)) return null;
   const how = d?.action === 'restart' ? 'restart' : d?.action === 'reload' ? 'reload' : 'auto';
-  if (how === 'restart') { blankFixes.push(Date.now()); logLine('[opencode] uživatel: restart OpenCode z prázdného okna'); await ocServer.restart(); if (ocWin && !ocWin.isDestroyed()) await ocWin.loadURL(ocServer.url).catch(() => {}); return { ok: true, action: 'restart' }; }
+  if (how === 'restart') { blankFixes.push(Date.now()); logLine('[opencode] uživatel: restart OpenCode z prázdného okna'); await ocServer.restart(); if (ocWin && !ocWin.isDestroyed()) await loadOpencodePage(ocWin).catch(() => {}); return { ok: true, action: 'restart' }; }
   if (how === 'reload') { logLine('[opencode] uživatel: znovu načíst prázdné okno'); if (ocWin && !ocWin.isDestroyed()) ocWin.webContents.reload(); return { ok: true, action: 'reload' }; }
   return recoverBlank(`prázdná stránka ${Math.round(Number(d?.seconds) || 0)} s`);
 });
@@ -845,12 +847,12 @@ function sysInfo() {
   const pathOf = (k) => { try { return app.getPath(k); } catch { return null; } };
   sysInfoCache = {
     os: `${osName} (${os.release()}, ${os.arch()})`,
-    shell: findGitBash(),
+    shell: process.platform === 'darwin' ? '/bin/bash' : findGitBash(),
     user: os.userInfo().username,
     home: os.homedir(),
     desktop: pathOf('desktop'), documents: pathOf('documents'), downloads: pathOf('downloads'),
     locale: (app.getPreferredSystemLanguages?.() || [])[0] || app.getLocale(),
-    tools: ['node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'git', 'cargo', 'rustc', 'python', 'py', 'go', 'java', 'dotnet', 'gcc'].filter(has),
+    tools: ['node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'git', 'cargo', 'rustc', 'python', 'py', 'go', 'java', 'dotnet', 'gcc'].filter((n) => toolIncluded(n, has)),
   };
   return sysInfoCache;
 }
@@ -940,7 +942,7 @@ async function refreshOpencodeModels() {
     return false;
   }
   await ocServer.restart();
-  if (ocWin && !ocWin.isDestroyed()) await ocWin.loadURL(ocServer.url);
+  if (ocWin && !ocWin.isDestroyed()) await loadOpencodePage(ocWin);
   return true;
 }
 
@@ -1179,11 +1181,23 @@ async function watchInstances(why = 'timer') {
         watchRestarts.splice(0, watchRestarts.length, ...recent, now);
         logLine('[opencode] hlídač: instance bez modelů ani po 3 zahozeních → restart serveru OpenCode');
         await ocServer.restart();
-        if (ocWin && !ocWin.isDestroyed()) await ocWin.loadURL(ocServer.url).catch(() => {});
+        if (ocWin && !ocWin.isDestroyed()) await loadOpencodePage(ocWin).catch(() => {});
       }
     }
   } finally { watchBusy = false; }
   return bad;
+}
+
+async function loadOpencodePage(win = ocWin) {
+  if (!win || win.isDestroyed() || !ocServer.url) return;
+  const cookie = await ocServer.sessionCookie();
+  if (cookie) {
+    await win.webContents.session.cookies.set({
+      url: ocServer.url, name: cookie.name, value: cookie.value, path: '/', httpOnly: true, sameSite: 'lax',
+      expirationDate: Math.floor(Date.now() / 1000) + 30 * 24 * 3600,
+    }).catch(() => {});
+  }
+  await win.loadURL(ocServer.url);
 }
 
 async function openOpencodeWindow() {
@@ -1200,7 +1214,7 @@ async function openOpencodeWindow() {
   if (changed && ocServer.child) await ocServer.restart(); // nové modely načte jen čerstvý server
   // ZDARMA_OC_PORT jen pro testy (ať se nepřipojí k OpenCode, které má uživatel zrovna otevřené)
   if (omni?.ready) await waitOmniCatalog();
-  const url = await ocServer.start(Number(process.env.ZDARMA_OC_PORT) || 4096, ocCwd());
+  await ocServer.start(Number(process.env.ZDARMA_OC_PORT) || 4096, ocCwd());
   splashSet('server', 'done');
   splashSet('window', 'run');
   startOcEvents();
@@ -1263,7 +1277,7 @@ async function openOpencodeWindow() {
     if (v === true) { layoutFixes++; ocWin.webContents.reload(); }
   });
   try {
-    await ocWin.loadURL(url);
+    await loadOpencodePage(ocWin);
   } finally {
     if (ocWin && !ocWin.isDestroyed() && withSplash && !process.env.ZDARMA_HIDDEN) ocWin.show();
     splashSet('window', 'done');
@@ -1489,7 +1503,7 @@ const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { retu
 async function ocProjects() {
   if (!ocServer.url) return [];
   try {
-    const list = await (await fetch(ocServer.url + 'project', { signal: AbortSignal.timeout(2000) })).json();
+    const list = await (await fetch(ocServer.url + 'project', { headers: ocServer.authHeaders(), signal: AbortSignal.timeout(2000) })).json();
     return (Array.isArray(list) ? list : []).sort((a, b) => (b.time?.updated || 0) - (a.time?.updated || 0)).map((p) => p.worktree).filter(Boolean);
   } catch { return []; }
 }
@@ -1817,10 +1831,15 @@ async function releaseCheck() {
     const rel = await releaseUpdate.check(VERSION, { kind: UPDATE_KIND });
     settings.updateCheckedAt = Date.now(); saveSettings();
     if (!rel) return;
-    if (!INSTALLED) {
+    const macZip = UPDATE_KIND === 'mac' && /\.zip$/i.test(rel.name || '');
+    if (!INSTALLED && !macZip) {
       if (relAvail?.version !== rel.version) logLine('[update] nové vydání', rel.version, '(běží', VERSION + ') → jen upozornit, stránka', rel.page);
       relAvail = { version: rel.version, page: rel.page, highlights: rel.highlights || [] };
       rememberUpdate(rel);
+      return;
+    }
+    if (macZip && !rel.sha256) {
+      logLine('[update] macOS zip bez SHA-256, nestahuji');
       return;
     }
     if (relPending && relPending.version === rel.version) return;
@@ -1850,7 +1869,7 @@ if (UPDATE_KIND) app.whenReady().then(() => {
 });
 ipcMain.handle('app:update', () => {
   if (DEV_DIR) return devPending ? { dev: true, current: devPending.head, version: devPending.up, subject: devPending.subject.slice(0, 80) } : null;
-  if (INSTALLED) return relPending ? { release: true, current: VERSION, version: relPending.version, highlights: relPending.highlights } : null;
+  if (INSTALLED || (UPDATE_KIND === 'mac' && relPending)) return relPending ? { release: true, current: VERSION, version: relPending.version, highlights: relPending.highlights } : null;
   // Výměna .exe na ploše je jen Windows portable. macOS a Linux jedou přes stránku vydání.
   const nb = WIN && (!app.isPackaged || process.env.PORTABLE_EXECUTABLE_FILE) ? upgrade.newerBuild(DESKTOP_DIR(), VERSION) : null;
   if (nb) return { current: VERSION, version: nb.version };
@@ -1873,8 +1892,23 @@ ipcMain.handle('app:upgrade', (e) => {
     setTimeout(() => app.quit(), 300);
     return true;
   }
+  if (UPDATE_KIND === 'mac') {
+    const zip = relPending && /\.zip$/i.test(relPending.file || '') && fs.existsSync(relPending.file) ? relPending.file : null;
+    if (zip) {
+      const bundle = devUpdate.macBundleFromExec(process.execPath);
+      if (!bundle) { logLine('[update] macOS: zip je stažený, ale proces neběží z .app', process.execPath); return false; }
+      const log = path.join(app.getPath('userData'), 'logs', 'mac-update.log');
+      try { fs.mkdirSync(path.dirname(log), { recursive: true }); } catch {}
+      devUpdate.spawnMacAppUpdate({ pid: process.pid, zip, bundle, log });
+      logLine('[update] výměna .app', relPending.version, zip, '→', bundle);
+      setTimeout(() => app.quit(), 300);
+      return true;
+    }
+    if (relAvail?.page) { shell.openExternal(relAvail.page); logLine('[update] otevřena stránka vydání', relAvail.version); return 'opened'; }
+    return false;
+  }
   if (!WIN) {
-    // na macOS/Linux se .app/.balíček nemění cmd skriptem
+    // Linux pořád otevře stránku vydání. Výměna .app na macOS je větev výš a nepoužívá cmd.exe.
     if (relAvail?.page) { shell.openExternal(relAvail.page); logLine('[update] otevřena stránka vydání', relAvail.version); return 'opened'; }
     return false;
   }
@@ -2527,7 +2561,7 @@ function startOcEvents() {
       const base = ocServer.url;
       if (!base) { await wait(3000); continue; }
       try {
-        const r = await fetch(base.replace(/\/?$/, '/') + 'global/event', { signal: ctrl.signal, headers: { accept: 'text/event-stream' } });
+        const r = await fetch(base.replace(/\/?$/, '/') + 'global/event', { signal: ctrl.signal, headers: { accept: 'text/event-stream', ...ocServer.authHeaders() } });
         const dec = new TextDecoder();
         let buf = '';
         for await (const chunk of r.body) {
@@ -2840,7 +2874,7 @@ async function retryOffline(step, fn) {
 }
 
 /** Git Bash chybí → přenosný Git for Windows (nástroj bash v OpenCode jinak běží v PowerShellu).
- *  macOS Git nestahuje: najde systémový a když chybí, napíše do úvodního okna xcode-select / Homebrew. OpenCode se spustí i tak. */
+ *  macOS Git nestahuje: najde systémový a když chybí, napíše do úvodního okna xcode-select / Homebrew a OpenCode nespustí. */
 let gitInstallPromise = null;
 async function ensureGit() {
   if (process.platform === 'darwin') {
@@ -3108,10 +3142,14 @@ app.whenReady().then(async () => {
   if (CLASSIC) { createWindow('chat'); startOmni(); startProxy({ fallbackPort: true }); return; }
   splashSet('setup', 'done');
   // OpenCode a Git Bash (stažení, když chybí) a OmniRoute (~60 s) najednou – jinak by se čekalo postupně
+  const macNoGit = process.platform === 'darwin' && !findSystemGit();
   const toolsReady = Promise.all([ensureOpencode(), ensureGit()]);
   // agent-browser na pozadí (prohlížeč pro agenta: kontrola webu na mobilu/desktopu, klikání, chyby v konzoli)
-  toolsReady.then(() => ensureAgentBrowser()).catch(() => {});
-  toolsReady.then(() => ensureRemoteSkills()).catch((e) => logLine('[skills] stažení selhalo', e.message));
+  // Bez Gitu na macOS agent nenaběhne, prohlížeč ani vzdálené skills se nespouštějí.
+  if (!macNoGit) {
+    toolsReady.then(() => ensureAgentBrowser()).catch(() => {});
+    toolsReady.then(() => ensureRemoteSkills()).catch((e) => logLine('[skills] stažení selhalo', e.message));
+  }
   let omniReady = null;
   if (settings.router === 'zdarma') splashSet('omni', 'skip', I18N.t('splash.omniOff'));
   else if (!findOmni()) {
@@ -3128,6 +3166,10 @@ app.whenReady().then(async () => {
   }
   startProxy({ fallbackPort: true }); // záložní směrování (než je OmniRoute) a diagnostika
   await toolsReady;
+  if (process.platform === 'darwin' && !findSystemGit()) {
+    logLine('[install] Git na macOS chybí → agent se nespustí');
+    return;
+  }
   // Nováček bez jediného klíče z průvodce: průvodce klíči se otevře sám (bez klíčů ve škole free modely hned
   // narazí na limit na IP, docs/SCORECARD.md „Bez registrace“). Testy (ZDARMA_HIDDEN) jen se ZDARMA_WIZARD=1.
   let wizardOpened = false;

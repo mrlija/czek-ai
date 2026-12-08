@@ -92,7 +92,7 @@ npm start
 npm run dist:mac
 ```
 
-`npm run dist:mac` složí `dist/czek-ai-<verze>-mac-arm64.dmg`, stejný soubor pro x64, a k tomu zip. DMG není podepsaný. Ve Finderu pravý klik, Otevřít. Git bere ze systému. Když chybí, úvodní okno napíše, ať se spustí `xcode-select --install`, nebo `brew install git`. Karta nové verze otevře stránku vydání. Výměna verze je nový DMG. Node.js a OmniRoute jdou do `~/Library/Application Support/czek-ai`. Nástroj look, snímek okna, na Macu není.
+`npm run dist:mac` složí `dist/czek-ai-<verze>-mac-arm64.dmg`, stejný soubor pro x64, a k tomu zip. DMG je podepsaný ad-hoc. Gatekeeper pořád chce ve Finderu pravý klik, Otevřít. Git bere ze systému. Když chybí, úvodní okno napíše, ať se spustí `xcode-select --install`, nebo `brew install git`, a agent se nespustí. Když vydání má zip a SHA-256, appka po potvrzení vymění běžící .app. Bez staženého souboru karta otevře stránku vydání. Node.js a OmniRoute jdou do `~/Library/Application Support/czek-ai`. Nástroj look umí snímek okna. První snímek potřebuje oprávnění Záznam obrazovky.
 
 Když to na tvém Macu spadne, napiš [issue][issues-url]. Verze macOS, arm64 nebo x64, a log z `~/Library/Application Support/czek-ai/logs/`.
 
@@ -176,7 +176,7 @@ Windows je platforma, na kterou appka míří. Linux má sestavené balíčky a 
 - Nabídka free modelů se u poskytovatelů mění. Měření se proto opakuje.
 - Část hlášek je jen česky.
 - Konzole OpenCode občas vypíše error i u kroku, který doběhl.
-- Windows exe a macOS DMG nejsou podepsané. Systém před spuštěním varuje.
+- Windows exe není podepsaná. macOS DMG je podepsaný ad-hoc. Gatekeeper stejně chce pravý klik, Otevřít.
 - Release 0.15.53 nemá linuxové balíčky. Linux zůstává na 0.15.47.
 - macOS není ověřený na skutečném Macu. Aktualizace výměnou souboru tam není.
 - Ve škole bez vlastních klíčů agent narazí na společný limit IP.

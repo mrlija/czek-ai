@@ -55,6 +55,12 @@ function splitCommands(c) {
   return segs;
 }
 const words = (t) => [...String(t).matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
+// Pod `open` / start se odsouvají jen přepínače: -a, --foo a na Windows /flag. Token s lomítkem je cesta, ne přepínač.
+function launchFlag(tok, win) {
+  if (!tok || /[\\/]/.test(tok.slice(1))) return false;
+  if (tok.startsWith('-')) return true;
+  return !!(win && tok.startsWith('/') && !tok.slice(1).includes('/'));
+}
 
 /** Spouští příkaz appku (.exe na Win, .app/cesta na macOS/Linux)? → { seg, exe } nebo null. */
 export function findLaunch(command, win = WIN) {
@@ -71,13 +77,13 @@ export function findLaunch(command, win = WIN) {
     }
     if (/^cmd(?:\.exe)?$/i.test(w[0] || '') && /^\/{1,2}c$/i.test(w[1] || '')) w = w.slice(2);
     if (LAUNCHER.test(w[0] || '') || (!win && /^open$/i.test(w[0] || ''))) {
-      w.shift(); while (w.length && (w[0] === '' || (/^[-/]/.test(w[0]) && !/\.exe$/i.test(w[0])))) w.shift();
+      w.shift(); while (w.length && (w[0] === '' || launchFlag(w[0], win))) w.shift();
     }
     const exe = w[0] || '';
     const base = exe.split(/[\\/]/).pop();
     const isApp = win
       ? /\.exe$/i.test(exe) && !NOT_APP_EXE.test(base)
-      : (/\.app(?:\/|$)/i.test(exe) || /^[.~]?\//.test(exe)) && !NOT_APP_BIN.test(base);
+      : (exe.includes('/') || exe.includes('\\') || /\.app$/i.test(exe)) && !NOT_APP_BIN.test(base);
     if (!isApp) continue;
     if (QUERY.test(' ' + w.slice(1).join(' '))) continue;
     return { seg, exe };
@@ -174,7 +180,20 @@ export function backgroundize(command, o = {}) {
   // dev server: do adresy (ready/localhost); appka (.exe): 6 s stačí na pád při startu.
   const waitS = o.waitS ?? (cargoRun ? 25 : exe ? 6 : 15);
   const ready = cargoRun ? "'Running `'" : "'ready|listening|localhost:|127\\.0\\.0\\.1:|Local:|started server|compiled'";
-  const lines = [
+  // `open` skončí hned. Do pid souboru patří proces appky, která zůstane, ne proces open. Pár sekund se na něj čeká.
+  const openApp = !win && launch && /\.app$/i.test(String(launch.exe)) && /\bopen\b/.test(body);
+  const appBase = openApp ? path.basename(launch.exe).replace(/\.app$/i, '') : '';
+  const lines = openApp ? [
+    killAll(dir, sess, win),
+    `( ${body}`,
+    `) > ${q(log)} 2>&1 < /dev/null &`,
+    `czek_open=$!`,
+    `czek_app=`,
+    `czek_n=0`,
+    `while [ $czek_n -lt 5 ]; do sleep 1; czek_n=$((czek_n+1)); czek_hit=$(pgrep -x ${q(appBase)} | head -n 1); if [ -n "$czek_hit" ] && [ "$czek_hit" != "$czek_open" ]; then czek_app=$czek_hit; break; fi; done`,
+    `if [ -n "$czek_app" ]; then echo "$czek_app" > ${q(pidf)}; echo "[czek-guard] běží na pozadí (zůstane spuštěné) – výstup: ${log}"; else rm -f ${q(pidf)}; echo "[czek-guard] skončilo s kódem 0"; fi`,
+    `echo "--- posledních 60 řádků výstupu:"; tail -n 60 ${q(log)} 2>/dev/null`,
+  ] : [
     killAll(dir, sess, win),
     `( ${body}`,
     `) > ${q(log)} 2>&1 < /dev/null &`,

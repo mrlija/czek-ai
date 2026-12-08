@@ -9,6 +9,13 @@ const path = require('path');
 const http = require('http');
 const { spawn, execFileSync } = require('child_process');
 const { findOpencode, serveEnv } = require('../src/opencodeServer');
+if (process.platform === 'darwin') {
+  assert.equal(serveEnv({ PATH: '/usr/bin:/bin' }).SHELL, '/bin/bash');
+  assert.equal(serveEnv({ PATH: '/usr/bin:/bin', SHELL: '' }).SHELL, '/bin/bash');
+  assert.equal(serveEnv({ PATH: '/usr/bin:/bin', SHELL: '/bin/zsh' }).SHELL, '/bin/zsh');
+} else {
+  assert.notEqual(serveEnv({ PATH: '/usr/bin:/bin' }).SHELL, '/bin/bash');
+}
 require('./opencode-bin').requireOpencode(); // JIT: pojistka proti spawn(null) – viz test/opencode-bin.js
 
 (async () => {
@@ -37,7 +44,7 @@ require('./opencode-bin').requireOpencode(); // JIT: pojistka proti spawn(null) 
   await new Promise((r) => up.listen(0, '127.0.0.1', r));
 
   const info = {
-    os: 'Windows 11 Home (10.0.26200, x64)', shell: 'C:\\Program Files\\Git\\bin\\bash.exe', user: 'tester', home: 'C:\\Users\\tester',
+    os: 'Windows 11 Home (10.0.26200, x64)', shell: process.platform === 'darwin' ? '/bin/bash' : 'C:\\Program Files\\Git\\bin\\bash.exe', user: 'tester', home: 'C:\\Users\\tester',
     desktop: 'C:\\Users\\tester\\Desktop', documents: 'C:\\Users\\tester\\Documents', downloads: 'C:\\Users\\tester\\Downloads',
     locale: 'cs-CZ', tools: ['node', 'git', 'cargo'],
   };

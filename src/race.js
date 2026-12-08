@@ -436,6 +436,18 @@ function createRaceProxy(o) {
   const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
   const server = http.createServer((req, res) => {
     // vidění pro nástroj look (czek-guard): { images: [data URL], prompt } → { text, model }
+    if (req.method === 'POST' && req.url.startsWith('/czek/look')) {
+      const ps = []; req.on('data', (c) => ps.push(c));
+      req.on('end', async () => {
+        if (typeof o.look !== 'function') return json(res, 501, { error: 'look unavailable' });
+        try {
+          const b = JSON.parse(Buffer.concat(ps).toString('utf8') || '{}');
+          const r = await o.look({ target: b.target, pid: b.pid, out: b.out });
+          json(res, 200, r && typeof r === 'object' ? r : { error: 'look failed' });
+        } catch (e) { json(res, 502, { error: e.message }); }
+      });
+      return;
+    }
     if (req.method === 'POST' && req.url.startsWith('/czek/vision')) {
       const ps = []; req.on('data', (c) => ps.push(c));
       req.on('end', async () => {

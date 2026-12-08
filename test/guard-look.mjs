@@ -10,6 +10,40 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { capture, lookTool, LOOK_PROMPT } from '../src/guard/look.mjs';
 
+if (process.platform === 'darwin') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-look-darwin-http-'));
+  const prev = process.env.CZEK_LOOK_URL;
+  delete process.env.CZEK_LOOK_URL;
+  const missing = await capture({ target: 'App', pid: 0, out: path.join(dir, 'missing.png') });
+  assert.equal(missing.error, 'look unavailable');
+  const hits = [];
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      hits.push({ url: req.url, body: JSON.parse(raw) });
+      const b = hits[0].body;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ file: b.out, title: 'T', process: 'P', width: 8, height: 9, method: 'desktopCapturer' }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  process.env.CZEK_LOOK_URL = `http://127.0.0.1:${srv.address().port}/czek/look`;
+  const out = path.join(dir, 'o.png');
+  const shot = await capture({ target: 'App', pid: 9, out });
+  assert.equal(shot.method, 'desktopCapturer');
+  assert.equal(shot.file, out);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].url.split('?')[0], '/czek/look');
+  assert.equal(hits[0].body.target, 'App');
+  assert.equal(hits[0].body.pid, 9);
+  assert.equal(hits[0].body.out, out);
+  srv.close();
+  if (prev == null) delete process.env.CZEK_LOOK_URL; else process.env.CZEK_LOOK_URL = prev;
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log('guard-look OK (darwin fake /czek/look, bez PowerShell a bez desktopCapturer)');
+  process.exit(0);
+}
 if (process.platform !== 'win32') { console.log('guard-look SKIP (jen Windows)'); process.exit(0); }
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-look-'));
 const ps1 = path.join(dir, 'win.ps1');

@@ -101,6 +101,49 @@ function helperScriptPosix({ dir, pid, exe, args = [], log }) {
   ].join('\n');
 }
 
+/** Cesta k .app z process.execPath: …/Jméno.app/Contents/MacOS/binárka → …/Jméno.app. Jinak null. */
+function macBundleFromExec(execPath) {
+  const parts = path.resolve(String(execPath || '')).split(path.sep);
+  const i = parts.lastIndexOf('Contents');
+  if (i < 1 || parts[i + 1] !== 'MacOS') return null;
+  return parts.slice(0, i).join(path.sep);
+}
+
+/**
+ * Výměna běžícího .app ze zipu vydání. /bin/sh, oddělený proces: počká, až pid appky skončí, rozbalí zip,
+ * vyžaduje právě jedno *.app nahoře nebo o úroveň níž (jinak skončí nenulově a staré .app nechá),
+ * smaže com.apple.quarantine jen u toho nového, nahradí balík a otevře ho.
+ */
+function helperScriptMac({ pid, zip, bundle, log }) {
+  const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+  return [
+    '#!/bin/sh',
+    `while kill -0 ${Number(pid)} 2>/dev/null; do sleep 1; done`,
+    `tmp=$(mktemp -d) || exit 1`,
+    `unzip -q ${q(zip)} -d "$tmp" || exit 1`,
+    `count=$(find "$tmp" -maxdepth 2 -type d -name '*.app' | wc -l | tr -d ' ')`,
+    `if [ "$count" != 1 ]; then exit 1; fi`,
+    `app=$(find "$tmp" -maxdepth 2 -type d -name '*.app' | head -n 1)`,
+    `if [ -z "$app" ]; then exit 1; fi`,
+    `xattr -dr com.apple.quarantine "$app" || exit 1`,
+    `bak=${q(bundle)}.bak`,
+    `rm -rf "$bak"`,
+    `if [ -d ${q(bundle)} ]; then mv ${q(bundle)} "$bak" || exit 1; fi`,
+    `if mv "$app" ${q(bundle)}; then rm -rf "$bak"; else mv "$bak" ${q(bundle)} 2>/dev/null; exit 1; fi`,
+    `open ${q(bundle)}`,
+    `echo "replaced" >> ${q(log)}`,
+    '',
+  ].join('\n');
+}
+
+function spawnMacAppUpdate(opts) {
+  const file = path.join(os.tmpdir(), `czek-mac-update-${Date.now()}.sh`);
+  fs.writeFileSync(file, helperScriptMac(opts));
+  fs.chmodSync(file, 0o700);
+  spawn('/bin/sh', [file], { detached: true, stdio: 'ignore' }).unref();
+  return file;
+}
+
 function spawnHelper(opts) {
   const win = process.platform === 'win32';
   const file = path.join(os.tmpdir(), `czek-dev-update-${Date.now()}${win ? '.cmd' : '.sh'}`);
@@ -153,4 +196,4 @@ async function poll(dir, { log = () => {} } = {}) {
   return s;
 }
 
-module.exports = { BUSY, updating, MARK, RUNTIME, devRoot, git, fetch, status, merge, helperScript, spawnHelper, startup, poll };
+module.exports = { BUSY, updating, MARK, RUNTIME, devRoot, git, fetch, status, merge, helperScript, helperScriptPosix, helperScriptMac, macBundleFromExec, spawnMacAppUpdate, spawnHelper, startup, poll };

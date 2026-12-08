@@ -1,7 +1,7 @@
 {
   "name": "czek-ai",
   "productName": "czek-ai",
-  "version": "0.15.54",
+  "version": "0.16.0",
   "description": "czek-ai (Czech AI · čekaj) – kódovací agent (OpenCode + OmniRoute) nad free modely z mnoha poskytovatelů",
   "main": "src/main.js",
   "author": "Lukas Vitek",
@@ -14,7 +14,7 @@
     "desktop": "node tools/to-desktop.js",
     "dist:desktop": "npm run dist && npm run desktop",
     "dist:linux": "electron-builder --linux AppImage tar.gz deb --x64",
-    "dist:mac": "electron-builder --mac dmg zip --arm64 --x64"
+    "dist:mac": "electron-builder --mac dmg --arm64"
   },
   "dependencies": {
     "marked": "^15.0.12"
@@ -59,7 +59,8 @@
       "icon": "build/icon-mac.png",
       "category": "public.app-category.developer-tools",
       "artifactName": "czek-ai-${version}-mac-${arch}.${ext}",
-      "identity": null
+      "identity": "-",
+      "hardenedRuntime": false
     },
     "linux": {
       "target": [

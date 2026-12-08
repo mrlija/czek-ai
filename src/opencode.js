@@ -414,10 +414,12 @@ const SHELL_TIP = IS_WIN
 const KILL_TIP = IS_WIN
   ? '- Never kill processes by name (`taskkill //IM node.exe`, `killall node`, `Stop-Process -Name node`). That also kills the tools you are running on (the model router, other apps). Kill only the PID you started, found with `netstat -ano | grep :PORT` or from the log.'
   : '- Never kill processes by name (`killall node`, `pkill -f node`, `taskkill //IM node.exe`). That also kills the tools you are running on (the model router, other apps). Kill only the PID you started, found with `lsof -nP -iTCP:PORT -sTCP:LISTEN` (macOS) / `ss -ltnp` (Linux) or from the log.';
-// look (snímek okna) je na Windows; na macOS/Linux ho guard nenačítá.
+// look (snímek okna) je na Windows a na macOS; na Linuxu ho guard nenačítá.
 const LOOK_TIP = IS_WIN
   ? '- You can SEE a running desktop app with the `look` tool: it screenshots the app window and a vision model describes the layout and every visible problem. After any change to a GUI (native/egui, Tauri, Electron), start the app and call `look` with a concrete question about what you changed and what the user complained about ("Is the album cover overlapping the text? Does the track list fill the window? Does pressing play show a playing state?"). Fix what it reports and look again. Never say a GUI works, and never copy it to the user, without having looked at it.'
-  : '- There is no `look` tool on this platform (window capture is Windows-only). For a GUI change, start the app and check it with a headless browser screenshot or ask the user to describe what they see; never claim a GUI works without checking it.';
+  : IS_MAC
+    ? '- You can SEE a running desktop app with the `look` tool: it screenshots the app window and a vision model describes the layout and every visible problem. After any change to a GUI (native/egui, Tauri, Electron), start the app and call `look` with a concrete question about what you changed and what the user complained about ("Is the album cover overlapping the text? Does the track list fill the window? Does pressing play show a playing state?"). Fix what it reports and look again. Never say a GUI works, and never copy it to the user, without having looked at it. The first capture needs Screen Recording permission for czek-ai.'
+    : '- There is no `look` tool on this platform (window capture is Windows and macOS only). For a GUI change, start the app and check it with a headless browser screenshot or ask the user to describe what they see; never claim a GUI works without checking it.';
 const AGENT_TIPS = `# Working rules (added by Zdarma)
 ${SHELL_TIP}
 ${KILL_TIP}

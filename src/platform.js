@@ -61,15 +61,17 @@ function killTree(child, platform = process.platform, deps = {}) {
 }
 
 /**
- * Finder spouští .app s PATH=/usr/bin:/bin:/usr/sbin:/sbin, takže Git, npm i bash dítě OpenCode
- * Homebrew nevidí. Na macOS předřadí existující /opt/homebrew/bin a /usr/local/bin, když tam ještě nejsou.
- * Mění `env` na místě (dědí ho OmniRoute i OpenCode) a vrátí ho.
+ * Finder spouští .app s PATH=/usr/bin:/bin:/usr/sbin:/sbin, takže Git, npm, cargo i bash dítě OpenCode
+ * Homebrew a rustup nevidí. Na macOS předřadí existující ~/.cargo/bin, /opt/homebrew/bin a /usr/local/bin,
+ * když tam ještě nejsou. Chybějící složku nevloží. Mění `env` na místě (dědí ho OmniRoute i OpenCode) a vrátí ho.
+ * Druhý argument je platforma (testy mimo macOS).
  */
-function prefixDevBins(env = process.env) {
-  if (process.platform !== 'darwin') return env;
+function prefixDevBins(env = process.env, platform = process.platform) {
+  if (platform !== 'darwin') return env;
   const parts = String(env.PATH || '').split(path.delimiter).filter((p) => p !== '');
   const has = (d) => parts.some((p) => p.replace(/\/+$/, '') === d);
-  const add = ['/opt/homebrew/bin', '/usr/local/bin'].filter((d) => {
+  const cargo = path.join(env.HOME || os.homedir(), '.cargo', 'bin');
+  const add = [cargo, '/opt/homebrew/bin', '/usr/local/bin'].filter((d) => {
     if (has(d)) return false;
     try { return fs.statSync(d).isDirectory(); } catch { return false; }
   });

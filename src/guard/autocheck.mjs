@@ -41,11 +41,19 @@ export function runCheck(c, timeoutMs = 90000) {
     let done = false;
     let child;
     try {
-      child = spawn(c.cmd, c.args, { cwd: c.root, windowsHide: true, env: { ...process.env, CARGO_TERM_COLOR: 'never' } });
+      child = spawn(c.cmd, c.args, {
+        cwd: c.root, windowsHide: true, detached: process.platform !== 'win32',
+        env: { ...process.env, CARGO_TERM_COLOR: 'never' },
+      });
     } catch { resolve(null); return; }
     const fin = (v) => { if (!done) { done = true; clearTimeout(t); resolve(v); } };
     const t = setTimeout(() => {
-      try { if (process.platform === 'win32') execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); else child.kill('SIGKILL'); } catch {}
+      try {
+        if (process.platform === 'win32') execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+        else {
+          try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+        }
+      } catch {}
       fin({ timeout: true });
     }, timeoutMs);
     child.stdout?.on('data', (d) => { out += d; });

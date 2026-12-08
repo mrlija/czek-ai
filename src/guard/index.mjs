@@ -198,7 +198,7 @@ export const CzekGuard = async (ctx, options) => {
     glog('search-shim', 'guard glob/grep nasazené přes schema shim (@opencode-ai/plugin/zod není na disku) → OpenCode vloží prosté JSON Schema; pole optional budou v required (advisory), po restartu s balíčkem se použije pravé zod');
   }
   // look: snímek okna appky + popis od modelu s viděním (look.mjs); look:false vypne
-  if (opts.look !== false && process.platform === 'win32') {
+  if (opts.look !== false && (process.platform === 'win32' || process.platform === 'darwin')) {
     const plug = await loadPluginApi().catch(() => null);
     if (plug?.tool?.schema) tools.look = lookTool(plug, ctx, { lastApp: (id) => lastApp.get(id) || null });
   }
@@ -356,7 +356,7 @@ export const CzekGuard = async (ctx, options) => {
       let note = g.after(input.tool, args, output.output);
       const bg = launched.get(input.callID);
       // cargo run: název binárky z „Running `target\\debug\\x.exe`“
-      if (bg && typeof output.output === 'string') { const m = /Running `([^`]+?\.exe)/.exec(output.output); if (m) lastApp.set(input.sessionID, appName(m[1])); }
+      if (bg && typeof output.output === 'string') { const m = /Running `([^`]+)/.exec(output.output); if (m) lastApp.set(input.sessionID, appName(m[1])); }
       if (bg) {
         launched.delete(input.callID);
         const n = `\n\n<system-reminder>\n${bg.note}\n</system-reminder>`;

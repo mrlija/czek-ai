@@ -2,8 +2,10 @@
 // help), modelu pošle seznam + plné hlášky prvních chyb; stejné chyby po 4 kontrolách za sebou = poznámka „změň
 // přístup“. Živě 20. 11.: 3× E0283 a 83 editů main.rs, model viděl jen jednořádkový tvar bez řádku help.
 import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { blocks, parse, report, stuckNote } from '../src/guard/autocheck.mjs';
+import { blocks, parse, report, stuckNote, runCheck } from '../src/guard/autocheck.mjs';
 
 // skutečný výstup `cargo check --color never` (cargo 1.97, Windows), zkrácené cesty
 const OUT = [
@@ -88,5 +90,22 @@ assert.match(stuckNote(root, e1), /last 5 edits/);
 assert.strictEqual(stuckNote(root, e1.slice(0, 1)), '', 'jiná sada chyb → od nuly');
 assert.strictEqual(stuckNote(root, []), '', 'bez chyb nic');
 assert.strictEqual(stuckNote(root, e1.slice(0, 1)), '', 'po opravě znovu od nuly');
+
+if (process.platform !== 'win32') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-ackill-'));
+  const file = path.join(dir, 'ticks');
+  const grand = path.join(dir, 'grand.js');
+  const child = path.join(dir, 'child.js');
+  fs.writeFileSync(grand, `const fs=require('fs'); const f=process.argv[2]; setInterval(()=>fs.appendFileSync(f,'g'),100);\n`);
+  fs.writeFileSync(child, `const fs=require('fs'); const {spawn}=require('child_process'); const f=process.argv[2]; spawn(process.execPath,[${JSON.stringify(grand)},f],{stdio:'ignore'}); setInterval(()=>fs.appendFileSync(f,'c'),100);\n`);
+  const r = await runCheck({ cmd: process.execPath, args: [child, file], root: dir }, 500);
+  assert.equal(r && r.timeout, true, 'timeout');
+  await new Promise((res) => setTimeout(res, 400));
+  const n = fs.existsSync(file) ? fs.statSync(file).size : 0;
+  assert.ok(n > 0, 'child and grandchild wrote');
+  await new Promise((res) => setTimeout(res, 400));
+  assert.equal(fs.statSync(file).size, n, 'file grew after kill');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
 
 console.log('guard-autocheck OK (plné hlášky rustc s help pro první chyby, u 12 chyb jen seznam, poznámka po 4 stejných kontrolách)');
