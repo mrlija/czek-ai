@@ -26,9 +26,13 @@ const SLOW_S = 600;
 // 433 id) je jediné 550b id a v katalogu kilo (14:50 UTC) jediné 550b id `nvidia/nemotron-3-ultra-550b-a55b:free`
 // (dva/* jsou cizí provider). Alias jen pro doložené dvojice; nemotron-3-5-lightning vs nemotron-3.5-lightning-30b-a3b
 // zatím oddělené (není doloženo, že je to tentýž model — kilo katalog píše jen nemotron-3.5-lightning).
+// glm: OmniRoute v /v1/models sanitizuje tečky na pomlčky (F22, IT 46) — tečková id se routuje na cizího providera
+// (401 bigmodel), pomlčkové 200 na zai; registr zai i listopadové běhy mají tečkované id, bench skrz OmniRoute
+// pomlčkové → tentýž model (probe-zai-route.js: zai/glm-4.5-flash 200/455 ms, glm-4-5-flash 200/1 778 ms).
 const ALIASES = {
   'ernie-5-5-flash-preview': 'ernie-5.5-flash-preview',
   'nemotron-3-ultra-550b': 'nemotron-3-ultra-550b-a55b',
+  'glm-4-5-flash': 'glm-4.5-flash',
 };
 
 /** Klíč modelu: poslední část id bez cesty poskytovatele a bez přípony :free (stejný model u Kilo, OpenRouteru…). */
@@ -55,7 +59,13 @@ function recordsFrom(r, source = '') {
     const texts = [...(Array.isArray(r.errors) ? r.errors : []), r.error || '', r.lastRetry || '', ...(r.timedOut ? r.raceFailures || [] : [])].join(' ');
     if (QUOTA.test(texts)) return [];
   }
-  const base = { ok: !!r.success, wallS: Number(r.wallS) || null, fixture: r.fixture, at: r.at, source };
+  // IT 56: úspěch pomalejší než strop se ukládá rovnou jako neúspěch (ok:false + marker slow) — proven() ho
+  // počítal jako neúspěch už dřív, ale soubor v něm držel ok:true a kdokoli, kdo sčítal ok:true, dostal jiný
+  // počet než ověřené (report IT 55: 4/6 namísto 3/6 u glm-4.5-flash). Běh v souboru zůstává (denominator).
+  const wallS = Number(r.wallS) || null;
+  const slow = !!r.success && wallS != null && wallS > SLOW_S;
+  const base = { ok: !!r.success && !slow, wallS, fixture: r.fixture, at: r.at, source };
+  if (slow) base.slow = true;
   if (r.model) return [{ key: modelKey(r.model), ...base }];
   // bench-czek: model, který vyhrál většinu kroků závodu, nese výsledek celé úlohy
   const w = Object.entries(r.raceWinners || {}).sort((a, b) => b[1] - a[1]);
@@ -71,7 +81,7 @@ function summarize(records) {
     const id = `${x.key}|${x.fixture}|${x.at}|${x.source}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    (models[x.key] ||= []).push({ ok: x.ok, wallS: x.wallS, fixture: x.fixture, at: x.at, source: x.source });
+    (models[x.key] ||= []).push({ ok: x.ok, wallS: x.wallS, fixture: x.fixture, at: x.at, source: x.source, ...(x.slow ? { slow: true } : {}) });
   }
   for (const k of Object.keys(models)) models[k].sort((a, b) => a.at.localeCompare(b.at));
   return models;
