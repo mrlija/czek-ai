@@ -12,9 +12,12 @@
 // zkouší modely po jednom jako dřív).
 'use strict';
 const http = require('http');
+const fs = require('fs');
 const { assemble } = require('./callLog');
 const { hasImages, rewriteImages } = require('./vision');
 const brainstorm = require('./brainstorm');
+const localSummary = require('./localSummary');
+const { toolBlock, parseToolCall } = require('./webai/toolcalls');
 
 // Přednost silnějšího modelu: vyhraje-li slabší, čeká se ještě GRACE_MS, jestli nezačne model výš v pořadí.
 // 1,2 s bylo málo (bench 20. 11.: Nemotron začíná za 2–3 s, slabší modely za 1 s) → slabší vítězili.
@@ -31,6 +34,12 @@ const COOL_TOO_LARGE_MS = 10 * 60000; // 413 – kontext relace pro model moc ve
 const COOL_GONE_MS = 6 * 3600000;
 const GONE_RE = /not available in the active live catalog|model[_ ]not[_ ]found|no such model|unknown model|model\b.{0,80}\b(does not exist|not found|has been (deprecated|decommissioned|removed|retired))/i;
 const isGone = (why) => /^HTTP 404\b/.test(String(why || '')) || (/^HTTP 400\b/.test(String(why || '')) && GONE_RE.test(String(why || '')));
+// 402 = účet poskytovatele bez kreditů (HuggingFace „Purchase pre-paid credits“): kredit se sám neobnoví, na rozdíl
+// od denních limitů (429). Stejné okno jako CREDIT_WINDOW_MS v omniroute.js (3 dny). Log uživatele 5. 12.: 4 HF modely
+// daly 402 v jednom kole; před IT 92 to padalo do generických 60 s → závod každou minutu zkoušel mrtvý model znovu.
+const COOL_CREDIT_MS = 72 * 3600000;
+// Pozor: „Add 10 credits to unlock“ (OpenRouter free-models-per-day, 429) nesmí odpovídat – to je denní limit, ne kredity.
+const CREDIT_RE = /pre-?paid credit|credit balance|out of credits?|insufficient credit/i;
 // OpenRouter „free-models-per-day“: 429 na celý účet (50 free requestů/den, reset 00:00 UTC), ne na konkrétní model.
 // Log uživatele 5. 12.: 34× takový 429 – particle-1 / ernie-5.5 / nemotron-3-ultra každý 10×: pauza
 // 90 s na jednom :free modelu jen přesune závod na další :free model, který spadne na stejný účetní limit.
@@ -40,11 +49,55 @@ function nextUtcMidnight(now = Date.now()) {
   const d = new Date(now);
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
 }
+// Třída modelů pauzovaná při účtovém 429 jako celek (coolClass v createRaceProxy, exportuje se pro monitor –
+// single source of truth, kdo do třídy openrouter :free patří).
+const CLASS_OR_FREE = 'openrouter:free';
+const classOf = (m) => (/^openrouter\/.*:free$/i.test(String(m || '')) ? CLASS_OR_FREE : null);
 // 429 „model_cooldown“ od OmniRoute nese reset_seconds (kolik model ještě drží v pauze). Krátká pauza = jen tak dlouho,
 // dlouhá = nejvýš COOL_OMNI_MAX_MS: dlouhodobě model z kandidátů vyřadí OmniRoute.syncCooldowns (i s opakovaným
 // pokusem po 30 min), paměť závodu jen do první synchronizace.
 const COOL_OMNI_MIN_MS = 15000;
 const COOL_OMNI_MAX_MS = 10 * 60000;
+
+// Proč vypadl + jak dlouhá pauza, na jednom místě (jeden zdroj pravdy): do monitoru putuje krátký český text
+// důvodu (jako u důvodů pauz v OmniRoute.syncCooldowns). IT 89.
+const coolSpec = (why, resetMs) => {
+  const w = String(why || '');
+  if (resetMs) return { ms: Math.min(COOL_OMNI_MAX_MS, Math.max(COOL_OMNI_MIN_MS, resetMs)), why: 'pauza OmniRoute (reset_seconds)' };
+  if (isGone(w)) return { ms: COOL_GONE_MS, why: 'model zmizel z katalogu' };
+  // 402 / došlé kredity → 3 dny ven z závodu (kredit se sám neobnoví; stejné okno jako CREDIT_WINDOW_MS v omniroute.js,
+  // který podle toho věcně vyřazuje poskytovatele z combo). Dřív generických 60 s. IT 92.
+  if (/^HTTP 402\b/.test(w) || CREDIT_RE.test(w)) return { ms: COOL_CREDIT_MS, why: 'došly kredity poskytovatele' };
+  if (/^HTTP 413|too large|context.length|maximum context/i.test(w)) return { ms: COOL_TOO_LARGE_MS, why: 'kontext relace pro model moc velký' };
+  // 529 = přetížený poskytovatel (zai 1305, Anthropic overloaded) → třída limitu jako 429 (IT 83; dřív 60s generika)
+  if (/^HTTP 429|^HTTP 529|rate.?limit|cooling down|cooldown|quota/i.test(w)) return { ms: COOL_LIMIT_MS, why: 'limit poskytovatele' };
+  if (/^bez odpovědi/.test(w)) return { ms: COOL_HANG_MS, why: 'nezačal odpovídat' };
+  // TASK C12: model odpověděl, ale volání nástroje napsal jako text (krok by zahodil OpenCode) → krátká pauza
+  // jako u chyby; DEADMEM čítač selhání se aplikuje (trvalé chování modelu ven na hodiny, výhra ho vynuluje)
+  if (/jako text/.test(w)) return { ms: COOL_ERROR_MS, why: 'volání nástroje jako text' };
+  // TASK C16 (IT 22): stream skončil, ale obsah ani volání nástroje nikdy nepřišla – jen uvažování → pauza
+  // jako u chyby; DEADMEM čítač selhání se aplikuje (trvalé chování modelu ven na hodiny, výhra ho vynuluje)
+  if (/jen uvažování/.test(w)) return { ms: COOL_ERROR_MS, why: 'odpověď jen z uvažování' };
+  // Web AI (použití 3, kolo 8): stav služby z enginu (src/webai/engine.js) → pauza. login-required/captcha = je
+  // potřeba člověk (přihlášení v panelu, CAPTCHA) → 30 min (služba se nepozastavuje navždy, neobchází se ji);
+  // limit = „zkus to zítra" → do 00:00 UTC (denní limit služby = pauza do obnovení, ne obcházení). blocked-secret
+  // není vina služby (prompt obsahoval tajemství) → onFail v závodě pro ni pauzu nastavovat nebude.
+  if (/^webai (login-required|captcha)/.test(w)) return { ms: 30 * 60000, why: 'web AI potřebuje člověka (přihlášení/CAPTCHA)' };
+  if (/^webai limit/.test(w)) return { ms: Math.max(60000, nextUtcMidnight() - Date.now()), why: 'limit služby web AI (do resetu)' };
+  return { ms: COOL_ERROR_MS, why: 'chyba' };
+};
+
+// Paměť po sobě jdoucích selhání: mrtvý model (0 odpovědí z desítek pokusů) se jinak vrací každých 60–180 s donekonečna
+// (TASK 10. 12.: 36× selhali všichni závodníci = 31 % času modelů, openrouter/nvidia/nemotron-3-ultra:free 0/58).
+// Každé další selhání za sebou pauzu zdvojnásobí, strop ESCALATE_CAP_MS = hodiny až dny; další zkouška přijde sama,
+// jak okno vyprší (zkouška mimo krok uživatele dělá probeHeads v OmniRoute). Dlouhá okna (zmizel 6 h, kredity 72 h,
+// pauza OmniRoute s reset_seconds) se nenasobují – sama jsou hodiny/dny. Účetový limit free-models-per-day se do
+// čítače nepočítá (resetuje se každých 24 h, není to vina modelu). Čítač přežije restart přes o.memoFile;
+// výhra ho vynuluje. ZDARMA_RACE_DEADMEM=0 vypne (A/B).
+const ESCALATE_CAP_MS = 48 * 3600000;
+const ESCALATE_BAND_MS = COOL_TOO_LARGE_MS; // prodlužují se jen okna do 10 min (60 s, 90 s, 180 s, 413)
+const DEADMEM = process.env.ZDARMA_RACE_DEADMEM !== '0';
+const escalatedMs = (base, n) => Math.min(ESCALATE_CAP_MS, base * 2 ** Math.min(n - 1, 20));
 
 // Věrnost vítězi: model, který vyhrál předchozí krok TÉŽE konverzace, jde v dalším kroku na první místo (dostane
 // přednost GRACE). Závod dál chrání dostupnost, ale konverzaci vede jeden model. 22. 11. (bench-czek bugfix): závod
@@ -55,11 +108,54 @@ const COOL_OMNI_MAX_MS = 10 * 60000;
 // krok na 2 modely najednou a poražený jen pálil free limit: ve třídě na jedné IP (Kilo 200 dotazů/h) to znamenalo
 // 2× rychlejší vyčerpání. HEDGE = 1,5× typický čas do první odpovědi vedoucího (p75 z posledních výher), 2–6 s;
 // bez historie 3 s. ZDARMA_RACE_HEDGE_MS=0 = starý souběžný závod (A/B), číslo = pevný odstup.
+// IT 16 (TASK A5): vedoucí bez historie (< 3 měření TTFT = první krok nové relace / nový model v čele) už nemá
+// odstup – startuje se PARALELNě (hedge 0). Odstup má smysl jen když je vedoucí rychlý (pali kvótu jen 1 dotaz);
+// bez historie to nevíme a první krok relace je nejpomalejší (TASK: 10 % kroků čeká přes 30 s = 61 % času modelů).
+// ZDARMA_RACE_COLDPAR=0 = staré chování (studený vedoucí 3 s sám).
 const HEDGE_DEFAULT_MS = 3000;
 const HEDGE_MIN_MS = 2000;
 const HEDGE_MAX_MS = 6000;
+// Eskalace: nikdo ze spuštěných ani po ESCALATE_MS nic neposlal → přidá se další model z náhradníků (nejvýš
+// ESCALATE_MAX navíc). Dřív náhradník nastoupil jen po selhání, takže dva modely ve frontě poskytovatele znamenaly
+// 45 s čekání, pak combo dalších 150–200 s (log uživatele 9.–10. 12.: 9 % kroků nad 30 s = 61 % času modelů,
+// 36 pádů na combo = 31 % času). Dotazy navíc jen u pomalých kroků. ZDARMA_RACE_ESCALATE_MS=0 vypne (A/B).
+// IT 18: 7000 → 4000. Živý závod 11. 12. (2 běhy × 12 kroků bez klíčů): všechny pomalé kroky (9,8–20,8 s) čekaly
+// plný tahu eskalace (7 s), než první náhradník vůbec nastoupil; u dvou tahů (14 s) vítězný náhradník odpovídal
+// ještě za svých 3–7 s. Zkrácení tahu na 4 s start náhradníka posune dřív o 3 s (druhý tah o 6 s). Rychlí
+// vítězové obou běhů odpovídali pod 3,8 s → na rychlých krocích se neodešle žádný dotaz navíc.
+const ESCALATE_MS = 4000;
+const ESCALATE_MAX = 3;
+// Druhá vlna závodu (TASK 10. 12., A2): když všech n + náhradníků selže, combo zkouší modely po jednom – u
+// uživatele medián 98 s na takový krok (až 45 s na model; 36 pádů na combo = 31 % času modelů). Místo toho se
+// najednou nechá závodit WAVE2_N modelů hlouběji v tierlistu (jiní poskytovatelé, které první vlna nebrala) a
+// combo zůstane úplně poslední záchrana. ZDARMA_RACE_WAVE2=0 vypne (A/B v test/race-wave2.js).
+// IT 10: 3 → 6. Ocas naměřený na 36 pádech (zavod-steps.json): combo p50 42,8 s, p90 161,2 s – sekvenční
+// zkoušení modelů po jednom je celý ocas. Vlna beží najednou, takže nejhorší doba je stejná jako se 3 modely
+// (každý visí jen FIRST, paralelně), jen šance na záchranu je větší; dotazy navíc jen u kroků, které stejně
+// selhaly. Strop 6 = hloubka, kterou raceCandidates umí dodat (1 model na poskytovatele + deepRes extra).
+const WAVE2_N_DEFAULT = 6;
 const STICKY_MS = 30 * 60000; // konverzace bez kroku déle → zapomenout
 const STICKY_MAX = 300;
+const AVOID_MS = 60 * 60000; // zaseknutý vítěz konverzace jde na tak dlouho na konec pořadí
+/** Model se točí na místě: poslední 2 kroky vrátily stejný výsledek nástroje a ten je chyba/blok, nebo i volání bylo
+ *  stejné (název + argumenty). Samotné stejné „ok“ z různých volání (design batch) je postup, ne zaseknutí. */
+const TOOL_ERR_RE = /\b(fail(ed|s)?|error|invalid|not valid|required|blocked|not found|cannot|unknown)\b/i;
+function repeatedToolResult(messages) {
+  const msgs = Array.isArray(messages) ? messages : [];
+  const txt = (m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '')).trim();
+  const steps = []; // [{ result, call }] od konce
+  let cur = null;
+  for (let i = msgs.length - 1; i >= 0 && steps.length < 2; i--) {
+    const m = msgs[i];
+    if (!m) continue;
+    if (m.role === 'tool') { if (!cur) cur = { result: txt(m) }; }
+    else if (m.role === 'assistant') {
+      if (cur) { cur.call = JSON.stringify((m.tool_calls || []).map((c) => [c.function?.name, c.function?.arguments])); steps.push(cur); cur = null; }
+    } else if (m.role === 'user') break; // nová zpráva uživatele → nový začátek
+  }
+  if (steps.length < 2 || !steps[0].result || steps[0].result !== steps[1].result) return false;
+  return steps[0].call === steps[1].call || TOOL_ERR_RE.test(steps[0].result.slice(0, 400));
+}
 /** Klíč konverzace: combo + první zadání uživatele (u OpenCode stejné ve všech krocích relace). */
 function convKey(body) {
   const msgs = Array.isArray(body?.messages) ? body.messages : [];
@@ -67,6 +163,25 @@ function convKey(body) {
   if (!first) return null;
   const c = typeof first.content === 'string' ? first.content : JSON.stringify(first.content || '');
   return require('crypto').createHash('sha1').update(String(body.model || '') + '\n' + c.slice(0, 20000)).digest('hex');
+}
+
+/**
+ * Poslední uživatelský text kroku → prompt pro web AI (použití 3, závod textových kroků). Web chat dostane jen
+ * poslední zadání (ne celou historii) – prompt je krátký a soukromé věci neodcházejí; obrázky se vynechají
+ * (web chat je na text). Obsah string i OpenAI pole částí se spojí; žádný user → ''.
+ */
+function lastUserText(messages) {
+  const msgs = Array.isArray(messages) ? messages : [];
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (!m || m.role !== 'user') continue;
+    if (typeof m.content === 'string') return m.content;
+    if (Array.isArray(m.content)) {
+      const t = m.content.filter((p) => p && p.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('\n');
+      if (t.trim()) return t;
+    }
+  }
+  return '';
 }
 
 /** reset_seconds z chyby OmniRoute model_cooldown (tělo 429 nebo chyba ve streamu) → ms, jinak null. */
@@ -94,6 +209,27 @@ function meaningful(chunk) {
   return false;
 }
 
+// TASK C12: slabý model napíše volání nástroje jako text → OpenCode z toho nemá tool_calls a krok se zahodí
+// (u uživatele 59 kroků bez textu i nástroje = 7 % času modelů; guard teprve PO kroku pošle výzvu – krok je pryč).
+// Závod takovou odpověď nevezme jako vítěze: runner zůstává „čeká" (deltas se bufferují, klient jich nedostane),
+// dokud stream nekončí → pak vypadl a závod pokračuje na další modely / náhradníka / druhou vlnu. Znát se musí
+// už podle ZACÁTKU odpovědi (čekat na celý text by zdražilo TTFT každého kroku). Vzory z guardu TOOL_AS_TEXT
+// (src/guard/index.mjs, ověřené na reálných chatech) + tvar JSON volání. Nezasahuje, když odpověď začíná
+// proza textem; guard zůstává záchrana pro případy proza+volání. ZDARMA_RACE_TOOLTEXT=0 vypne (A/B test/race-tooltext.js).
+const TOOLTEXT_JSON_NAME = /"(?:name|tool|tool_name)"\s*:/;
+const TOOLTEXT_JSON_ARGS = /"(?:arguments|input|parameters)"\s*:/;
+/** Začíná text odpovědi voláním nástroje napsaným jako text? (XML marker na start, nebo JSON tvar s name+arguments) */
+function startsAsToolText(s) {
+  const t = String(s || '').replace(/^\s+/, '').replace(/^(?:```[a-zA-Z]*\s*)+/, '');
+  if (!t) return false;
+  if (/^<\s*(?:tool_call|tool|function|invoke|arg_key|arg_value)[\s>]/i.test(t)) return true;
+  if (/^<\|tool_call/.test(t)) return true;
+  if (/^proxy_(?:read|edit|write|bash|glob|grep|task|webfetch|skill)\b/.test(t)) return true;
+  if (/^"tool_calls"\s*:/.test(t)) return true;
+  if (/^\{"/.test(t)) return TOOLTEXT_JSON_NAME.test(t) && TOOLTEXT_JSON_ARGS.test(t);
+  return false;
+}
+
 /** Rozdělí buffer SSE na celé události (\n\n), vrátí { events, rest }. */
 function splitEvents(buf) {
   const events = [];
@@ -113,6 +249,7 @@ function parseData(ev) {
 /**
  * @param {object} o
  * @param {() => string|null} o.target URL OmniRoute (http://127.0.0.1:port)
+ * @param {() => string|null} [o.warm] záložní proxy pro dotazy na modely, dokud OmniRoute nenaběhl (rychlý start)
  * @param {(model: string, total: number, racers: number) => string[]} o.candidates modely závodu pro combo: prvních
  *   racers závodí, další jsou náhradníci (prázdné = nezávodit)
  * @param {() => number} o.n počet závodníků (0/1 = vypnuto)
@@ -125,6 +262,7 @@ function parseData(ev) {
 /** Hlavičky klienta pro dotaz na OmniRoute: bez hop-by-hop a délky (tělo se posílá znovu, jinak dlouhé). */
 function upHeaders(req, host, extra) {
   const h = { ...req.headers, host };
+  delete h['x-czek-session'];
   for (const k of ['content-length', 'transfer-encoding', 'connection', 'keep-alive']) delete h[k];
   return { ...h, ...extra };
 }
@@ -133,10 +271,29 @@ function upHeaders(req, host, extra) {
 // česky, co se stalo a co dělat. 22. 11. po dni měření: OpenCode ukazoval „All credentials for model zdarma-max are
 // cooling down“ – student neví, že stačí počkat nebo si přidat vlastní free klíče (limity bez klíče sdílí celá třída).
 const QUOTA_RE = /cooling down|rate.?limit|quota|too many requests|credits?|insufficient|exhausted|sign up/i;
+// IT 83 (F23 zai): „temporarily overloaded“ (kód 1305, bývá jako 429 i 529) je dočasná přetíženost poskytovatele, ne
+// limit účtu – navrhnout klíče by byla špatná rada a syrová anglická chyba nesrozumitelná. Probe stranu (omniroute.js)
+// to IT 62 řešilo eskalací; závodní straně to chybělo: 529 padalo do 60s generika, 429 dostalo kvóto hlášku.
+const OVERLOAD_RE = /overloaded|temporarily unavailable/i;
+// IT 84 (F24 přes kilo): „temporarily rate-limited upstream“ (kilo gemma :free → OpenRouter → sdílený pool Google AI
+// Studio, živý archiv results/kilo-gemma-probe-2026-12-09T05-31-54*) je dočasný limit sdíleného zdroje, ne limit účtu –
+// model je zdravý a klíče nepomohou (kilo je bez klíče). Stejná signatura jako na probe straně (omniroute.js, IT 68);
+// závodní straně chyběla – 429 padalo do kvóto hlášky s návrhem klíčů (tá samá díra co 1305 v IT 83).
+const UPSTREAM_LIMIT_RE = /rate.?limited upstream|upstream_provider/i;
 function friendlyNoQuota(status, raw, combo, keyed, t) {
   let msg = raw;
   try { const j = JSON.parse(raw); msg = j?.error?.message || j?.message || raw; } catch {}
   msg = String(msg || '').replace(/\s+/g, ' ').trim();
+  if ((status === 429 || status === 529) && OVERLOAD_RE.test(msg)) {
+    const text = t('race.overloaded', { combo: combo || 'tier', orig: msg.slice(0, 160) });
+    return JSON.stringify({ error: { message: text, type: 'czek_provider_overloaded', code: status, original: msg.slice(0, 300) } });
+  }
+  if ((status === 429 || status === 529) && (UPSTREAM_LIMIT_RE.test(msg) || UPSTREAM_LIMIT_RE.test(raw))) {
+    let orig = msg; // kilovo/openrouterovské obaly mají detail v metadata.raw, ne v error.message
+    try { const r0 = JSON.parse(raw)?.error?.metadata?.raw; if (r0 && UPSTREAM_LIMIT_RE.test(String(r0))) orig = String(r0); } catch {}
+    const text = t('race.upstream', { combo: combo || 'tier', orig: String(orig).slice(0, 160) });
+    return JSON.stringify({ error: { message: text, type: 'czek_provider_upstream', code: status, original: String(orig).slice(0, 300) } });
+  }
   if (!(status === 402 || status === 429 || (status >= 500 && QUOTA_RE.test(msg)) || QUOTA_RE.test(msg))) return null;
   let wait = null;
   try { const s = Number(JSON.parse(raw)?.error?.reset_seconds); if (s > 0) wait = Math.ceil(s / 60); } catch {}
@@ -150,18 +307,89 @@ function createRaceProxy(o) {
   const GRACE = o.graceMs ?? GRACE_MS; // testy zkracují
   const FIRST = o.firstOutputMs ?? FIRST_OUTPUT_MS;
   const STALL = o.stallMs ?? STALL_MS;
-  const stats = { races: 0, won: {}, fallbacks: 0, stalls: 0, lastMs: [], last: null, sticky: 0, calls: 0, hedged: 0 };
+  const ESCALATE = o.escalateMs ?? (process.env.ZDARMA_RACE_ESCALATE_MS !== undefined ? Number(process.env.ZDARMA_RACE_ESCALATE_MS) || 0 : ESCALATE_MS);
+  // Druhá vlna po selhání všech závodníků (viz WAVE2_N_DEFAULT výše): kolik modelů hlouběji v tierlistu; 0 =
+  // přesně staré chování (combo). Čte se při každém proxy, aby A/B v testu měnilo env mezi proxymi.
+  const WAVE2_N = o.wave2N ?? (process.env.ZDARMA_RACE_WAVE2_N !== undefined ? Math.max(0, Number(process.env.ZDARMA_RACE_WAVE2_N) || 0) : WAVE2_N_DEFAULT);
+  const WAVE2 = process.env.ZDARMA_RACE_WAVE2 !== '0' && WAVE2_N > 0;
+  // A4 (IT 4): závodníky v čele pořádat podle naměřeného času do první odpovědi (medián ttftHist níže). Dřív:
+  // v čele stál zai (p50 7,3 s), i když jsou modely s 2–5 s (TASK, měření 9.–10. 12.: kilo 2,4 s, glyph-cluster 5,4 s);
+  // GRACE pak nechá pomalejší čelo vyhrát, když odpoví do 2,5 s dřív odpovědi rychlejšího. Bez měření zůstává pořadí
+  // tieru (stabilní řazení). Paměť přes restarty v o.ttftFile (main.js). ZDARMA_RACE_TTFT=0 = přesně staré chování.
+  const TTFTORD = process.env.ZDARMA_RACE_TTFT !== '0';
+  // IT 23: při zapnutém TTFTORD je čelo seřazené podle naměřené rychlosti, ne podle síly tieru – GRACE přednost
+  // (vyčkat na výš postaveného závodníka) proto dává smysl jen u neměřených modelů (rozehřátí = pořadí tieru).
+  // Měřený odpovědětel (≥3 TTFT) už v pořadí podle měření vyhrál on; čelo, které v tomhle kroku mlčí déle než
+  // odpovědětel, je sázka proti mediánu – vyčkat na něj jen protahuje čekání uživatele (klient dostává až commit,
+  // připravená odpověď zůstává v bufferu o GRACE ms déle; měření 11. 12. v test/race-gracewarm.js: 825 ms místo
+  // 200 ms při zkrácené GRACE 600 ms, v produkci až +2,5 s na dotčený krok). ZDARMA_RACE_GRACEWARM=0 = přesně
+  // staré chování (GRACE pro každého).
+  const GRACEWARM = process.env.ZDARMA_RACE_GRACEWARM !== '0';
+  // TASK C12 (viz startsAsToolText výše): odpověď, která začíná voláním nástroje napsaným jako text, se
+  // nevezme jako vítěz. Čte se při každém proxy, aby A/B v testu měnilo env mezi proxymi (jako WAVE2).
+  const TOOLTEXT = process.env.ZDARMA_RACE_TOOLTEXT !== '0';
+  // TASK C16 (IT 22): delta jen z uvažování (reasoning_content/reasoning) se nebere jako odpověď – starý kód
+  // vyhrál na prvním delta uvažování a OpenCode z toho mělo krok bez textu i nástroje (u uživatele 59 takových
+  // kroků = 7 % času modelů; IT 21: kilo lightning na krátký dotaz „jen reasoning/0 obsahu"). Runner zůstává
+  // živý (FIRST timer se resetuje uvažováním), deltas se bufferují; obsah/volání nástroje commitne jako dřív
+  // (uvažování se klientovi pošle před ním); stream končící bez obsahu → vypadl (pauza + DEADMEM), závod pokračuje.
+  // Čte se při každém proxy, aby A/B v testu měnilo env mezi proxymi. ZDARMA_RACE_NOREASON=0 = přesně staré chování.
+  const NOREASON = process.env.ZDARMA_RACE_NOREASON !== '0';
+  // model → délka nejmenšího dotazu, který odmítl jako moc velký (413): delší už mu neposílat (Groq 8–30 tis. tokenů,
+  // kroky agenta mají 40–80 tis.; dřív zpátky do závodu po každých 10 minutách)
+  const tooBig = new Map();
+  const stats = { races: 0, won: {}, fallbacks: 0, wave2: 0, stalls: 0, lastMs: [], last: null, sticky: 0, calls: 0, hedged: 0, textTool: 0, reasoningOnly: 0, swaps: 0 };
   const HEDGE_ENV = process.env.ZDARMA_RACE_HEDGE_MS;
-  const ttftHist = new Map(); // model → posledních 10 časů do první odpovědi (ms) z výher
+  const ttftHist = new Map(); // model → posledních 10 časů do první odpovědi (ms) z odpovědí (vítězů i poražených, A4)
+  const ttftMedian = (m) => {
+    const h = ttftHist.get(m);
+    if (!h || h.length < 3) return Infinity; // rozehřátí: pod 3 měření pořadí tieru (stejná pravidla jako hedgeFor)
+    const s = [...h].sort((a, b) => a - b);
+    return s[Math.floor((s.length - 1) / 2)];
+  };
+  // A4: TTFT paměť přes restarty (o.ttftFile z main.js) – jiný soubor než race-memo.json, aby šlo A/B zapnout
+  // jen řazení bez paměti selhání a aby bench-race změřil jen tento efekt (paměť selhání zůstává čerstvá na krok).
+  let ttftTimer = null; let ttftDirty = false;
+  const writeTtft = () => {
+    ttftDirty = false;
+    if (!o.ttftFile || !TTFTORD) return;
+    try {
+      const ttft = {};
+      for (const [m, h] of ttftHist) if (Array.isArray(h) && h.length) ttft[m] = h;
+      fs.writeFileSync(o.ttftFile, JSON.stringify({ at: Date.now(), ttft }));
+    } catch {}
+  };
+  const saveTtft = () => {
+    if (!o.ttftFile || !TTFTORD) return;
+    ttftDirty = true;
+    clearTimeout(ttftTimer);
+    ttftTimer = setTimeout(writeTtft, 500);
+  };
+  if (o.ttftFile && TTFTORD) {
+    try {
+      const j = JSON.parse(fs.readFileSync(o.ttftFile, 'utf8'));
+      for (const [m, h] of Object.entries(j.ttft || {})) {
+        if (!Array.isArray(h)) continue;
+        const vals = h.map(Number).filter((x) => Number.isFinite(x) && x > 0).slice(-10);
+        if (vals.length) ttftHist.set(m, vals);
+      }
+    } catch {}
+  }
   const hedgeFor = (model) => {
     if (o.hedgeMs != null) return o.hedgeMs;
     if (HEDGE_ENV != null && HEDGE_ENV !== '') return Number(HEDGE_ENV);
     const h = (ttftHist.get(model) || []).slice().sort((a, b) => a - b);
-    if (h.length < 3) return HEDGE_DEFAULT_MS;
+    // IT 16 (TASK A5): studený vedoucí (< 3 měření TTFT) → odstup 0 = souběžný start. Odstup se vyplatí jen,
+    // když je vedoucí rychlý (ušetří kvótu); bez historie to nevíme a první krok relace je nejpomalejší.
+    // ZDARMA_RACE_COLDPAR=0 = staré chování (studený vedoucí 3 s sám). Čte se při každém kroku → A/B v testu.
+    if (h.length < 3) return process.env.ZDARMA_RACE_COLDPAR === '0' ? HEDGE_DEFAULT_MS : 0;
     return Math.max(HEDGE_MIN_MS, Math.min(HEDGE_MAX_MS, Math.round(h[Math.floor(h.length * 0.75)] * 1.5)));
   };
+  // shrnutí historie složí czek-ai sama (localSummary.js); ZDARMA_SUMMARY=model = přes model jako dřív
+  const LOCAL_SUMMARY = o.localSummary ?? process.env.ZDARMA_SUMMARY !== 'model';
   const STICKY = o.sticky ?? process.env.ZDARMA_RACE_STICKY !== '0';
   const sticky = new Map(); // klíč konverzace → { model, at }
+  const avoid = new Map(); // klíč konverzace → { model, until }: zaseknutý vítěz jde na konec
   // Právě běžící dotazy na modely (monitor): id → { id, t, combo, kind, runners: [{ model, rank, state }], winner }
   const active = new Map();
   let seq = 0;
@@ -171,7 +399,7 @@ function createRaceProxy(o) {
     for (const k of ['authorization', 'cookie', 'x-api-key', 'api-key']) delete headers[k];
     const tr = { id: Date.now().toString(36) + '-' + (++seq).toString(36), t: Date.now(), path: req.url, kind: tools ? 'agent' : 'bez nástrojů',
       combo: String(body.model || ''), params, headers, messages: Array.isArray(messages) ? messages : [], tools: Array.isArray(tl) ? tl : [] };
-    active.set(tr.id, { id: tr.id, t: tr.t, combo: tr.combo, kind: tr.kind, runners: [], winner: null });
+    active.set(tr.id, { id: tr.id, session: headers['x-czek-session'], t: tr.t, combo: tr.combo, kind: tr.kind, runners: [], winner: null });
     return tr;
   };
   const finishTrace = (tr, extra) => {
@@ -190,27 +418,43 @@ function createRaceProxy(o) {
   };
 
   /** Přeposlání na OmniRoute; u chat dotazu (trace) se odpověď zároveň skládá do úplného záznamu. */
-  const forward = (req, res, body, tr = null, chat = false) => {
-    const t = o.target();
+  const forward = (req, res, body, tr = null, chat = false, backup = false) => {
+    // OmniRoute ještě startuje → dotaz na model obslouží záložní proxy. Katalog a ostatní adresy ne: plugin
+    // OmniRoute by si z nich přepsal seznam modelů, takhle zůstane u toho z minula.
+    const t = o.target() || (chat && o.warm ? o.warm() : null);
     if (!t) {
       res.writeHead(502, { 'content-type': 'application/json' }); res.end('{"error":{"message":"OmniRoute neběží"}}');
       finishTrace(tr, { error: 'OmniRoute neběží', upstream: { status: 502 } });
       return;
     }
     const u = new URL(req.url, t);
-    const headers = body != null ? upHeaders(req, u.host, { 'content-length': Buffer.byteLength(body), ...(tr ? { 'accept-encoding': 'identity' } : {}) }) : { ...req.headers, host: u.host };
-    if (tr) setRunner(tr, tr.combo, 0, 'čeká');
+    const headers = body != null ? upHeaders(req, u.host, { 'content-length': Buffer.byteLength(body), ...(chat || tr ? { 'accept-encoding': 'identity' } : {}) }) : { ...req.headers, host: u.host };
+    const activeModel = tr?.fallback || tr?.combo;
+    if (tr) setRunner(tr, activeModel, 0, 'čeká');
     const up = http.request(u, { method: req.method, headers }, (r) => {
+      const live = tr && active.get(tr.id);
+      if (live && r.statusCode < 300 && r.headers['x-omniroute-model']) live.winner = r.headers['x-omniroute-model'];
       // dotaz agenta, na který combo odpovědělo chybou limitu → srozumitelná hláška (status zůstává)
       if ((tr || chat) && r.statusCode >= 400 && !/event-stream/.test(String(r.headers['content-type'] || '')) && !/gzip|br|deflate/i.test(String(r.headers['content-encoding'] || ''))) {
         let raw = '';
         r.setEncoding('utf8');
         r.on('data', (c) => { if (raw.length < 65536) raw += c; });
         r.on('end', () => {
+          if (res.destroyed || res.writableEnded) return;
           const combo = tr?.combo || (() => { try { return JSON.parse(body || '{}').model; } catch { return ''; } })();
+          const route = o.resolveTier?.(combo) || combo;
+          if (!backup && chat && r.statusCode === 429 && /all targets were skipped|model_cooldown/i.test(raw)
+            && o.isUnited?.(route) && o.hasCombo?.('zdarma-max')) {
+            const next = 'zdarma-max';
+            const data = JSON.stringify({ ...JSON.parse(body), model: next });
+            if (tr) { tr.fallback = next; setRunner(tr, combo, 0, 'selhal'); }
+            log(`závod: všechny trasy ${route} dočasně nedostupné → ${next}`, { combo, fallback: next, status: 429 });
+            return forward(req, res, data, tr, chat, true);
+          }
           const nice = friendlyNoQuota(r.statusCode, raw, combo, o.keyedCount ? o.keyedCount() : 1, tr18);
           const out = nice || raw;
-          try { res.writeHead(r.statusCode, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(out) }); res.end(out); } catch {}
+          const wait = r.headers['retry-after'];
+          try { res.writeHead(r.statusCode, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(out), ...(wait ? { 'retry-after': wait } : {}) }); res.end(out); } catch {}
           if (nice) log('závod: combo bez volného limitu → hláška s průvodcem klíči', { combo, status: r.statusCode });
           finishTrace(tr, { error: 'HTTP ' + r.statusCode + ' ' + raw.slice(0, 300), upstream: { status: r.statusCode } });
         });
@@ -233,7 +477,10 @@ function createRaceProxy(o) {
         if (sse) {
           buf += c;
           const sp = splitEvents(buf); buf = sp.rest;
-          for (const ev of sp.events) { const j = parseData(ev); if (j) { objs.push(j); if (!first && !j.done && meaningful(j)) { first = Date.now(); setRunner(tr, tr.combo, 0, 'odpovídá'); } } }
+          for (const ev of sp.events) { const j = parseData(ev); if (j) {
+            if (live && !live.winner && j.model && j.model !== activeModel) live.winner = j.model;
+            objs.push(j); if (!first && !j.done && meaningful(j)) { first = Date.now(); setRunner(tr, activeModel, 0, 'odpovídá'); }
+          } }
         } else if (raw.length < 5 * 1024 * 1024) raw += c;
       });
       r.on('end', () => {
@@ -250,7 +497,9 @@ function createRaceProxy(o) {
       try { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'OmniRoute: ' + e.message } })); } catch {}
       finishTrace(tr, { error: 'OmniRoute: ' + e.message, upstream: { status: 502 } });
     });
-    res.on('close', () => { if (!res.writableEnded) { up.destroy(); finishTrace(tr, { error: 'zrušeno klientem (OpenCode)' }); } });
+    const cancel = () => { if (!res.writableEnded) { up.destroy(); finishTrace(tr, { error: 'zrušeno klientem (OpenCode)' }); } };
+    res.once('close', cancel);
+    up.once('close', () => res.removeListener('close', cancel));
     if (body != null) up.end(body); else req.pipe(up);
   };
 
@@ -262,8 +511,10 @@ function createRaceProxy(o) {
     // identity: stream se tu čte jako text (gzip od OmniRoute by čtení rozbil) a klientovi jde nekomprimovaný
     const headers = upHeaders(req, u.host, { 'content-length': data.length, accept: 'text/event-stream', 'accept-encoding': 'identity' });
     let buf = ''; const events = []; let got = false; let ended = false; let resp = null;
-    const r = { model, rank, events, res: null, abort: () => {}, started: false, failed: false, tStart: Date.now(), tFirst: null, tEnd: null, status: null, why: null, aborted: false };
-    const timer = setTimeout(() => { if (!got) { fail('bez odpovědi do ' + FIRST / 1000 + ' s'); } }, FIRST);
+    const r = { model, rank, events, res: null, abort: () => {}, started: false, failed: false, tStart: Date.now(), tFirst: null, tEnd: null, status: null, why: null, aborted: false, reasoning: false };
+    let timer = setTimeout(() => { if (!got) { fail('bez odpovědi do ' + FIRST / 1000 + ' s'); } }, FIRST);
+    // TASK C16: delta uvažování drží runnera živého (timer se resetuje), ale nekommituje se (viz NOREASON výše)
+    const armFirst = () => { clearTimeout(timer); timer = setTimeout(() => { if (!got) { fail('bez odpovědi do ' + FIRST / 1000 + ' s'); } }, FIRST); };
     const fail = (why) => { if (r.failed || got) return; r.failed = true; r.why = why; r.tEnd = Date.now(); clearTimeout(timer); try { up.destroy(); } catch {} cb.onFail(r, why); };
     const up = http.request(u, { method: 'POST', headers }, (rs) => {
       resp = rs; r.res = rs; r.status = rs.statusCode;
@@ -278,13 +529,43 @@ function createRaceProxy(o) {
           const j = parseData(ev);
           if (j && j.error && !got) { r.resetMs = cooldownResetMs(j); fail('chyba ve streamu: ' + JSON.stringify(j.error).slice(0, 160)); return; }
           let committedHere = false;
-          if (!got && j && !j.done && meaningful(j)) { got = true; r.tFirst = Date.now(); clearTimeout(timer); cb.onOutput(r); committedHere = !!r.onEvent; }
+          if (!got && j && !j.done && meaningful(j)) {
+            const d = j.choices?.[0]?.delta || j.choices?.[0]?.message || {};
+            // TASK C16: meaningful tu nastává jen pro tool_calls/content/reasoning; !hasReal ⇒ delta je jen z
+            // uvažování → nekommituje se (krok by skončil bez textu i nástroje), runner zůstává živý a delta
+            // zůstává v bufferu. Viz NOREASON výše.
+            const hasReal = (Array.isArray(d.tool_calls) && d.tool_calls.length) || (typeof d.content === 'string' && d.content.trim());
+            if (NOREASON && !hasReal) { r.reasoning = true; armFirst(); continue; }
+            if (TOOLTEXT) {
+              if (typeof d.content === 'string') r.txt = (r.txt || '') + d.content;
+              // TASK C12: volání nástroje napsané jako text – nebere se jako odpověď (OpenCode z toho nemá
+              // tool_calls a krok by zahodil). Deltas zůstávají v bufferu r.events, ale commit tento runner
+              // nedostane → klient jich nic nedostane; stream se doběhne a runner na konci vypadne.
+              // Po flagování se už nikdy necommitne (i kdyby další delta přišla) – jinak by druhý kus
+              // multi-kusové odpovědi vyhrál a celá detekce by byla na nic.
+              if (r.toolText || startsAsToolText(r.txt)) {
+                if (!r.toolText) {
+                  r.toolText = true; stats.textTool++;
+                  log(`závod: ${r.model} začíná odpověď voláním nástroje jako text → nebere se jako vítěz`, { model: r.model });
+                }
+                continue;
+              }
+            }
+            got = true; r.tFirst = Date.now(); clearTimeout(timer); cb.onOutput(r); committedHere = !!r.onEvent;
+          }
           // Když onOutput spustil commit synchronně, commit() už tuto událost poslal z bufferu (events) → neposílat
           // ji přes onEvent znovu, jinak se první smysluplný kus odpovědi vítěze zdvojí („Done.Done.“).
           if (r.onEvent && !committedHere) r.onEvent(ev);
         }
       });
-      rs.on('end', () => { ended = true; r.tEnd = Date.now(); if (!got) fail('stream skončil bez obsahu'); else if (r.onEnd) r.onEnd(); });
+      rs.on('end', () => {
+        ended = true; r.tEnd = Date.now();
+        if (got) { if (r.onEnd) r.onEnd(); return; }
+        if (r.toolText) { fail('odpověď: volání nástroje jako text'); return; }
+        // TASK C16: stream skončil, ale obsah ani volání nástroje nikdy nepřišla – jen uvažování → vypadl
+        if (r.reasoning && NOREASON) { stats.reasoningOnly++; fail('odpověď: jen uvažování bez obsahu'); return; }
+        fail('stream skončil bez obsahu');
+      });
       rs.on('error', () => {}); // následuje 'close'
       // spojení spadlo bez konce streamu: před první odpovědí = vypadl; po ní už nesmí vyhrát (useknutá odpověď)
       rs.on('close', () => {
@@ -300,34 +581,131 @@ function createRaceProxy(o) {
     return r;
   };
 
+  /**
+   * Závodník webai/<služba> (použití 3, kolo 8+9): není HTTP volání, ale web AI engine (src/webai/engine.js přes
+   * control.js – fronta na službu + kontrola tajemství před odesláním). Textové kroky: prompt = poslední
+   * uživatelský text (lastUserText), odpověď jako OpenAI SSE (obsah + finish_reason stop + [DONE]). Kroky s
+   * nástroji (kolo 9): prompt = poslední uživatelský text + striktní katalog nástrojů (src/webai/toolcalls.js);
+   * odpověď drží-li formát `TOOL: {json}`, převede se na tool_calls delta události (finish_reason tool_calls);
+   * špatný formát = „webai tool-format: …" → kandidát zahodit, závod jde jinou cestou (modely/combo), služba
+   * se nepauzuje. Bez FIRST timeru: engine má vlastní timeout (120 s na službu). Selhání hlásí
+   * „webai <status>…" → coolSpec namapuje (login-required/captcha → 30 min, limit → do 00:00 UTC, blocked-secret,
+   * tool-format a prompt-too-long → bez pauzy, viz onFail). Zrušení závodu (r.abort) nenechá volání zrušit – fronta služby doběhne, výsledek se zahodí.
+   */
+  const webaiRunner = (req, body, serviceId, rank, cb) => {
+    const wb = typeof o.webai === 'function' ? o.webai() : o.webai;
+    const tools = body && Array.isArray(body.tools) && body.tools.length && body.tool_choice !== 'none' ? body.tools : null;
+    const userText = lastUserText(body && body.messages);
+    const prompt = tools && userText.trim() ? userText + '\n\n' + toolBlock(tools) : userText;
+    const r = { model: 'webai/' + serviceId, rank, events: [], res: null, abort: () => {}, started: true, failed: false, tStart: Date.now(), tFirst: null, tEnd: null, status: null, why: null, aborted: false, reasoning: false };
+    let ended = false;
+    const fail = (why) => { if (r.failed || ended || r.tFirst) return; r.failed = true; r.why = why; r.tEnd = Date.now(); ended = true; cb.onFail(r, why); };
+    r.abort = () => { if (!r.failed && !ended) { r.aborted = true; r.tEnd = Date.now(); } ended = true; };
+    r.isEnded = () => ended;
+    (async () => {
+      if (!wb) return fail('webai error: Web AI není dostupné');
+      if (!userText.trim()) return fail('webai no-prompt: krok nemá uživatelský text');
+      try {
+        const res = await wb.call('ask', { prompt, service: serviceId });
+        if (r.aborted || r.failed || ended || r.tFirst) return; // závod už rozhodnut (model vyhrál / klient zrušil)
+        if (!res || !res.ok) return fail('webai ' + String((res && res.status) || 'error') + (res && res.text ? ': ' + String(res.text).slice(0, 120) : ''));
+        const text = String((res && res.text) || '');
+        if (!text.trim()) return fail('webai error: prázdná odpověď');
+        const id = 'chatcmpl-webai-' + r.tStart;
+        const at = Math.floor(Date.now() / 1000);
+        if (tools) {
+          // striktní formát → tool_calls; cokoli jiného = špatný formát → kandidát zahodit (jiná cesta závodu)
+          const parsed = parseToolCall(text, tools);
+          if (!parsed.ok) return fail('webai tool-format: ' + parsed.why);
+          const callId = 'call_webai_' + r.tStart;
+          r.events.push('data: ' + JSON.stringify({ id, object: 'chat.completion.chunk', created: at, model: r.model, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: callId, type: 'function', function: { name: parsed.name, arguments: JSON.stringify(parsed.args) } }] }, finish_reason: null }] }) + '\n\n');
+          r.events.push('data: ' + JSON.stringify({ id, object: 'chat.completion.chunk', created: at, model: r.model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }) + '\n\n');
+          r.events.push('data: [DONE]\n\n');
+        } else {
+          r.events.push('data: ' + JSON.stringify({ id, object: 'chat.completion.chunk', created: at, model: r.model, choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] }) + '\n\n');
+          r.events.push('data: ' + JSON.stringify({ id, object: 'chat.completion.chunk', created: at, model: r.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+          r.events.push('data: [DONE]\n\n');
+        }
+        r.tFirst = Date.now(); r.tEnd = Date.now(); r.status = 200; ended = true;
+        cb.onOutput(r);
+      } catch (e) { fail('webai error: ' + (e && e.message ? e.message : String(e))); }
+    })();
+    return r;
+  };
+
   // Náhradníci: když závodník vypadne dřív, než kdokoli začal odpovídat, hned nastoupí další model z pořadí (ne až
   // po všech, kdy se čekalo na nejpomalejší selhání a pak na combo). Bench 20. 11.: první krok relace – 2 modely hned
   // 429 / chyba streamu, třetí visel 45 s, pak combo dalších 52 s; Nemotron dál v pořadí odpovídal do 2 s.
   // Krátká paměť selhání: model, který v závodě vypadl, se chvíli nezkouší (beam-free „cooling down“ 3× za 20 s,
   // než ho odsunul přepočet pořadí).
-  const cool = new Map(); // model → do kdy vynechat
+  const cool = new Map(); // model → { until, why }: do kdy vynechat a proč vypadl (IT 89 – monitor ukazuje i důvod)
   // Účetový limit (OpenRouter free-models-per-day): celá třída openrouter :free se pauzuje najednou – 90s pauza
   // jen na jednom modelu přesune závod na další :free model, který spadne na stejný limit účtu (viz FREE_QUOTA_RE).
-  const coolClass = new Map(); // třída → do kdy vynechat všechny modely třídy
-  const CLASS_OR_FREE = 'openrouter:free';
-  const classOf = (m) => (/^openrouter\/.*:free$/i.test(String(m || '')) ? CLASS_OR_FREE : null);
+  const coolClass = new Map(); // třída → do kdy vynechat všechny modely třídy (CLASS_OR_FREE/classOf module scope)
   const cooling = (m) => {
     const c = classOf(m);
     if (c && (coolClass.get(c) || 0) > Date.now()) return true;
-    return (cool.get(m) || 0) > Date.now();
+    const e = cool.get(m);
+    return !!(e && e.until > Date.now());
   };
+  // Po sobě jdoucí selhání na model + paměť přes restarty (o.memoFile z main.js: <userData>/race-memo.json).
+  // Čítač selhání žije v cool záznamu modelu (pole n): přežije vypršení pauzy (další zkouška graduje – viz
+  // ESCALATE_CAP_MS výše), výhra (cool.delete) a clear() paměť selhání mažou. ZDARMA_RACE_DEADMEM=0 vypne.
+  let memoTimer = null;
+  let keysSig = null; // otisk klíčů, se kterými paměť vznikla (checkKeys níže)
+  const saveMemo = () => {
+    if (!o.memoFile || !DEADMEM) return;
+    clearTimeout(memoTimer);
+    memoTimer = setTimeout(() => {
+      try {
+        const now = Date.now();
+        const models = {};
+        for (const [m, e] of cool) {
+          if (!e) continue;
+          const hasN = Number.isFinite(e.n) && e.n > 0;
+          if (e.until > now || hasN) models[m] = { until: e.until, why: e.why, ...(hasN ? { n: e.n } : {}) };
+        }
+        fs.writeFileSync(o.memoFile, JSON.stringify({ at: now, models, ...(keysSig !== null ? { keys: keysSig } : {}) }));
+      } catch {}
+    }, 500);
+  };
+  if (o.memoFile && DEADMEM) {
+    try {
+      const j = JSON.parse(fs.readFileSync(o.memoFile, 'utf8'));
+      const now = Date.now();
+      if (typeof j.keys === 'string') keysSig = j.keys;
+      for (const [m, e] of Object.entries(j.models || {})) {
+        if (!e || typeof e !== 'object') continue;
+        // vypršená pauza starší než strop gradace = historie stará → zahodit, čítač se obnovovat nebude
+        if (Number.isFinite(e.until) && e.until <= now && now - e.until > ESCALATE_CAP_MS) continue;
+        const entry = { until: Number.isFinite(e.until) ? e.until : 0, why: String(e.why || 'paměť závodu') };
+        if (Number.isFinite(e.n) && e.n > 0) entry.n = e.n;
+        cool.set(m, entry);
+      }
+    } catch {}
+  }
   // Mlčící: model výš v pořadí, který při výhře slabšího (i po GRACE) ještě nezačal odpovídat. Nevypadne, jen se
   // zruší (krátké 499 statistiky OmniRoute schválně nepočítají), takže by v čele zůstal napořád. Bench 20. 11.:
   // Kimi K3.1 Pro první v každém závodě, ani jednou nezačal → každý krok +1,2 s čekání a dotaz navíc. Po LAG_AFTER
   // takových závodech za sebou jde na LAG_MS mezi náhradníky (dál se může dosadit za vypadlé).
   const lag = new Map(); // model → { n, until }
   const lagging = (m) => (lag.get(m)?.until || 0) > Date.now();
-  const coolFor = (why, resetMs) => (resetMs ? Math.min(COOL_OMNI_MAX_MS, Math.max(COOL_OMNI_MIN_MS, resetMs))
-    : isGone(why) ? COOL_GONE_MS
-    : /^HTTP 413|too large|context.length|maximum context/i.test(why) ? COOL_TOO_LARGE_MS
-    : /^HTTP 429|rate.?limit|cooling down|cooldown|quota/i.test(why) ? COOL_LIMIT_MS : /^bez odpovědi/.test(why) ? COOL_HANG_MS : COOL_ERROR_MS);
+  // Nový nebo opravený klíč = staré pauzy neplatí. Bez toho zůstal model se špatným klíčem (pauza se s každým
+  // selháním zdvojuje) i po opravě vyřazený až 48 h, i po restartu. o.keysSig() z main.js = otisk klíčů.
+  const checkKeys = () => {
+    if (!o.keysSig) return;
+    let sig = null;
+    try { sig = String(o.keysSig()); } catch { return; }
+    if (sig === keysSig) return;
+    if (keysSig !== null) {
+      cool.clear(); coolClass.clear(); lag.clear(); tooBig.clear();
+      log('závod: klíče se změnily → vyřazené modely se zkusí znovu', {});
+    }
+    keysSig = sig;
+    saveMemo();
+  };
 
-  const race = (req, res, body, pool, n, tr = null, conv = null) => {
+  const race = (req, res, body, pool, n, tr = null, conv = null, inputTokens = 0) => {
     const t0 = tr ? tr.t : Date.now();
     const runners = [];
     const reserve = pool.slice(n);
@@ -335,16 +713,57 @@ function createRaceProxy(o) {
     let committed = null; let graceTimer = null; let finished = false;
     const emitted = new Set();
     let pending = []; let hedgeTimer = null; // odstupňovaný start: [model, pořadí] čekající na HEDGE
-    const launch = (m, i) => { runners.push(runner(req, body, m, i, cb)); setRunner(tr, m, i, 'čeká'); stats.calls++; };
+    let escTimer = null; let escalated = 0;
+    const size = JSON.stringify(body.messages || []).length + JSON.stringify(body.tools || []).length;
+    // webai/<služba> nejde přes OmniRoute (je to web chat v okně appky) → jiný runner, stejná smlouva
+    const launch = (m, i) => { runners.push(String(m).startsWith('webai/') ? webaiRunner(req, body, m.slice(6), i, cb) : runner(req, body, m, i, cb)); setRunner(tr, m, i, 'čeká'); stats.calls++; };
+    const escalate = () => {
+      escTimer = null;
+      if (committed || finished || emitted.size || !reserve.length || escalated >= ESCALATE_MAX) return;
+      launchPending();
+      const m = reserve.shift(); tried.push(m); escalated++;
+      stats.escalated = (stats.escalated || 0) + 1;
+      log(`závod: ${Math.round((Date.now() - t0) / 1000)} s bez odpovědi → přidávám ${m}`, { model: m });
+      launch(m, pool.indexOf(m));
+      escTimer = setTimeout(escalate, ESCALATE);
+    };
     const launchPending = () => {
       clearTimeout(hedgeTimer); hedgeTimer = null;
       const p = pending; pending = [];
       if (p.length && !committed && !finished) { stats.hedged++; p.forEach(([m, i]) => launch(m, i)); }
     };
+    // Druhá vlna (A2): dřív, než combo zkouší modely po jednom (u uživatele medián 98 s), se najednou nechá
+    // závodit WAVE2_N modelů hlouběji v tierlistu – jiní poskytovatelé než v první vlně (kandidáti se volají
+    // s větším součtem, takže raceCandidates sáhne hlouběji). Filtrovaní: už zkušení (tried), v pauze,
+    // odsunutí (mlčeli) a modely, které už jednou odmítly dotaz téže velikosti (tooBig). Když ani druhá vlna
+    // neodpoví (nebo žádné další modely nejsou), combo zůstává poslední záchrana přesně jako dřív.
+    let wave2Used = false;
+    const wave2Candidates = () => {
+      const out = [];
+      try {
+        const cand = o.candidates(String(body.model || ''), n + RESERVE + WAVE2_N + 6, n, inputTokens) || [];
+        for (const m of cand) {
+          if (out.length >= WAVE2_N) break;
+          if (tried.includes(m) || out.includes(m) || cooling(m) || lagging(m) || size >= (tooBig.get(m) ?? Infinity)) continue;
+          out.push(m);
+        }
+      } catch {}
+      return out;
+    };
     const fallback = () => {
+      if (WAVE2 && !wave2Used) {
+        wave2Used = true;
+        const deep = wave2Candidates();
+        if (deep.length) {
+          stats.wave2++;
+          log(`závod: všech ${tried.length} modelů selhalo → druhá vlna (${deep.length} hlubších v tierlistu): ${deep.join(', ')}`, { combo: body.model, tried: [...tried], wave2: deep });
+          deep.forEach((m, j) => { tried.push(m); launch(m, pool.length + j); });
+          return;
+        }
+      }
       stats.fallbacks++;
       log(`závod: všech ${tried.length} modelů selhalo → dotaz na celé combo ${body.model}`, { combo: body.model, tried });
-      committed = { fallback: true }; clearTimeout(graceTimer);
+      committed = { fallback: true }; clearTimeout(graceTimer); clearTimeout(escTimer);
       if (tr) { tr.race = raceInfo(null, { fallback: true }); tr.runners = runnersInfo(null); }
       forward(req, res, JSON.stringify(body), tr, true);
     };
@@ -364,9 +783,13 @@ function createRaceProxy(o) {
     };
     const commit = (w) => {
       if (committed || finished) return;
-      committed = w; clearTimeout(graceTimer); clearTimeout(hedgeTimer); pending = [];
+      committed = w; clearTimeout(graceTimer); clearTimeout(hedgeTimer); clearTimeout(escTimer); pending = [];
+      if (DEADMEM && cool.has(w.model)) saveMemo(); // výhra maže čítač selhání modelu (i v paměti na disku)
       cool.delete(w.model); lag.delete(w.model);
-      if (w.tFirst) { const h = ttftHist.get(w.model) || []; h.push(w.tFirst - w.tStart); if (h.length > 10) h.shift(); ttftHist.set(w.model, h); }
+      // A4: při zapnutém řazení se TTFT zapisuje v onOutput pro každého, kdo odpověděl (ne jen vítěz) – odtud
+      // nepisovat, aby se nevěřilo dvakrát. Kill switch (ZDARMA_RACE_TTFT=0) = přesně staré chování: TTFT vítěze
+      // jen do ttftHist pro hedgeFor, bez řazení čela a bez souboru (saveTtft pod switchem nic nepíše).
+      if (!TTFTORD && w && w.tFirst) { const h = ttftHist.get(w.model) || []; h.push(w.tFirst - w.tStart); if (h.length > 10) h.shift(); ttftHist.set(w.model, h); }
       if (conv && STICKY) {
         sticky.delete(conv); sticky.set(conv, { model: w.model, at: Date.now() });
         if (sticky.size > STICKY_MAX) sticky.delete(sticky.keys().next().value);
@@ -393,7 +816,7 @@ function createRaceProxy(o) {
         stall = setTimeout(() => {
           if (finished) return;
           finished = true; stats.stalls++;
-          cool.set(w.model, Date.now() + COOL_HANG_MS);
+          cool.set(w.model, { until: Date.now() + COOL_HANG_MS, why: 'zmlkl za běhu' });
           log(`závod: vítěz ${w.model} ${STALL / 1000} s neposlal data → ukončeno chybou, model na pauze`, { model: w.model });
           w.abort();
           const err = { error: { message: `czek-ai: model ${w.model} přestal odpovídat (${STALL / 1000} s bez dat)`, type: 'stream_stalled', code: 'stream_stalled' } };
@@ -414,16 +837,46 @@ function createRaceProxy(o) {
       const b = best();
       const waiting = runners.filter((x) => !x.failed && !emitted.has(x));
       if (b) {
-        if (!waiting.some((x) => x.rank < b.rank)) return commit(b);
+        // IT 23: naměřený odpovědětel (TTFTORD a ≥3 TTFT) se commitne hned i když čeká výš postavený závodník –
+        // GRACE přednost zůstává jen neměřeným (rozehřátí, pořadí tieru). Viz GRACEWARM výše.
+        const measured = GRACEWARM && TTFTORD && Number.isFinite(ttftMedian(b.model));
+        if (!waiting.some((x) => x.rank < b.rank) || measured) return commit(b);
         if (!graceTimer) graceTimer = setTimeout(() => { graceTimer = null; const b2 = best(); if (b2) commit(b2); else decide(); }, GRACE);
         return;
       }
       if (!waiting.length) { if (pending.length) launchPending(); else fallback(); }
     };
     const cb = {
-      onOutput: (r) => { emitted.add(r); setRunner(tr, r.model, r.rank, 'odpovídá'); decide(); },
+      onOutput: (r) => {
+        // A4: čas do první odpovědi každého závodníka (tFirst nastaví runner při prvním smysluplném kusu) →
+        // podklad pro řazení čela podle naměřené rychlosti (ttftMedian) a pro odstupňovaný start (hedgeFor)
+        if (r.tFirst && TTFTORD) { const h = ttftHist.get(r.model) || []; h.push(r.tFirst - r.tStart); if (h.length > 10) h.shift(); ttftHist.set(r.model, h); saveTtft(); }
+        emitted.add(r); setRunner(tr, r.model, r.rank, 'odpovídá'); decide();
+      },
       onFail: (r, why) => {
-        cool.set(r.model, Date.now() + coolFor(why, r.resetMs));
+        // Web AI blocked-secret (control.js zastavil prompt s tajemstvím před odesláním), tool-format (model na
+        // webu nedržel striktní formát) a prompt-too-long (služba odmítla délku promptu – 413/400 s hláškou)
+        // nejsou vina služby → službu nepauzujeme (vina je v promptu/odpovědi, ne ve službě).
+        const noCool = /^webai (blocked-secret|tool-format|prompt-too-long)/.test(String(why || ''));
+        const spec = coolSpec(why, r.resetMs);
+        let ms = spec.ms;
+        if (!noCool) {
+          // Po sobě jdoucí selhání: mrtvý model se nevrací každých 60–180 s, ale po coraz delších pauzách (viz
+          // ESCALATE_CAP_MS výše). Negradují se dlouhá okna (reset OmniRoute, 6 h, 72 h) a účetový free-limit
+          // (denní reset, nevina modelu). Čítač žije v cool záznamu (pole n) → přežije vypršení okna i restart.
+          const prev = cool.get(r.model);
+          let n = prev && Number.isFinite(prev.n) ? prev.n : 0;
+          if (DEADMEM && !r.resetMs && !FREE_QUOTA_RE.test(String(why || '')) && spec.ms <= ESCALATE_BAND_MS) {
+            // souběžné dotazy (podagenti) narazí na tentýž výpadek najednou → počítá se jednou; model už v pauze = to ono
+            if (!(prev && prev.until > Date.now())) n += 1;
+            n = Math.max(1, n);
+            ms = escalatedMs(spec.ms, n);
+            if (ms > spec.ms) log(`závod: ${r.model} vypadl ${n}× za sebou (${why}) → pauza ${Math.round(ms / 60000)} min (místo ${spec.ms / 1000} s)`, { model: r.model, why, n, ms });
+          }
+          cool.set(r.model, { until: Date.now() + ms, why: spec.why, ...(n > 0 ? { n } : {}) });
+          saveMemo();
+          if (size > 20000 && /^HTTP 413\b|request (is )?too large/i.test(String(why))) tooBig.set(r.model, Math.min(tooBig.get(r.model) ?? Infinity, Math.floor(size * 0.9)));
+        }
         setRunner(tr, r.model, r.rank, 'vypadl: ' + String(why).slice(0, 80));
         log(`závod: ${r.model} vypadl (${why})`, { model: r.model, why });
         // 429 free-models-per-day = limit celého účtu, ne modelu → všechny openrouter :free do pauzy do resetu
@@ -444,7 +897,7 @@ function createRaceProxy(o) {
         }
         decide();
       },
-      onBroken: (r) => { cool.set(r.model, Date.now() + COOL_ERROR_MS); log(`závod: ${r.model} přerušil odpověď`, { model: r.model }); decide(); },
+      onBroken: (r) => { cool.set(r.model, { until: Date.now() + COOL_ERROR_MS, why: 'přerušil odpověď' }); log(`závod: ${r.model} přerušil odpověď`, { model: r.model }); decide(); },
     };
     const hedge = n >= 2 ? hedgeFor(pool[0]) : 0;
     if (hedge > 0) {
@@ -452,8 +905,9 @@ function createRaceProxy(o) {
       pending = pool.slice(1, n).map((m, j) => [m, j + 1]);
       hedgeTimer = setTimeout(launchPending, hedge);
     } else pool.slice(0, n).forEach((m, i) => launch(m, i));
+    if (ESCALATE > 0) escTimer = setTimeout(escalate, ESCALATE);
     res.on('close', () => {
-      clearTimeout(hedgeTimer); pending = [];
+      clearTimeout(hedgeTimer); clearTimeout(escTimer); pending = [];
       if (finished || committed?.fallback) return;
       for (const r of runners) r.abort();
       finished = true;
@@ -465,6 +919,45 @@ function createRaceProxy(o) {
   const imageCache = new Map(); // otisk obrázku → text, který ho ve zprávách nahradí
   const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
   const server = http.createServer((req, res) => {
+    // REA (src/rea.js): příkaz `rea` v PATH agenta se tady zeptá, jestli je Node >= 24.22.1 a rea-agents nainstalované (první použití je stáhne)
+    if (req.method === 'GET' && req.url.startsWith('/czek/rea/ensure')) {
+      if (!o.rea) return json(res, 501, { state: 'error', msg: 'REA není k dispozici' });
+      const wait = Math.max(0, Math.min(100, Number(new URL(req.url, 'http://x').searchParams.get('wait')) || 0)) * 1000;
+      o.rea.ensure({ waitMs: wait }).then((r) => json(res, 200, r), (e) => json(res, 200, { state: 'error', msg: e.message }));
+      return;
+    }
+    // prohlížeč pro agenta (src/browserMain.js): nástroje browser/browser_js z czek-guard → { text, png? }
+    if (req.method === 'POST' && req.url.startsWith('/czek/browser/')) {
+      const action = req.url.slice('/czek/browser/'.length).split('?')[0];
+      const ps = []; req.on('data', (c) => ps.push(c));
+      req.on('end', async () => {
+        if (!o.browser) return json(res, 501, { error: 'prohlížeč není k dispozici' });
+        try {
+          const b = JSON.parse(Buffer.concat(ps).toString('utf8') || '{}');
+          const r = await o.browser.call(action, b);
+          log('prohlížeč: ' + action, { action, chars: (r.text || '').length });
+          json(res, 200, r);
+        } catch (e) { json(res, 200, { error: e.message }); }
+      });
+      return;
+    }
+    // Web AI pro nástroj web_ai (czek-guard): prompt → free web chat → celá odpověď (src/webai/control.js).
+    // Výchozí stav VYPNUTÉ: getter v main.js vrátí null (nastavení webai=false) a tool dostane 501 – žádný
+    // provoz ven. Getter umožňuje přepínač v Nastavení i za běhu (fáze 4); přímý objekt dál také funguje.
+    if (req.method === 'POST' && req.url.startsWith('/czek/webai/')) {
+      const action = req.url.slice('/czek/webai/'.length).split('?')[0];
+      const ps = []; req.on('data', (c) => ps.push(c));
+      req.on('end', async () => {
+        const wb = typeof o.webai === 'function' ? o.webai() : o.webai;
+        if (!wb) return json(res, 501, { error: 'Web AI is OFF (default). The user must enable a service in czek-ai settings.' });
+        try {
+          const b = JSON.parse(Buffer.concat(ps).toString('utf8') || '{}');
+          const r = await wb.call(action, b);
+          json(res, 200, r);
+        } catch (e) { json(res, 200, { ok: false, status: 'error', text: e.message }); }
+      });
+      return;
+    }
     // brainstorm pro nástroj brainstorm (czek-guard): api = silný model přes OmniRoute, web = člověk ve smyčce (schránka + karta)
     if (req.url.startsWith('/czek/brainstorm')) {
       const bsRoute = o.brainstorm;
@@ -545,6 +1038,21 @@ function createRaceProxy(o) {
       let raw = Buffer.concat(parts).toString('utf8');
       let body = null;
       try { body = JSON.parse(raw); } catch {}
+      // OpenCode zkracuje historii a čeká na shrnutí: model na tom trávil medián 28 s a ve 28 % nevrátil nic
+      // (194 volání 3.–10. 12.), agent mezitím stál. Místní shrnutí je hotové za milisekundy.
+      if (body && LOCAL_SUMMARY && localSummary.isSummaryRequest(body)) {
+        const t0 = Date.now();
+        let text = null;
+        try { text = localSummary.summarize(body.messages); } catch (e) { log('shrnutí historie: místní selhalo, posílám modelu: ' + e.message); }
+        if (text) {
+          const tr0 = o.onCall ? newTrace(req, body, false) : null;
+          const usage = localSummary.reply(res, body, text);
+          stats.summaries = (stats.summaries || 0) + 1;
+          log(`shrnutí historie složila czek-ai sama za ${Date.now() - t0} ms (${text.length} znaků)`, { ms: Date.now() - t0, chars: text.length });
+          finishTrace(tr0, { response: { text, reasoning: '', toolCalls: [], model: 'czek-ai/shrnuti', usage, finish: 'stop' }, ttftMs: Date.now() - t0, upstream: { status: 200, model: 'czek-ai/shrnuti' } });
+          return;
+        }
+      }
       // obrázky ve zprávách → soubor v projektu + popis od modelu s viděním (src/vision.js); modely tieru je nečtou
       if (body && o.vision && hasImages(body.messages)) {
         try {
@@ -553,28 +1061,122 @@ function createRaceProxy(o) {
         } catch (e) { log('vidění: obrázky nejde zpracovat: ' + e.message); }
       }
       const n = Number(o.n()) || 0;
+      checkKeys();
       // závodí jen krok agenta: stream + nástroje + tier/combo, pro který máme víc kandidátů
       const tools = body && Array.isArray(body.tools) && body.tools.length && body.tool_choice !== 'none';
+      // Použití 3 (fáze 5, kolo 8+9): když je Web AI zapnutá, dostanou kandidáty i kroky s nástroji – webai/<služba>
+      // se přidá do závodu jako další model (modely vyhrají první, web AI je náhradník až kdy modely vypadnou; u
+      // nástrojových kroků vyhraje jen s odpovědí ve striktním formátu TOOL: → tool_calls, špatný formát = zahodit).
+      // Bez Web AI (getter null / žádná zapnutá služba) se nic nemění: kroky jdou rovnou na combo.
+      const tier = body && (o.resolveTier?.(body.model) || body.model);
+      const united = tier && o.isUnited?.(tier);
+      // U jmenovitě zvoleného sjednoceného modelu zálohujeme poskytovatele stejného modelu.
+      const wbCtl = body && body.stream && n >= 2 && !united && o.webai ? (typeof o.webai === 'function' ? o.webai() : o.webai) : null;
+      const webaiIds = wbCtl && typeof wbCtl.raceServices === 'function' ? wbCtl.raceServices() : [];
       // kandidáti v pořadí combo bez nedávno vypadlých; prvních n závodí, další jsou náhradníci
-      const cand = body && body.stream && tools && n >= 2 ? (o.candidates(String(body.model || ''), n + RESERVE, n) || []) : [];
+      const canRace = body && body.stream && n >= 2 && (tools || united || webaiIds.length);
+      const len = canRace || tier === 'zdarma-auto' ? JSON.stringify(body.messages || []).length + JSON.stringify(body.tools || []).length : 0;
+      const inputTokens = Math.ceil(len / 3.2);
+      if (tier === 'zdarma-auto') {
+        const selected = require('./tiers').routeAuto(body.messages, tools, inputTokens);
+        const target = 'zdarma-' + selected;
+        if (o.hasCombo?.(target)) {
+          body.model = target;
+          raw = JSON.stringify(body);
+        }
+      }
+      const cand = canRace ? (o.candidates(String(body.model || ''), n + RESERVE, n, inputTokens) || []) : [];
       // cand.racers (OmniRoute.raceCandidates) = kolik prvních smí závodit (spolehliví); další jen náhradníci
       const k = Number.isInteger(cand.racers) ? cand.racers : cand.length;
-      const racersOk = cand.slice(0, k).filter((m) => !cooling(m));
-      const front = racersOk.filter((m) => !lagging(m));
-      const reserveOk = [...racersOk.filter(lagging), ...cand.slice(k).filter((m) => !cooling(m))]; // mlčící až za ostatní
+      const usable = (m) => !cooling(m) && !(len >= (tooBig.get(m) ?? Infinity));
+      const racersOk = cand.slice(0, k).filter(usable);
+      const frontBase = racersOk.filter((m) => !lagging(m));
+      // A4 (IT 4): závodníky seřadit podle naměřeného času do první odpovědi (medián posledních 10 odpovědí);
+      // bez měření Infinity → stabilně zůstává pořadí tieru. Kdo je první v čele, startuje hned (HEDGE=0 pro něj)
+      // a při první odpovědi vyhraje okamžitě (GRACE čeká jen modely výš v pořadí).
+      let front = TTFTORD ? frontBase.slice().sort((a, b) => { const ta = ttftMedian(a); const tb = ttftMedian(b); return ta === tb ? 0 : ta < tb ? -1 : 1; }) : frontBase;
+      // IT 20: vypadlý kandidát v čele nesmí zúžit závod pod počet spolehlivých závodníků min(n, racers).
+      // Živá data 11. 12. (97 kroků): 2 z 3 kandidátů v čele měly 429 (OVH bez klíče = 1 dotaz/model/rok,
+      // llm7 anonymně = malý limit) → po 90s pauze zůstalo čelo s 1 živým → závod o 1 + eskalace až za 4/8 s;
+      // mediana kroku 3,70 s, běhy se zdravým čelem 1,91–2,96 s. Schody doplní použitelní náhradníci.
+      // Plně mrtvé čelo už dřív závodilo náhradníky (pool) – dorovnává se jen částečná ztráta; horní strop
+      // min(n, racers) zachová záměr raceCandidates (nespolehliví modely se jako závodníci nespouštějí).
+      // ZDARMA_RACE_BACKFILL=0 = staré chování. Čte se při každém kroku.
+      if (process.env.ZDARMA_RACE_BACKFILL !== '0' && front.length > 0 && front.length < Math.min(n, k)) {
+        const fill = cand.slice(k).filter(usable).filter((m) => !lagging(m) && !front.includes(m)).slice(0, Math.min(n, k) - front.length);
+        if (fill.length) { front = [...front, ...fill]; log(`závod: čelo má jen ${front.length - fill.length} živých → přidávám náhradníky ${fill.join(', ')}`); }
+      }
+      // D17 (IT 24): čelo staví raceCandidates z špičky tieru (jeden model na poskytovatele) – i když je čelník
+      // naměřeně pomalý (degradace výpadku), v čele zůstává podle tieru a rychlý naměřený náhradník startuje až
+      // eskalací za 4/8 s → ztráta 4–8 s na každý krok. Živá data 11.–12.: kilo Ultra degradovaný na 27–29 s v čele,
+      // glyph (2,1–2,6 s, 31/31) jako náhradník. Prohodíme: čelník má ≥3 měření TTFT a náhradník naměřený aspoň
+      // 2× rychleji (medián ≤ půlka) → náhradník do čela, pomalý čelník zpátky mezi náhradníky (eskalace ho může
+      // vrátit, po obnově rychlosti se medián sníží a výměna sama ustane). Počet závodníků se nemění (jen pořadí
+      // v pool) → žádná ztráta kvóty navíc; ≥3 měření = důkaz odpovědnosti (limited/slow bez odpovědí se sem
+      // nedostanou); neměřené čelo (rozehřátí) se nechá jako dřív. Kill switch ZDARMA_RACE_TTFTSWAP=0 = staré
+      // chování. Čte se při každém kroku.
+      const TTFTSWAP = process.env.ZDARMA_RACE_TTFTSWAP !== '0';
+      const swappedOut = [];
+      if (TTFTORD && TTFTSWAP && front.length) {
+        const candRes = cand.slice(k).filter(usable).filter((m) => !lagging(m) && !front.includes(m));
+        const used = new Set();
+        for (let i = 0; i < front.length; i++) {
+          const fmed = ttftMedian(front[i]);
+          if (!Number.isFinite(fmed)) continue; // neměřené čelo = rozehřátí, pořadí tieru platí
+          let best = null; let bmed = Infinity;
+          for (const r of candRes) {
+            if (used.has(r)) continue;
+            const rm = ttftMedian(r);
+            if (Number.isFinite(rm) && rm < bmed) { best = r; bmed = rm; }
+          }
+          if (best !== null && bmed * 2 <= fmed) {
+            log(`závod: čelo ${front[i]} má medián TTFT ${(fmed / 1000).toFixed(1)} s → do čela stavím ${best} (${(bmed / 1000).toFixed(1)} s)`);
+            swappedOut.push(front[i]);
+            front[i] = best;
+            used.add(best);
+            stats.swaps++;
+          }
+        }
+        if (swappedOut.length) front.sort((a, b) => { const ta = ttftMedian(a); const tb = ttftMedian(b); return ta === tb ? 0 : ta < tb ? -1 : 1; });
+      }
+      const reserveOk = [...swappedOut, ...racersOk.filter(lagging), ...cand.slice(k).filter(usable).filter((m) => !front.includes(m))]; // vyměněný čelník zpátky mezi náhradníky; mlčící až za ostatní
       let pool = [...front, ...reserveOk.filter((m) => !lagging(m)), ...reserveOk.filter(lagging)];
       // věrnost vítězi předchozího kroku téže konverzace: na první místo (jen když je mezi závodníky, nevypadl a nemlčí)
-      const conv = STICKY && cand.length ? convKey(body) : null;
+      // jen u kroků agenta (nástroje) – textové kroky (kde může vyhrát web AI) závod bez věrnosti konverzace
+      const conv = STICKY && cand.length && tools ? convKey(body) : null;
       const st = conv && sticky.get(conv);
-      if (st && Date.now() - st.at > STICKY_MS) sticky.delete(conv);
-      else if (st && front.includes(st.model) && front.indexOf(st.model) > 0) {
+      // vítěz se zasekl (2 poslední výsledky nástroje stejné, např. pořád stejná chyba) → věrnost pryč a model pro tuto
+      // konverzaci na konec; jinak ho sticky vracel dokola (živý test 10. 12.: scaledown/toolcall 12× „commands required“)
+      const av = conv && avoid.get(conv);
+      if (av && Date.now() > av.until) avoid.delete(conv);
+      if (st && conv && repeatedToolResult(body.messages)) {
+        sticky.delete(conv); avoid.set(conv, { model: st.model, until: Date.now() + AVOID_MS });
+        if (avoid.size > STICKY_MAX) avoid.delete(avoid.keys().next().value);
+        stats.unstuck = (stats.unstuck || 0) + 1;
+        log(`závod: ${st.model} opakuje stejný výsledek nástroje → jiný model`);
+      } else if (st && Date.now() - st.at > STICKY_MS) sticky.delete(conv);
+      const avm = conv && avoid.get(conv)?.model;
+      if (avm && pool.length > 2 && pool.includes(avm)) pool = [...pool.filter((m) => m !== avm), avm];
+      if (st && sticky.get(conv) === st && st.model !== avm && front.includes(st.model) && front.indexOf(st.model) > 0) {
         pool = [st.model, ...pool.filter((m) => m !== st.model)];
         stats.sticky++;
       }
+      // webai/<služba> (použití 3) se přidá za modely = nejnižší priorita: modely odpoví první, web AI přebírá až
+      // když modely vypadnou (náhradníci v race(); u nástrojových kroků jen striktní formát TOOL: → tool_calls).
+      // Služba v pauze se přeskočí (pauzu už závod zná).
+      const webaiEntries = webaiIds.map((id) => 'webai/' + id).filter((m) => !cooling(m) && !pool.includes(m));
+      if (webaiEntries.length) {
+        // Reserve: u samostatného textového dotazu zapoj i povolený web.
+        const firstText = tier === 'zdarma-unlimited' && !tools &&
+          body.messages?.length === 1 && body.messages[0].role === 'user';
+        pool = firstText ? [...webaiEntries, ...pool] : [...pool, ...webaiEntries];
+        // OmniRoute nejede → závodí jen web AI (textové kroky poradí i bez modelů; jinak by to bylo 502 dopředu)
+        if (!o.target()) pool = webaiEntries;
+      }
       const nRace = front.length ? Math.min(n, front.length) : Math.min(n, pool.length);
       const tr = o.onCall && body && typeof body === 'object' ? newTrace(req, body, !!tools) : null;
-      if (pool.length < 2 || !o.target()) return forward(req, res, raw, tr, !!(body && Array.isArray(body.messages)));
-      race(req, res, body, pool, nRace, tr, conv);
+      if (!pool.length || (pool.length < 2 && !webaiEntries.length) || (!o.target() && !webaiEntries.length)) return forward(req, res, raw, tr, !!(body && Array.isArray(body.messages)));
+      race(req, res, body, pool, nRace, tr, conv, inputTokens);
     });
   });
   return {
@@ -594,8 +1196,9 @@ function createRaceProxy(o) {
       });
       server.listen(port, '127.0.0.1', done);
     }),
-    close: () => new Promise((r) => server.close(() => r())),
+    // close flushuje rozepsanou TTFT paměť – bez toho by krátké kroky (bench, rychlé ukončení) ztrácely měření
+    close: () => new Promise((r) => { if (ttftDirty) { clearTimeout(ttftTimer); writeTtft(); } server.close(() => r()); }),
   };
 }
 
-module.exports = { friendlyNoQuota, createRaceProxy, meaningful, cooldownResetMs, GRACE_MS, isGone, GONE_RE, COOL_GONE_MS, nextUtcMidnight, FREE_QUOTA_RE };
+module.exports = { friendlyNoQuota, createRaceProxy, repeatedToolResult, meaningful, startsAsToolText, cooldownResetMs, lastUserText, GRACE_MS, isGone, GONE_RE, COOL_GONE_MS, nextUtcMidnight, FREE_QUOTA_RE, CLASS_OR_FREE, classOf, coolSpec };

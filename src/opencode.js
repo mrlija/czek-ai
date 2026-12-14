@@ -1,5 +1,6 @@
 'use strict';
 const I18N = require('./i18n');
+const COACHING = require('./coaching');
 // Zápis poskytovatele "zdarma" do globální konfigurace OpenCode (~/.config/opencode/opencode.json).
 // API klíče se do OpenCode nekopírují: zůstávají šifrované ve Zdarmě a doplňuje je proxy.
 const fs = require('fs');
@@ -16,6 +17,7 @@ const DATA_DIR = () => process.env.OPENCODE_DATA_DIR
 const AUTH_FILE = () => path.join(DATA_DIR(), 'auth.json');
 const PLUGIN_DIR = () => path.join(CONFIG_DIR(), 'plugins', 'omniroute');
 const { knownContext, tierContext, uniteModels } = require('./tiers');
+const { applyCommands } = require('./commands');
 
 // Kontext, který OpenCode vidí u auto combo OmniRoute (auto/coding, auto/fast). OmniRoute u nich hlásí kontext
 // největšího kandidáta (auto/coding 1 050 000), OpenCode pak sám nezkracuje nikdy a dotaz přeteče u člena se
@@ -30,6 +32,7 @@ const AUTO_MARK = '/*czek-auto-context-2*/';
 // maxOutputTokenCap), takže vyšší hodnota u combo nic nerozbije. 16 000 = 2× víc místa a zkracování kontextu
 // (kontext − výstup) se posune jen z 87 800 na 80 000 tokenů.
 const COMBO_OUTPUT = 16000;
+const KEEP_RECENT = 6000;
 // Model na titulky relací a drobnosti (small_model): tier Low (malé rychlé modely, řídí ho czek-ai). Dřív auto/fast.
 const SMALL_MODEL = 'opencode-omniroute/zdarma-low';
 // Výchozí model nových relací: tier Max (řídí ho czek-ai: mrtvé a nespolehlivé modely ven). Dřív auto/coding – combo
@@ -61,6 +64,12 @@ const NO_DEP_MARK = '/*czek-no-plugin-dep*/';
 // s viděním (src/vision.js), takže je model bez vidění dostane jako text.
 const VISION_MARK = '/*czek-vision*/';
 const VISION_RE = '/^(zdarma-|auto\\/)/';
+// Warm snapshot do úspěšného refreshe (root cause C z IT 54): když pozadí pluginu stáhne /v1/models a selže
+// (OmniRoute nedostupný na 2. startu), dosázelo in-memory cache katalogu prázdným seznamem modelů
+// (localRawModels = []) s budoucím TTL. Další vyhodnocení configu pak místo teplého katalogu (stovky modelů
+// z diskové snapshoty) publikovalo prázdný „stub“ provider entry → catalog.updated → SPA stahla /provider
+// znovu a pickér se dokreslil až po druhé vlně. Patch drží v cache data warm snapshotu, dokud refresh uspěje.
+const WARM_HOLD_MARK = '/*czek-warm-hold*/';
 const NO_DEP_SHIM = `${NO_DEP_MARK} const tool = Object.assign((def) => def, { schema: { string() { const s = { optional: () => s, describe: () => s }; return s; } } });`;
 
 /** Nainstaluje oficiální @omniroute/opencode-plugin do <CONFIG_DIR>/plugins/omniroute (jako `omniroute setup opencode`). */
@@ -78,7 +87,8 @@ function installOmniPlugin(pluginSrc) {
       && fs.readFileSync(dstEntry, 'utf8').includes('/*zdarma-combo-display*/')
       && fs.readFileSync(dstEntry, 'utf8').includes(AUTO_MARK)
       && fs.readFileSync(dstEntry, 'utf8').includes(NO_DEP_MARK)
-      && fs.readFileSync(dstEntry, 'utf8').includes(VISION_MARK);
+      && fs.readFileSync(dstEntry, 'utf8').includes(VISION_MARK)
+      && fs.readFileSync(dstEntry, 'utf8').includes(WARM_HOLD_MARK);
   } catch {}
   if (!same) {
     fs.mkdirSync(target, { recursive: true });
@@ -121,6 +131,26 @@ function installOmniPlugin(pluginSrc) {
         '  const comboApiBlock = (() => {',
         () => `  ${VISION_MARK} if (${VISION_RE}.test(String(combo.name || ""))) { capabilities.attachment = true; capabilities.input.image = true; }\n  const comboApiBlock = (() => {`,
       )
+      // Warm snapshot do úspěšného refreshe (viz WARM_HOLD_MARK): při selhání pozadí (modelsFetchThrew) a
+      // přítomné diskové snapshoty nestorovat cache prázdným lokálním výsledkem, ale daty ze snapshotu.
+      .replace(
+        '        cache.set(cacheKey, {\n          rawModels: localRawModels,\n          rawCombos: localRawCombos,\n          rawEnrichment: localRawEnrichment,\n          rawCompressionCombos: localRawCompressionCombos,\n          rawConnections: localRawConnections,\n          expiresAt: now() + resolved.modelCacheTtl\n        });',
+        () => `        ${WARM_HOLD_MARK} cache.set(cacheKey, modelsFetchThrew && warmSnapshot ? {
+          rawModels: warmSnapshot.rawModels,
+          rawCombos: warmSnapshot.rawCombos,
+          rawEnrichment: warmSnapshot.rawEnrichment,
+          rawCompressionCombos: warmSnapshot.rawCompressionCombos,
+          rawConnections: warmSnapshot.rawConnections,
+          expiresAt: now() + resolved.modelCacheTtl
+        } : {
+          rawModels: localRawModels,
+          rawCombos: localRawCombos,
+          rawEnrichment: localRawEnrichment,
+          rawCompressionCombos: localRawCompressionCombos,
+          rawConnections: localRawConnections,
+          expiresAt: now() + resolved.modelCacheTtl
+        });`,
+      )
       .replace(/config: configWithSyncCommand,\s*tool: \{\s*omniroute_sync_models: syncTool\s*\}/, 'config: baseConfigHook');    fs.writeFileSync(dstEntry, code, 'utf8');
   }
   return dstEntry.replace(/\\/g, '/');
@@ -131,6 +161,15 @@ function clearOmniPluginCache() {
   for (const id of ['opencode-omniroute', 'omniroute']) {
     try { fs.unlinkSync(path.join(DATA_DIR(), 'plugins', `omniroute-${id}.json`)); } catch {}
   }
+}
+
+/** Existuje disková cache katalogu pluginu OmniRoute? Z ní plugin warm-startuje instanci, takže u ní
+ *  není třeba čekat, než OmniRoute /v1/models odpoví (IT 52: 2. start mohl otevřít okno dřív). */
+function omniPluginCacheExists() {
+  for (const id of ['opencode-omniroute', 'omniroute']) {
+    try { if (fs.existsSync(path.join(DATA_DIR(), 'plugins', `omniroute-${id}.json`))) return true; } catch {}
+  }
+  return false;
 }
 
 /** Zapíše API klíč a adresu OmniRoute do auth.json OpenCode (ostatní přihlášení uživatele zachová). */
@@ -239,10 +278,8 @@ function providerBlock(port, models, o = {}) {
     models: {
       ...tierEntries(o.tiers, models),
       ...unitedEntries(models, o),
-      ...(onlyTiers ? {} : {
-        auto: { name: I18N.t('tier.auto'), tool_call: true, limit: { context: 100000, output: 8192 } },
-        ...modelEntries(models),
-      }),
+      auto: { name: I18N.t('tier.auto'), tool_call: true, limit: { context: 96000, output: 8192 } },
+      ...(onlyTiers ? {} : modelEntries(models)),
     },
   };
 }
@@ -321,18 +358,21 @@ const sansTodo = (p) => { if (!p || typeof p !== 'object') return p; const { tod
 // přibalené skills i soukromé skills uživatele z ~/.claude/skills a .agents/skills. Změřeno 15. 11. na PC uživatele:
 // 49 skills = 21 100 znaků z 42 400 (čisté OpenCode: 18 700 celý prompt) – mezi nimi 11 skills pro tvorbu videa
 // (acestep, elevenlabs, ffmpeg, remotion…) a 7× rodina caveman, která je stejně zapnutá trvale přes pokyny.
-// allow = pole jmen skills, které zůstanou; ostatní se nevypisují ani nenačtou. null = bez omezení.
+// allow = pole jmen skills, které zůstanou; ostatní se nevypisují ani nenačtou. null = bez omezení, jen skills
+// v deny (cizí skills jen na ruční vyvolání, skills.manualOnly) se modelu nenabízejí.
 // Vlastní pravidlo uživatele (permission.skill, které jsme nezapsali my) se nemění.
 const SKILLS_FILE = () => path.join(CONFIG_DIR(), 'opencode.zdarma-skills.json');
-function applySkills(cfg, allow) {
+function applySkills(cfg, allow, deny) {
   let prev = null;
   try { prev = JSON.parse(fs.readFileSync(SKILLS_FILE(), 'utf8')); } catch {}
   const perm = cfg.permission && typeof cfg.permission === 'object' ? cfg.permission : null;
   const cur = perm ? perm.skill : undefined;
   const ours = cur === undefined || cur === 'allow' || (prev && JSON.stringify(cur) === JSON.stringify(prev));
   if (!ours) return;
-  if (Array.isArray(allow) && allow.length) {
-    const rule = { '*': 'deny', ...Object.fromEntries([...new Set(allow)].sort().map((n) => [n, 'allow'])) };
+  const list = (names, v) => Object.fromEntries([...new Set(names)].sort().map((n) => [n, v]));
+  const rule = Array.isArray(allow) && allow.length ? { '*': 'deny', ...list(allow, 'allow') }
+    : Array.isArray(deny) && deny.length ? { '*': 'allow', ...list(deny, 'deny') } : null;
+  if (rule) {
     if (!perm) cfg.permission = {};
     cfg.permission.skill = rule;
     if (JSON.stringify(prev) !== JSON.stringify(rule)) { fs.mkdirSync(CONFIG_DIR(), { recursive: true }); fs.writeFileSync(SKILLS_FILE(), JSON.stringify(rule, null, 2) + '\n'); }
@@ -376,6 +416,7 @@ function homeInGit(home = os.homedir()) {
 // Každý bod je z živého záznamu 8. 11.: `npm run tauri dev` v popředí 2× po 124 s utnuté a procesy
 // visely dál; edit „Could not find oldString“; agent v nadřazené složce s 8 projekty; smyčky.
 const AGENT_TIPS_FILE = () => path.join(CONFIG_DIR(), 'zdarma-agent.md');
+const COACHING_FILE = () => path.join(CONFIG_DIR(), 'zdarma-coaching.md');
 // Skill caveman (JuliusBrussee/caveman, Apache-2.0, přibalený ve skills/caveman) trvale zapnutý: jeho pravidla jdou
 // do "instructions" → v každém dotazu, model ho nemusí načítat (uživatel 14. 11.: „always have turned on“).
 const CAVEMAN_FILE = () => path.join(CONFIG_DIR(), 'czek-caveman.md');
@@ -435,7 +476,6 @@ ${KILL_TIP}
 - For an app with a window, "it built and the process started" is not "it works". A blank or black window means a JavaScript error at startup. Read it without relaunching the app: after \`npm run build\`, run \`node <app-debugging skill folder>/scripts/cdp-console.cjs --dist ./dist\` (load the app-debugging skill for the path). It opens the built frontend in a headless browser and prints the exception. Fix that error first, then check again until the page has content.
 - Dependencies: add with the package manager (\`cargo add <crate>\`, \`npm install <pkg>\`), never write versions from memory. Unsure of a crate's API? Read its source in \`~/.cargo/registry/src/*/<crate>-<version>/\`.
 - Frameworks: use the official scaffolder with its no-prompt flags (\`npm create tauri-app@latest app -- --template vanilla --manager npm --yes\`, \`cargo tauri init --ci\`; a prompt would hang the shell) and keep its layout (\`src-tauri/\`). Do not hand-write \`tauri.conf.json\` or icons, and do not create copies in other folders.
-- Re-read the exact lines before editing a file you changed or have not seen recently. Fix all errors of one region in one edit.
 - Keep reasoning short. Write a large file in several smaller write/edit calls, not one (output-token limit per reply).
 - While iterating, build in debug (\`cargo build\`, \`npm run dev\`); a release build (\`cargo build --release\`, \`tauri build\`) only once at the end, e.g. for the copy to the Desktop. A Tauri release build alone takes minutes.
 - To start an app or dev server just run it (\`cargo run\`, \`npm run dev\`, \`./app.exe\` on Windows / \`open -a App.app\` on macOS): czek-guard starts it in the background, returns its first output and keeps it running. Never add \`&\`, \`sleep\` or \`timeout\` around it and never run it again only to see output; read the log file the note names.
@@ -443,10 +483,7 @@ ${LOOK_TIP}
 - Images the user sends reach you as text: the image is saved in the project (\`.czek/obrazky/…\`, path given) and a vision model describes it. Use the saved file when the task needs the image itself (e.g. as an asset in the app).
 
 ## Self-check with the reviewer
-- After a non-trivial change or a finished feature, before telling the user it is done, use the task tool with subagent_type "reviewer" to have an independent model check your work. Give it the request, the files you changed, and what to verify.
-- Fix everything the reviewer reports as FAIL, then you may re-check.
-- For important or risky work, launch BOTH "reviewer" and "reviewer-alt" in a single message (two task calls) so two different models check in parallel; reconcile their findings.
-- Do not call the reviewer for tiny edits (typos, one-line fixes).
+- After a non-trivial change or a finished feature, before telling the user it is done, use the task tool with subagent_type "reviewer" for an independent check; give it the request, the files you changed and what to verify. Fix everything it reports as FAIL, then you may re-check. For important or risky work launch BOTH "reviewer" and "reviewer-alt" in one message (two task calls) so two different models check in parallel; reconcile their findings. Don't call the reviewer for tiny edits.
 `;
 
 // Počítač a uživatel (main.js → o.sysInfo). Živý záznam 14. 11.: model volal neexistující nástroj „ls“ a o
@@ -642,10 +679,13 @@ function applyZen(cfg, on) {
   if (Object.keys(next).length) prov.opencode = next; else delete prov.opencode;
   if (Object.keys(prov).length) cfg.provider = prov; else delete cfg.provider;
 }
-function applyGuard(cfg, on) {
+function applyGuard(cfg, on, zenTiers, zenTierAliases) {
   const isGuard = (p) => String(Array.isArray(p) ? p[0] : p).includes('czek-guard');
   const list = Array.isArray(cfg.plugin) ? cfg.plugin.filter((p) => !isGuard(p)) : [];
-  if (on) list.push(installGuard());
+  if (on) {
+    const entry = installGuard();
+    list.push(zenTiers?.length ? [entry, { zenTiers, zenTierAliases }] : entry);
+  }
   if (list.length) cfg.plugin = list; else delete cfg.plugin;
 }
 
@@ -654,6 +694,15 @@ function applyGuard(cfg, on) {
 // každou operaci MCP dostane jen 2 (mcp_search + mcp_execute, src/guard/codemode.mjs) a píše krátký JS.
 // Bez přesunu: servery s OAuth (objekt oauth nebo uložené přihlášení OpenCode v mcp-auth.json) – přihlašování
 // umí jen OpenCode; servery, které si uživatel vypnul sám. Vypnutí (on=false) vrátí servery do původního stavu.
+// Framer MCP (src/framerMcp.js): po přihlášení Framer účtem zůstane v konfiguraci i pro další starty. Objekt oauth
+// ho drží mimo Code Mode (OAuth umí jen OpenCode). Vlastní záznam uživatele „framer“ s jinou adresou se nemění.
+function applyFramer(cfg, on) {
+  const { CONFIG } = require('./framerMcp');
+  const mcp = cfg.mcp && typeof cfg.mcp === 'object' ? cfg.mcp : {};
+  const ours = mcp.framer && mcp.framer.url === CONFIG.url;
+  if (on && (!mcp.framer || ours)) { mcp.framer = { ...CONFIG, ...(ours ? { enabled: mcp.framer.enabled } : {}) }; if (mcp.framer.enabled === undefined) delete mcp.framer.enabled; cfg.mcp = mcp; }
+  else if (!on && ours) { delete mcp.framer; cfg.mcp = mcp; }
+}
 const CODEMODE_FILE = () => path.join(GUARD_DIR(), 'codemode.json');
 function applyCodeMode(cfg, on) {
   let prev = {};
@@ -711,7 +760,7 @@ function presetsData(lang = 'cs', custom = []) {
   const out = (Array.isArray(spec.presets) ? spec.presets : []).filter((p) => p && /^[a-z0-9-]+$/.test(p.id || '') && /^[a-z0-9-]+$/.test(p.agent || '')).map((p) => {
     let plan = null;
     if (p.goal) { try { plan = fs.readFileSync(path.join(PRESETS_DIR, p.id + '.md'), 'utf8').replace(/^\s*<!--[\s\S]*?-->\s*/, '').trim() || null; } catch {} }
-    return { id: p.id, agent: p.agent, color: p.color || null, icon: p.icon || null, name: t(p.name, p.id), tag: t(p.tag, ''), desc: t(p.desc, ''), nameEn: p.name?.en || p.id, descEn: p.desc?.en || '', skills: Array.isArray(p.skills) ? p.skills : [], plan };
+    return { id: p.id, agent: p.agent, color: p.color || null, icon: p.icon || null, name: t(p.name, p.id), tag: t(p.tag, ''), desc: t(p.desc, ''), nameEn: p.name?.en || p.id, descEn: p.desc?.en || '', skills: Array.isArray(p.skills) ? p.skills : [], ...(Array.isArray(p.core) ? { core: p.core } : {}), plan };
   });
   const mine = customPresets(custom).filter((c) => !out.some((p) => p.agent === c.agent));
   const gi = out.findIndex((p) => p.agent === 'build');
@@ -723,11 +772,18 @@ function applyPresets(cfg, on, available = null, custom = []) {
   const agents = cfg.agent && typeof cfg.agent === 'object' ? { ...cfg.agent } : {};
   for (const [k, v] of Object.entries(agents)) if (typeof v?.description === 'string' && v.description.startsWith(PRESET_MARK)) delete agents[k];
   const data = {};
+  const skillRules = typeof cfg.permission === 'string' ? cfg.permission : cfg.permission?.skill ?? cfg.permission?.['*'];
+  const permitted = (name) => {
+    if (!skillRules || skillRules === 'allow') return true;
+    if (typeof skillRules !== 'object') return false;
+    const rule = Object.entries(skillRules).findLast(([pattern]) => path.matchesGlob(name, pattern));
+    return rule?.[1] === 'allow';
+  };
   if (on) {
     for (const p of presetsData('en', custom)) {
       if (!p.plan || p.agent === 'build' || p.agent === 'plan' || agents[p.agent]) continue;
       agents[p.agent] = { mode: 'primary', description: `${PRESET_MARK} ${p.nameEn} – ${p.descEn}` };
-      data[p.agent] = { id: p.id, name: p.nameEn, skills: available ? p.skills.filter((s) => available.has(s)) : p.skills, plan: p.plan };
+      data[p.agent] = { id: p.id, name: p.nameEn, skills: p.skills.filter((s) => (!available || available.has(s)) && permitted(s)), ...(p.core ? { core: p.core } : {}), plan: p.plan };
     }
   }
   if (Object.keys(agents).length) cfg.agent = agents; else delete cfg.agent;
@@ -852,22 +908,33 @@ function writeConfig(port, models, o = {}) {
   // Starší výstupy nástrojů (čtení souborů, výpisy příkazů) průběžně zahazovat – OpenCode to má ve
   // výchozím stavu vypnuté a agent pak v každém kroku posílá celou historii (163–177k tokenů, 8. 11.).
   // Vlastní nastavení uživatele se nemění.
-  if (cfg.compaction === undefined) cfg.compaction = { auto: true, prune: true };
+  // preserve_recent_tokens: kolik posledních zpráv zůstane po zkrácení doslova. Výchozí OpenCode = čtvrtina okna
+  // (~20 000 z 96 000), které k promptu a nástrojům czek-ai přidalo tolik, že zbývalo málo místa a zkracovalo se dokola
+  // (test/bench-context.js). Naše dřívější výchozí nastavení se doplní, vlastní nastavení uživatele zůstane.
+  if (cfg.compaction === undefined || JSON.stringify(cfg.compaction) === '{"auto":true,"prune":true}') cfg.compaction = { auto: true, prune: true, preserve_recent_tokens: KEEP_RECENT };
   applyFullAuto(cfg, !!o.fullAuto, o.todo === true);
-  applySkills(cfg, o.skillsAllow);
+  applySkills(cfg, o.skillsAllow, o.skillsDeny);
   applySnapshot(cfg, o.snapshotOff ?? !!homeInGit());
-  applyGuard(cfg, o.guard !== false);
+  applyGuard(cfg, o.guard !== false, o.builtinFree === true ? o.zenTiers : null, o.zenTierAliases);
+  applyFramer(cfg, o.framer === true);
   applyCodeMode(cfg, o.guard !== false && o.codemode !== false); // MCP servery → mcp_search + mcp_execute v czek-guard
   // presety jen s guardem (plán a skills do promptu přidává on); o.presets === false = vypnuto
   applyPresets(cfg, o.guard !== false && o.presets !== false, Array.isArray(o.skillsAllow) ? new Set(o.skillsAllow) : null, o.customPresets);
   writeExtrasState(o.extrasState, o.guard !== false && o.presets !== false); // kombinace presetů (čte guard)
   // pravidla učitele (přepínač po relacích čte guard) – jen s guardem; o.teacher === false = vypnuto
   applyTeacher(cfg, o.guard !== false && o.teacher !== false && teacherAvailable(), o.teacherState);
+  applyCommands(cfg, o.commands !== false, { guard: o.guard !== false }); // /ralph, /unlazy, režimy (src/commands.js)
   applyDcp(cfg, o.dcp !== false);
   applyTodo(cfg, o.todo === true);
   // Pokyny pro agenta (soubor vedle konfigurace, cesta v "instructions"); o.agentTips === false = vypnuto
   const tips = AGENT_TIPS_FILE();
-  const list = Array.isArray(cfg.instructions) ? cfg.instructions.filter((x) => x !== tips) : [];
+  const coaching = COACHING_FILE();
+  const list = Array.isArray(cfg.instructions) ? cfg.instructions.filter((x) => x !== tips && x !== coaching) : [];
+  fs.mkdirSync(CONFIG_DIR(), { recursive: true });
+  let savedCoaching;
+  try { savedCoaching = fs.readFileSync(coaching, 'utf8'); } catch {}
+  if (savedCoaching !== COACHING) fs.writeFileSync(coaching, COACHING);
+  list.push(coaching);
   if (o.agentTips !== false) {
     fs.mkdirSync(CONFIG_DIR(), { recursive: true });
     let cur = null;
@@ -937,4 +1004,4 @@ function isConfigured(port, omniUrl) {
   } catch { return false; }
 }
 
-module.exports = { applyCodeMode, CODEMODE_FILE, PRESET_MARK, presetsData, applyPresets, writeExtrasState, customPresets, CUSTOM_ID, applyZen, ZEN_CHUNK_MS, applyTeacher, writeTeacherState, TEACHER_DIR, TEACHER_MARK, teacherAvailable, AUTO_CONTEXT, COMBO_OUTPUT, DEFAULT_MODEL, SMALL_MODEL, writeConfig, isConfigured, installOmniPlugin, writeOmniAuth, clearOmniPluginCache, providerBlock, modelEntries, tierEntries, unitedEntries, leanVisible, provenModelKeys, CONFIG_FILE, AUTH_FILE, PLUGIN_DIR, FULL_AUTO, PERM_BACKUP, homeInGit, SNAP_MARK, AGENT_TIPS, AGENT_TIPS_FILE, GUARD_DIR, ROUTED_FILE, CAVEMAN_FILE, cavemanInstructions, METHOD_FILE, methodInstructions, SYSTEM_FILE, systemContext };
+module.exports = { applyCodeMode, applyFramer, CODEMODE_FILE, PRESET_MARK, presetsData, applyPresets, writeExtrasState, customPresets, CUSTOM_ID, applyZen, ZEN_CHUNK_MS, applyTeacher, writeTeacherState, TEACHER_DIR, TEACHER_MARK, teacherAvailable, AUTO_CONTEXT, COMBO_OUTPUT, DEFAULT_MODEL, SMALL_MODEL, writeConfig, isConfigured, installOmniPlugin, writeOmniAuth, clearOmniPluginCache, omniPluginCacheExists, providerBlock, modelEntries, tierEntries, unitedEntries, leanVisible, provenModelKeys, CONFIG_FILE, AUTH_FILE, PLUGIN_DIR, FULL_AUTO, PERM_BACKUP, homeInGit, SNAP_MARK, AGENT_TIPS, AGENT_TIPS_FILE, GUARD_DIR, ROUTED_FILE, CAVEMAN_FILE, cavemanInstructions, METHOD_FILE, methodInstructions, SYSTEM_FILE, systemContext };

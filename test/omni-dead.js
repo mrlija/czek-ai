@@ -21,6 +21,10 @@ function archiveRun(name, payload) {
 }
 const audit = { at: new Date().toISOString(), test: 'omni-dead', pass: false };
 const t0 = Date.now();
+// IT 96: sync selhání (uncaught exception, např. assert) se zapíše do archivu jako text – dřív v archivu
+// zůstal jen „test neskončil success markerem (exit code 1)" bez textu assertionu (podnět soudce IT 93).
+// Stack dál míří na stderr (synchroní zápis na fd 2, ať process.exit(1) nesrazí output v rourě), exit code 1 platí.
+process.on('uncaughtException', (e) => { if (!audit.pass && !audit.error) audit.error = String((e && e.message) || e).slice(0, 400); try { fs.writeSync(2, (e && e.stack ? e.stack : String(e)) + '\n'); } catch {} process.exit(1); });
 process.on('exit', (code) => { audit.ms = Date.now() - t0; if (!audit.pass && !audit.error) audit.error = `test neskončil success markerem (exit code ${code})`; archiveRun('omni-dead', audit); });
 const o = new OmniRoute({ dataDir: '.' });
 o.nodeToProvider = new Map([['n-hf', 'huggingface'], ['n-nv', 'nvidia'], ['n-kilo', 'kilo']]);
@@ -49,6 +53,10 @@ const allDead = o.arrange([{ ref: 'z-huggingface/kimi', provider: 'huggingface',
 assert.deepStrictEqual(allDead, ['z-huggingface/kimi']);
 // úspěch po chybě model uzdraví
 const d2 = o.deadFrom([{ timestamp: iso(30e3), provider: 'n-nv', model: 'kimi-k3.1-pro', status: 404 }, { timestamp: iso(10e3), provider: 'n-nv', model: 'kimi-k3.1-pro', status: 200 }], now);
+const unavailable = (routeGone) => ({ timestamp: iso(30e3), provider: 'n-nv', model: 'kimi-k3.1-pro', status: 400, routeGone });
+assert.equal(o.deadFrom([unavailable(true)], now).deadModels.has('nvidia/kimi-k3.1-pro'), true);
+assert.equal(o.deadFrom([unavailable(false)], now).deadModels.size, 0);
+assert.equal(o.deadFrom([unavailable(true), { timestamp: iso(10e3), provider: 'n-nv', model: 'kimi-k3.1-pro', status: 200 }], now).deadModels.size, 0);
 assert.strictEqual(d2.deadModels.size, 0);
 // dvakrát po sobě 504 po ≥ 30 s → mrtvý; jednou nebo krátký 0 (duplikátní řádek OmniRoute) ne; úspěch uzdraví
 o.baseLists.get('zdarma-max').push({ ref: 'z-nvidia/deepseek', provider: 'nvidia', id: 'deepseek' });

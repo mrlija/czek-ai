@@ -8,7 +8,7 @@ const horde = require('./horde');
 const UNCENSORED = /uncensor|abliterat|heretic|unfilter|unrestrict|unaligned|dolphin|venice|nsfw|lexi\b|hermes|stheno|rocinante|behemoth|cydonia|magnum|euryale|lunaris|mythomax|remm-|weaver|meromero|hauhau|thedrummer|pygmalion|airoboros|wizard-?vicuna|tiger-gemma|big-tiger|nous-capybara|wicked|eclipse|bluestar/i;
 const isUncensored = (m) => UNCENSORED.test(`${m.id} ${m.name || ''} ${m.desc || ''}`);
 
-const NOT_CHAT = /orpheus|playai|-image|image-|nano-banana|-live|live-|robotics|computer-use|translate|customtools|embed|rerank|whisper|tts|speech|transcri|guard|safety|moderation|reward|imagen|veo|lyria|image-gen|dall-e|audio|aqa|clip|ocr|parse|retriever|nv-embed|bge|e5-/i;
+const NOT_CHAT = /orpheus|playai|-image|image-|nano-banana|-live|live-|robotics|computer-use|translate|customtools|embed|rerank|whisper|tts|speech|transcri|guard|safety|moderation|reward|imagen|veo|lyria|image-gen|dall-e|audio|aqa|clip|ocr|parse|retriever|nv-embed|bge|e5-|\/toolcall(:free)?$/i; // toolcall = směrovač nástrojů s ~128 tokeny výstupu (živý test 10. 12.)
 
 async function getJson(url, headers = {}, timeoutMs = 12000) {
   const ctrl = new AbortController();
@@ -66,7 +66,7 @@ const PROVIDERS = [
     baseUrl: 'https://opencode.ai/inference/v1', // 14. 10. 2026 přesunuto ze /zen/v1
     needsKey: true,
     keyUrl: 'https://opencode.ai/auth',
-    note: 'Free modely z OpenCode (Big Pickle, GLM, DeepSeek Flash, Nemotron…). Bez klíče je czek-ai nabízí přímo v OpenCode (skupina OpenCode Zen, při limitu sama přejde na Max); klíč z opencode.ai je přidá i do tierlistů.',
+    note: 'Free modely OpenCode (DeepSeek Flash, MiMo, Nemotron…). Přímo v OpenCode fungují bez klíče i v automaticky spravovaných tierech. Při výpadku pokračuje původní tier přes czek-ai.',
     headers: (key) => ({ ...bearer(key) }),
     async listModels(key) {
       const j = await getJson(`${this.baseUrl}/models`, {});
@@ -615,6 +615,29 @@ const PROVIDERS = [
     listModels(key) { return listOpenAIModels(this, key).then((l) => l.map((m) => ({ ...m, tools: null }))); },
   },
   {
+    id: 'freellmapi',
+    name: 'FreeLLMAPI',
+    baseUrl: 'http://127.0.0.1:31415/v1',
+    needsKey: true,
+    local: true,
+    keyUrl: 'http://127.0.0.1:31415',
+    note: 'Spusť desktopový FreeLLMAPI, připoj v něm své účty s free kvótou a vlož sem jeho sjednocený API klíč. Načtou se dostupné modely pro chat.',
+    headers: (key) => bearer(key),
+    async listModels(key) {
+      if (!key) return [];
+      const { data } = await getJson(`${this.baseUrl}/models?execution_status=ready`, this.headers(key));
+      if (!Array.isArray(data)) throw new Error('FreeLLMAPI /v1/models: chybí seznam modelů');
+      return data
+        .filter((m) => typeof m?.id === 'string' && m.id && m.execution_status === 'ready' && !NOT_CHAT.test(m.id))
+        .map((m) => ({
+          id: m.id,
+          name: m.name,
+          context: m.context_length || m.context_window || null,
+          tools: Array.isArray(m.supported_parameters) ? m.supported_parameters.includes('tools') : null,
+        }));
+    },
+  },
+  {
     id: 'omniroute',
     name: 'OmniRoute (lokálně)',
     baseUrl: 'http://localhost:20128/v1',
@@ -682,7 +705,7 @@ function chatUrlOf(p, key) {
 
 // Anglické popisy a názvy pro okno nastavení (jazyk English). Česky zůstává `note` přímo u poskytovatele.
 const EN = {
-  opencode: ['Free models from OpenCode (Big Pickle, GLM, DeepSeek Flash, Nemotron…). Without a key czek-ai offers them directly in OpenCode (OpenCode Zen group, switches to Max on limit); a key from opencode.ai adds them to the tier lists too.'],
+  opencode: ['Free OpenCode models (DeepSeek Flash, MiMo, Nemotron…). OpenCode uses them without a key in automatically managed tiers. On failure, czek-ai continues through the selected tier.'],
   openrouter: ['Models with the :free suffix. About 50 requests/day free, 1000/day after a $10 top-up.'],
   pollinations: ['Works without a key or sign-up (anonymous tier). Slower, smaller models; a good backup.'],
   groq: ['Very fast. Free tier without a card (~30 req/min, ~1000 req/day per model).'],
@@ -720,6 +743,7 @@ const EN = {
   horde: ['Network of volunteers with their own GPUs, mostly uncensored community models. Works without a key; a free key from sign-up gives queue priority. No native tools, smaller context, the reply arrives at once.', 'AI Horde (community)'],
   ollama: ['Models running on your PC. Free forever, no limits, only as fast as your GPU.', 'Ollama (local)'],
   lmstudio: ['LM Studio’s local server (Developer → Start Server).', 'LM Studio (local)'],
+  freellmapi: ['Start the FreeLLMAPI desktop app, connect your accounts with free quotas there and paste its unified API key here. Available chat models are loaded.'],
   omniroute: ['Local AI gateway (npm i -g omniroute && omniroute). Combines other free accounts you set up in it.', 'OmniRoute (local)'],
 };
 for (const p of PROVIDERS) {

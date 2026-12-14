@@ -10,10 +10,21 @@ import { footYearCheck } from './footyear.mjs';
 import { designTool } from './design.mjs';
 import { brainstormTool } from './brainstorm.mjs';
 import { cloneSiteTool } from './clonesite.mjs';
+import { browserTools } from './browser.mjs';
+import { webaiTool } from './webai.mjs';
 import { codeModeTools } from './codemode.mjs';
 import { backgroundize, releaseLocks, pruneLogs, findLaunch } from './launch.mjs';
-import { loadPresets, presetBlock, isTitleRequest, loadExtras, extrasOf, extraBlock } from './presets.mjs';
+import { loadPresets, presetBlock, presetSkillsBlock, isTitleRequest, loadExtras, extrasOf, extraBlock, outputRules } from './presets.mjs';
+import { cssTool, cssFindTool, cssConditionsTool } from './css-tool.mjs';
 import { loadTeacher, sessionState, stripKit, hasKit, onBlock, OFF_BLOCK } from './teacher.mjs';
+import { originNote } from './origin.mjs';
+import { compactSkillList, dropSkillIntro } from './skilllist.mjs';
+import { trimToolOutputs } from './trim.mjs';
+import { toolDescHook } from './tooldesc.mjs';
+import { basePromptTrim } from './baseprompt.mjs';
+import { omission, OMIT_TEXT, lazyEnding, LAZY_TEXT } from './lazy.mjs';
+import { parseRalph, promisedDone, roundText, STOP_TAG } from './ralph.mjs';
+import { zenTierRouter } from './zen-tiers.mjs';
 
 // Úplný log czek-ai: každé rozhodnutí guardu (blok, přepis příkazu, poznámka modelu, kontrola po editu,
 // zastavení opakování, zkrácení kontextu) jako JSON řádek do souboru z CZEK_GUARD_LOG (nastaví czek-ai).
@@ -103,9 +114,11 @@ export const CzekGuard = async (ctx, options) => {
   // Free modely OpenCode Zen (vestavěný poskytovatel „opencode“, src/opencode.js applyZen): limit / chyba / utnutý
   // stream → pokračovat na tieru czek-ai (OmniRoute, záloha a hlídání zaseknutí). Uživatel 26. 11.: dsh-our-free-model.
   const ZEN_FALLBACK = opts.zenFallback || { providerID: 'opencode-omniroute', modelID: 'zdarma-max' };
+  const nativeTiers = zenTierRouter(ctx?.client, opts.zenTiers, opts.zenTierAliases);
+  const nativeRoute = new Map(); // sessionID → native model and the tier selected by the user
   const zenFail = new Map(); // sessionID → důvod selhání Zen (při nečinnosti relace → pokračování na tieru Max)
   const zenAborted = new Set(); // relace, kde opakování na Zen zastavil guard (ne uživatel)
-  const ZEN_TEXT = (why) => `The previous model (a free OpenCode Zen model) stopped: ${String(why).replace(/[.\s]+$/, '')}. czek-ai switched this chat to its Max tier. Continue the task exactly where it stopped; do not repeat steps that already finished.`;
+  const ZEN_TEXT = (why, target) => `The previous model (a free OpenCode Zen model) stopped: ${String(why).replace(/[.\s]+$/, '')}. czek-ai continued this chat through ${target}. Continue the task exactly where it stopped; do not repeat steps that already finished.`;
   // Zastavení opakování (retry-abort) nesmí skončit stojící relací: poskytovatel je přetížený (529) nebo v limitu, ale za chvíli
   // se vrátí. Guard počká (5 → 30 → 90 → 240 s), přepne tier Unlimited na Max a sám pošle pokračování. Zpráva od
   // uživatele čekání zruší; úspěšná odpověď počítadlo vynuluje. retryResumeSec: [] vypne.
@@ -154,9 +167,28 @@ export const CzekGuard = async (ctx, options) => {
   // call again…“ → ACTION_ASK=true a odpověď modelu „Hotovo…“ po nich spustila falešnou větev promised
   // (3. request providera). Tyto zprávy proto askOf nenastavují (prefixový regex níže zůstává fallback).
   const guardSent = new Map(); // sessionID → [{ text, at }]
+  const ralph = new Map(); // sessionID → { task, max, round } smyčka z příkazu /ralph (ralph.mjs)
+  const omitBlocks = new Map(); // „relace|soubor“ → kolikrát odmítnutý zástupný komentář (lazy.mjs)
+  const ralphNext = (id, la, text) => {
+    const loop = ralph.get(id);
+    const end = (kind, msg) => { ralph.delete(id); glog(kind, `relace ${id}: ${msg}`, { session: id, rounds: loop.round }); };
+    if (promisedDone(text)) return end('ralph-done', `smyčka hotová po ${loop.round}. kole (model potvrdil DONE)`);
+    if (/\?\s*$/.test(String(text || '').trim())) return end('ralph-ask', 'model se ptá uživatele → smyčka ukončena');
+    if (loop.round >= loop.max) return end('ralph-max', `smyčka skončila po ${loop.max} kolech bez potvrzení DONE`);
+    const m = la?.providerID && la.modelID ? la : lastModel.get(id);
+    if (!m?.providerID || !m.modelID) return end('ralph-skip', 'neznám model, nemám jak pokračovat');
+    loop.round += 1;
+    const next = roundText(loop);
+    const now = Date.now();
+    guardSent.set(id, [...(guardSent.get(id) || []).filter((g) => now - g.at < 600000).slice(-4), { text: next, at: now }]);
+    glog('ralph-round', `relace ${id}: ${loop.round}. kolo z ${loop.max}`, { session: id, round: loop.round });
+    setTimeout(() => { ctx?.client?.session?.promptAsync({ path: { id }, body: { parts: [{ type: 'text', text: next }], model: { providerID: m.providerID, modelID: m.modelID }, ...(m.agent ? { agent: m.agent } : {}) } }).catch((e) => glog('continue-error', `další kolo smyčky v relaci ${id} selhalo: ${e?.message || e}`, { session: id })); }, 300);
+  };
   // Presety chatu (presets.mjs): agent zprávy uživatele → plán + skills presetu do systémového promptu relace.
   const presets = opts.presets === false ? {} : loadPresets(opts.presetsFile); // presetsFile jen pro testy
   const presetOf = new Map(); // sessionID → agent presetu
+  let trimLogged = false;
+  let baseTrimLogged = false;
   const footYearSeen = new Set(); // „relace|soubor“ – poznámka o roku v patičce jen jednou (footyear.mjs)
   const teacherFile = opts.teacherFile; // jen pro testy (jinak teacher.json vedle pluginu)
   const teacherAdopted = new Map(); // sessionID → stav z přepnutí v rozepsaném chatu (pending)
@@ -189,20 +221,48 @@ export const CzekGuard = async (ctx, options) => {
     const errs = broken.get(id) || 0;
     glog('continue', why === 'promised' ? `relace ${id}: model odpověděl, jako by úkol udělal, ale nezavolal žádný nástroj → posílám výzvu udělat ho opravdu (${recent.length + 1}. za 10 min)`
       : why === 'announced' ? `relace ${id}: model oznámil další krok, ale skončil bez nástroje → posílám výzvu pokračovat (${recent.length + 1}. za 10 min)`
+      : why === 'lazy' ? `relace ${id}: model kus práce přehodil na uživatele („${la.lazyPhrase}“) → posílám výzvu to dodělat (${recent.length + 1}. za 10 min)`
       : why === 'tooltext' ? `odpověď relace ${id} obsahovala volání nástroje jako text → posílám výzvu zavolat ho správně (${recent.length + 1}. za 10 min)`
-      : why === 'zen' ? `free model Zen v relaci ${id} skončil (${la.zenWhy}) → pokračuji na tieru Max ${model.providerID}/${model.modelID} (${recent.length + 1}. za 10 min)`
+      : why === 'zen' ? `free model Zen v relaci ${id} skončil (${la.zenWhy}) → pokračuji na ${model.providerID}/${model.modelID} (${recent.length + 1}. za 10 min)`
       : why === 'stalled' ? `model v relaci ${id} zmlkl uprostřed odpovědi (závod modelů krok ukončil) → posílám pokračování (${recent.length + 1}. za 10 min)`
       : why === 'toolval' ? `relace ${id}: předchozí volání nástroje odmítl provider (validace schématu / nástroj není k dispozici) → posílám výzvu zopakovat ho správně (${recent.length + 1}. za 10 min)`
       : why === 'compaction' ? `relace ${id} po kompresi (falešné přetečení, syntetická zpráva vypnuta) zůstala stát → posílám pokračování se shrnutím (${recent.length + 1}. za 10 min)`
       : why === 'broken' ? `relace ${id} skončila, ale projekt nejde přeložit (${errs} chyb po posledním editu) → posílám pokračování (${recent.length + 1}. za 10 min)`
         : `odpověď relace ${id} skončila limitem výstupu → posílám pokračování (${recent.length + 1}. za 10 min)`, { session: id, ...model, agent: la.agent, count: recent.length + 1, why, ...(why === 'broken' ? { errors: errs } : {}) });
-    const text = why === 'zen' ? ZEN_TEXT(la.zenWhy) : why === 'promised' ? PROMISED_TEXT : why === 'announced' ? ANNOUNCED_TEXT : why === 'tooltext' ? TOOLTEXT_TEXT : why === 'broken' ? BROKEN_TEXT(errs) : why === 'stalled' ? STALLED_TEXT : why === 'toolval' ? TOOLVAL_TEXT : why === 'compaction' ? COMPACTION_TEXT : CONTINUE_TEXT;
+    const text = why === 'zen' ? ZEN_TEXT(la.zenWhy, model.modelID) : why === 'promised' ? PROMISED_TEXT : why === 'announced' ? ANNOUNCED_TEXT : why === 'lazy' ? LAZY_TEXT(la.lazyPhrase) : why === 'tooltext' ? TOOLTEXT_TEXT : why === 'broken' ? BROKEN_TEXT(errs) : why === 'stalled' ? STALLED_TEXT : why === 'toolval' ? TOOLVAL_TEXT : why === 'compaction' ? COMPACTION_TEXT : CONTINUE_TEXT;
     // zprávu, kterou guard sám odesílá, si zapamatuj: chat.message na ni nesmí přepsat askOf (IT 17)
     const own = (guardSent.get(id) || []).filter((g) => now - g.at < 600000).slice(-4);
     guardSent.set(id, [...own, { text, at: now }]);
     if (guardSent.size > 200) guardSent.delete(guardSent.keys().next().value);
     // až po doběhnutí obsluhy události; promptAsync jen odešle zprávu a hned vrátí (neblokuje hook)
     setTimeout(() => { ctx?.client?.session?.promptAsync({ path: { id }, body: { parts: [{ type: 'text', text }], model, ...(la.agent ? { agent: la.agent } : {}) } }).catch((e) => glog('continue-error', `pokračování relace ${id} selhalo: ${e?.message || e}`, { session: id })); }, 300);
+  };
+  // Model blok ignoruje a volá totéž dál (8. 12.: 130× za sebou jeden grep; 38 takových smyček, 675 kroků,
+  // 57 minut). Chybová hláška ho nezastaví → guard relaci zastaví a jednou pošle výzvu jít jinudy; když to
+  // udělá znovu, zůstane zastavená. U podagenta (task) jen zastaví – výsledek dostane nadřízená relace.
+  const LOOP_PREFIX = 'czek-ai stopped a loop';
+  const LOOP_TEXT = (tool, what) => `${LOOP_PREFIX}: you kept calling ${tool} (${what}) after it was blocked, so nothing new happened. Do not call it again. Use the results you already have in this conversation and take a different next step. If the task is done, say so in a few sentences. If something blocks you, tell the user exactly what.`;
+  const loopNudge = new Map(); // sessionID → výzva, která se pošle, až se relace zastaví
+  const breakLoop = (id, verdict, tool, args) => {
+    const what = String(args?.command || args?.filePath || args?.pattern || JSON.stringify(args || {})).replace(/\s+/g, ' ').slice(0, 120);
+    glog('loop-stop', `relace ${id}: ${tool} se opakuje i po zablokování → ${verdict === 'nudge' ? 'zastavuji a pošlu výzvu jít jinudy' : 'zastavuji (výzva už jednou nepomohla)'}`, { session: id, tool, what, verdict });
+    setTimeout(async () => {
+      if (verdict === 'nudge') {
+        let child = false;
+        try { const s = await ctx?.client?.session?.get({ path: { id } }); child = !!(s?.data ?? s)?.parentID; } catch {}
+        if (!child) loopNudge.set(id, LOOP_TEXT(tool, what));
+      }
+      try { await ctx?.client?.session?.abort({ path: { id } }); } catch (e) { glog('retry-abort-error', `zastavení relace ${id} selhalo: ${e?.message || e}`, { session: id }); }
+    }, 0);
+  };
+  const sendLoopNudge = (id) => {
+    const text = loopNudge.get(id);
+    loopNudge.delete(id);
+    const la = lastModel.get(id) || lastAsst.get(id);
+    if (!la?.providerID || !la.modelID) return;
+    const now = Date.now();
+    guardSent.set(id, [...(guardSent.get(id) || []).filter((g) => now - g.at < 600000).slice(-4), { text, at: now }]);
+    setTimeout(() => { ctx?.client?.session?.promptAsync({ path: { id }, body: { parts: [{ type: 'text', text }], model: { providerID: la.providerID, modelID: la.modelID }, ...(la.agent ? { agent: la.agent } : {}) } }).catch((e) => glog('continue-error', `výzva po smyčce v relaci ${id} selhala: ${e?.message || e}`, { session: id })); }, 300);
   };
   glog('start', `plugin načten pro ${ctx?.directory || '?'}`, { options: opts });
   // Uvažování modelu přes OmniRoute. Samotné OpenCode posílá u GLM přímo na Z.ai `thinking: {type: "enabled",
@@ -215,6 +275,14 @@ export const CzekGuard = async (ctx, options) => {
   const effort = opts.reasoningEffort ?? 'medium';
   // glob/grep přes rg bez node_modules (search.mjs); search:false vypne
   const tools = opts.search === false ? {} : await searchTools(ctx).catch(() => ({}));
+  if (opts.css !== false && ctx.directory) {
+    const plug = await loadPluginApi().catch(() => null);
+    if (plug?.tool?.schema) {
+      tools.css_inspect = cssTool(plug, ctx);
+      tools.css_find = cssFindTool(plug, ctx);
+      tools.css_conditions = cssConditionsTool(plug, ctx);
+    }
+  }
   // Tichá degradace: když se glob/grep nenasadí (chybí rg nebo plugin), OpenCode použije vestavěné bez
   // časového stropu a bez vyloučení node_modules/target → hledání může viset stovky sekund (sebe-audit 23. 11.:
   // rg byl v ~/.cache, hledalo se jen v ~/.local/share → 160–225 s). Ať je to příště hned v logu, ne tiše.
@@ -249,6 +317,29 @@ export const CzekGuard = async (ctx, options) => {
     const plug = await loadPluginApi().catch(() => null);
     if (plug?.tool?.schema) tools.clone_site = cloneSiteTool(plug, ctx);
   }
+  // browser + browser_js: prohlížeč czek-ai pro agenta (browser.mjs → src/browserMain.js); browser:false vypne.
+  // Jen když běží v czek-ai (CZEK_BROWSER_URL) nebo v testu (opts.browserUrl). Brzda smyček: browserBudget.
+  let browserBudget = null;
+  if (opts.browser !== false && (process.env.CZEK_BROWSER_URL || opts.browserUrl)) {
+    const plug = await loadPluginApi().catch(() => null);
+    if (plug?.tool?.schema) {
+      const bt = browserTools(plug, ctx, { browserUrl: () => opts.browserUrl || process.env.CZEK_BROWSER_URL });
+      Object.assign(tools, bt.tools);
+      browserBudget = bt.budget;
+    }
+  }
+  // web_ai: prompt odešle zdarma chatu na webu (Web AI, src/webai/control.js → race proxy /czek/webai); webai:false vypne.
+  // Jen když běží v czek-ai (CZEK_WEBAIL_URL) nebo v testu (opts.webaiUrl). Výchozí stav VYPNUTO – czek-ai env
+  // nastaví jen když uživatel službu zapne. Brzda smyček: webaiBudget (stejný prompt 2× → blok).
+  let webaiBudget = null;
+  if (opts.webai !== false && (process.env.CZEK_WEBAIL_URL || opts.webaiUrl)) {
+    const plug = await loadPluginApi().catch(() => null);
+    if (plug?.tool?.schema) {
+      const wt = webaiTool(plug, ctx, { webaiUrl: () => opts.webaiUrl || process.env.CZEK_WEBAIL_URL });
+      tools.web_ai = wt.tool;
+      webaiBudget = wt.budget;
+    }
+  }
   // Code Mode: MCP servery z codemode.json (czek-ai je tam přesune z konfigurace OpenCode) jako mcp_search + mcp_execute
   // místo desítek samostatných nástrojů; codemode:false vypne, opts.codemodeFile = jiný soubor (testy)
   if (opts.codemode !== false) {
@@ -262,6 +353,12 @@ export const CzekGuard = async (ctx, options) => {
   }
   return {
     ...(Object.keys(tools).length ? { tool: tools } : {}),
+    'chat.headers': async (input, output) => {
+      if (['zdarma', 'opencode-omniroute'].includes(input.model?.providerID) &&
+          input.sessionID && !['title', 'summary', 'compaction'].includes(input.agent)) {
+        output.headers['x-czek-session'] = input.sessionID;
+      }
+    },
     'chat.params': async (input, output) => {
       if (!effort || effort === 'off' || !output?.options) return;
       if (input?.model?.providerID !== 'opencode-omniroute' || input?.agent === 'title') return;
@@ -270,7 +367,11 @@ export const CzekGuard = async (ctx, options) => {
     // nová zpráva uživatele → počty „za úkol“ od nuly
     'chat.message': async (input, output) => {
       // stav překladu jen z editů v tomto kole (dotaz uživatele bez editů → žádné pokračování „oprav build“)
-      if (input?.sessionID) { guardOf(input.sessionID, opts).userTurn(); lastAsst.delete(input.sessionID); broken.delete(input.sessionID); }
+      if (input?.sessionID) {
+        const own = (output?.parts || []).some((p) => p?.type === 'text' && String(p.text || '').startsWith(LOOP_PREFIX));
+        if (!own) loopNudge.delete(input.sessionID); // uživatel napsal sám → naši výzvu už neposílat
+        guardOf(input.sessionID, opts).userTurn(own); lastAsst.delete(input.sessionID); broken.delete(input.sessionID); browserBudget?.userTurn(input.sessionID); webaiBudget?.userTurn(input.sessionID);
+      }
       if (input?.sessionID && input.model?.providerID && input.model?.modelID) { lastModel.set(input.sessionID, { providerID: input.model.providerID, modelID: input.model.modelID, agent: input.agent }); if (lastModel.size > 200) lastModel.delete(lastModel.keys().next().value); }
       if (input?.sessionID && resumeTimers.has(input.sessionID)) {
         const said0 = (output?.parts || []).filter((p) => p?.type === 'text' && !p.synthetic).map((p) => p.text || '').join(' ');
@@ -282,8 +383,31 @@ export const CzekGuard = async (ctx, options) => {
         // IT 17: zprávy odeslané guardem (guardSent) askOf nepřepisují – jejich text („Make the call
         // again…") jinak nastavil action=true a odpověď „Hotovo…“ spustila falešné promised (běh 0715)
         const fromGuard = !!said && (guardSent.get(input.sessionID) || []).some((g) => Date.now() - g.at < 600000 && (said === g.text || said.startsWith(g.text.slice(0, 80))));
-        if (said && !fromGuard && !said.startsWith('You answered as if') && !/^(You announced|Your previous reply|The model stopped|The project still|The conversation was compacted)/.test(said)) askOf.set(input.sessionID, { action: ACTION_ASK.test(said), tool: false, sent: false });
+        const ownText = fromGuard || said.startsWith('You answered as if') || /^(You announced|Your previous reply|The model stopped|The project still|The conversation was compacted|You left part of the task|czek-ai loop, round)/.test(said);
+        const selected = output?.message?.model;
+        if (said && !ownText && selected) {
+          if (selected.providerID !== 'opencode' || nativeRoute.get(input.sessionID)?.modelID !== selected.modelID) nativeRoute.delete(input.sessionID);
+          const native = await nativeTiers.select(selected, output.parts || []);
+          if (native) {
+            output.message.model = native;
+            nativeRoute.set(input.sessionID, { modelID: native.modelID, fallback: selected });
+            if (nativeRoute.size > 200) nativeRoute.delete(nativeRoute.keys().next().value);
+            lastModel.set(input.sessionID, { ...native, agent: input.agent });
+            glog('zen-tier', `relace ${input.sessionID}: ${selected.modelID} → ${native.modelID}`, { session: input.sessionID, tier: selected.modelID, model: native.modelID });
+          }
+        }
+        if (said && !ownText) askOf.set(input.sessionID, { action: ACTION_ASK.test(said), tool: false, sent: false });
         if (askOf.size > 200) askOf.delete(askOf.keys().next().value);
+        // smyčka /ralph: příkaz ji spustí, /ralph-stop nebo jakákoli další zpráva uživatele ukončí
+        const loop = said.includes(STOP_TAG) ? null : parseRalph(said);
+        if (loop) {
+          ralph.set(input.sessionID, loop);
+          if (ralph.size > 50) ralph.delete(ralph.keys().next().value);
+          askOf.set(input.sessionID, { action: true, tool: false, sent: false });
+          glog('ralph-start', `relace ${input.sessionID}: smyčka spuštěna, nejvýš ${loop.max} kol`, { session: input.sessionID, max: loop.max });
+        } else if (said && !ownText && !said.startsWith(LOOP_PREFIX) && ralph.delete(input.sessionID)) {
+          glog('ralph-cancel', `relace ${input.sessionID}: uživatel napsal → smyčka ukončena`, { session: input.sessionID });
+        }
       }
       // pravidla učitele: rozepsaný chat přepnutý před 1. zprávou → stav převezme tahle relace
       if (input?.sessionID) {
@@ -307,13 +431,30 @@ export const CzekGuard = async (ctx, options) => {
         if (p) {
           if (presetOf.get(input.sessionID) !== input.agent) glog('preset', `relace ${input.sessionID}: preset ${p.name} (${p.skills.length} skills)`, { session: input.sessionID, preset: p.id });
           presetOf.set(input.sessionID, input.agent);
-          if (presetOf.size > 200) presetOf.delete(presetOf.keys().next().value);
-        } else presetOf.delete(input.sessionID);
+        } else if (input.agent === 'build') presetOf.set(input.sessionID, 'build');
+        else presetOf.delete(input.sessionID);
+        if (presetOf.size > 200) presetOf.delete(presetOf.keys().next().value);
       }
+    },
+    // staré dlouhé výstupy nástrojů v dotazu zkrátit (trim.mjs), ať OpenCode nemusí shrnovat celou historii
+    'experimental.chat.messages.transform': async (_input, output) => {
+      const r = trimToolOutputs(output?.messages);
+      if (r.trimmed && !trimLogged) { trimLogged = true; glog('trim', `starší výstupy nástrojů zkrácené: ${r.trimmed}, ušetřeno ${r.saved} znaků`, r); }
     },
     // preset relace: povinné skills + plán postupu na konec systémového promptu (titulek relace ne)
     'experimental.chat.system.transform': async (input, output) => {
       if (!Array.isArray(output?.system) || isTitleRequest(output.system)) return;
+      let baseSaved = 0;
+      for (let i = 0; i < output.system.length; i++) {
+        output.system[i] = compactSkillList(output.system[i]);
+        output.system[i] = dropSkillIntro(output.system[i]);
+        const lenBefore = output.system[i].length;
+        output.system[i] = basePromptTrim(output.system[i]);
+        if (output.system[i].length < lenBefore) baseSaved += lenBefore - output.system[i].length;
+      }
+      if (baseSaved && !baseTrimLogged) { baseTrimLogged = true; glog('baseprompt', `základní prompt OpenCode zkrácen o ${baseSaved} znaků (B6)`); }
+      const elsewhere = input?.sessionID ? originNote(input.sessionID, opts.originsFile || process.env.CZEK_ORIGINS_FILE) : '';
+      if (elsewhere) output.system.push(elsewhere);
       // pravidla učitele (Agentic Starter Kit): zapnuto → platí; vypnuto → bloky kitu pryč z promptu + „ignoruj i dřívější“
       const t = loadTeacher(teacherFile);
       if (t && input?.sessionID) {
@@ -340,12 +481,16 @@ export const CzekGuard = async (ctx, options) => {
       if (input?.sessionID) {
         const extra = extrasOf(loadExtras(extrasFile), input.sessionID, extrasAdopted).filter((x) => x !== a && presets[x]);
         for (const x of extra) output.system.push(extraBlock(presets[x], p));
+        const names = new Set([...(p?.skills || []), ...extra.flatMap((x) => presets[x].skills)]);
+        if (names.size) output.system[output.system.length - 1] += '\n\n' + presetSkillsBlock(names, opts.presetsFile, opts.userSkills);
         const key = extra.join('+');
         if ((extrasSeen.get(input.sessionID) || '') !== key) {
           glog('preset-combo', `relace ${input.sessionID}: ${extra.length ? 'kombinace ' + [p?.name, ...extra.map((x) => presets[x].name)].filter(Boolean).join(' + ') : 'bez přidaných presetů'}`, { session: input.sessionID, primary: p?.id || null, extras: extra.map((x) => presets[x].id) });
           extrasSeen.set(input.sessionID, key);
           if (extrasSeen.size > 200) extrasSeen.delete(extrasSeen.keys().next().value);
         }
+        const rules = outputRules(a, extra, opts.presetsFile);
+        if (rules) output.system.push(rules);
       }
     },
     // Po kompresi se OpenCode ptá pluginu hookem experimental.compaction.autocontinue, jestli má vpravit
@@ -365,6 +510,8 @@ export const CzekGuard = async (ctx, options) => {
       if (sid) compactionBlocked.set(sid, Date.now());
       glog('compaction-guard', `syntetická zpráva po kompresi vypnuta: relace ${sid} narazila na dočasný limit poskytovatele (${TRANSIENT.test(err) ? 'chyba zprávy' : 'událost session.error'}${input?.overflow === true ? ', overflow' : ''})`, { session: sid, overflow: input?.overflow === true });
     },
+    // B6: popisy bash/compress/task (10 860 znaků dohromady) jsou verbose → zkrácené popisy stejné sémantiky.
+    'tool.definition': async (input, output) => toolDescHook(input, output),
     'tool.execute.before': async (input, output) => {
       pending.set(input.callID, output.args);
       if (pending.size > 200) pending.delete(pending.keys().next().value);
@@ -372,7 +519,28 @@ export const CzekGuard = async (ctx, options) => {
       const cmdBefore = output.args?.command;
       if (g.widen(input.tool, output.args)) glog('widen', `příkaz s uříznutým výstupem rozšířen: ${cmdBefore} → ${output.args.command}`, { session: input.sessionID, from: cmdBefore, to: output.args.command });
       const msg = g.before(input.tool, output.args);
-      if (msg) { glog('block', `ZABLOKOVÁNO ${input.tool}: ${msg}`, { session: input.sessionID, tool: input.tool, args: output.args }); throw new Error(msg); }
+      if (msg) {
+        glog('block', `ZABLOKOVÁNO ${input.tool}: ${msg}`, { session: input.sessionID, tool: input.tool, args: output.args });
+        const verdict = opts.loopStop === false ? null : g.loopVerdict();
+        if (verdict) breakLoop(input.sessionID, verdict, input.tool, output.args);
+        throw new Error(msg);
+      }
+      // zástupný komentář místo kódu by skutečný kód smazal → odmítnout (lazy.mjs); potřetí pustit, kdyby ho tam model chtěl
+      if (opts.lazy !== false) {
+        const line = omission(input.tool, output.args, ctx?.directory);
+        if (line) {
+          const file = output.args.filePath || output.args.file_path;
+          const key = `${input.sessionID}|${file}`;
+          const n = (omitBlocks.get(key) || 0) + 1;
+          omitBlocks.set(key, n);
+          if (omitBlocks.size > 200) omitBlocks.delete(omitBlocks.keys().next().value);
+          if (n <= 2) {
+            glog('omission', `ZABLOKOVÁNO ${input.tool}: zástupný komentář místo kódu v ${file}: ${line.slice(0, 120)}`, { session: input.sessionID, tool: input.tool, file, line, attempt: n });
+            throw new Error(OMIT_TEXT(input.tool, line));
+          }
+          glog('omission-pass', `model na komentáři trvá (${n}. pokus) → ${input.tool} ${file} pouštím`, { session: input.sessionID, file, line });
+        }
+      }
       // appka / dev server → na pozadí s logem (jinak nástroj visí do limitu 120 s a pak appku zabije), viz launch.mjs;
       // build / kopírování → nejdřív ukončit appky spuštěné v téže relaci (zamčený .exe)
       if (input.tool === 'bash' && typeof output.args?.command === 'string' && BUILD.test(output.args.command) && !(Number(output.args.timeout) >= BUILD_TIMEOUT)) {
@@ -439,14 +607,20 @@ export const CzekGuard = async (ctx, options) => {
     event: async ({ event }) => {
       if (event?.type === 'message.updated') {
         const m = event.properties?.info;
+        // uživatel zmáčkl Stop (zastavení, které neudělal guard sám) → smyčka /ralph končí
+        if (m?.role === 'assistant' && m.error?.name === 'MessageAbortedError' && ralph.has(m.sessionID) && !aborted.has(m.sessionID) && !zenAborted.has(m.sessionID) && !loopNudge.has(m.sessionID)) {
+          ralph.delete(m.sessionID);
+          glog('ralph-cancel', `relace ${m.sessionID}: zastaveno → smyčka ukončena`, { session: m.sessionID });
+        }
         // Zen selhal (limit, chyba, utnutý stream; ne zastavení uživatelem) → po doběhnutí pokračovat na tieru Max
         if (m?.role === 'assistant' && m.sessionID && m.providerID === 'opencode' && m.error && (m.error.name !== 'MessageAbortedError' || zenAborted.has(m.sessionID))) {
           if (!zenFail.has(m.sessionID)) glog('zen-fail', `free model Zen ${m.modelID} v relaci ${m.sessionID} selhal: ${m.error?.data?.message || m.error?.name}`, { session: m.sessionID, model: m.modelID, error: m.error });
-          zenFail.set(m.sessionID, String(m.error?.data?.message || m.error?.name || 'error').replace(/s+/g, ' ').slice(0, 200));
+          zenFail.set(m.sessionID, String(m.error?.data?.message || m.error?.name || 'error').replace(/\s+/g, ' ').slice(0, 200));
+          if (nativeRoute.get(m.sessionID)?.modelID === m.modelID) nativeTiers.failed(m.modelID);
           if (zenFail.size > 200) zenFail.delete(zenFail.keys().next().value);
         }
         if (m?.role === 'assistant' && m.sessionID && m.finish && !m.error) resumeCount.delete(m.sessionID);
-        if (m?.role === 'assistant' && m.sessionID) lastAsst.set(m.sessionID, { id: m.id, finish: m.finish, providerID: m.providerID, modelID: m.modelID, agent: m.mode, stalled: /stream_stalled/.test(JSON.stringify(m.error || '')), toolval: TOOLVAL.test(JSON.stringify(m.error || '')) });
+        if (m?.role === 'assistant' && m.sessionID) lastAsst.set(m.sessionID, { id: m.id, finish: m.finish, providerID: m.providerID, modelID: m.modelID, agent: m.mode, summary: !!m.summary, stalled: /stream_stalled/.test(JSON.stringify(m.error || '')), toolval: TOOLVAL.test(JSON.stringify(m.error || '')) });
         // Dočasný limit poskytovatele (Groq 413 TPM, IT 11) ≠ přetečení kontextu → neglogovat jako overflow a
         // nekrátit; OpenCode si z toho může udělat kompresi, hook výše vypne syntetickou zprávu a po idle
         // pokračuje guard sám (níže). Jen záznam, ať je limit v logu vidět.
@@ -479,6 +653,8 @@ export const CzekGuard = async (ctx, options) => {
       if (event?.type === 'session.status') {
         const id = event.properties?.sessionID;
         const st = event.properties?.status;
+        // relace zastavená kvůli smyčce → jen naše výzva, žádná další „pokračování“
+        if (st?.type === 'idle' && loopNudge.has(id)) { aborted.delete(id); partsOf.delete(id); sendLoopNudge(id); lastAsst.delete(id); return; }
         const overflowIdle = st?.type === 'idle' && toCompact.has(id);
         if (st?.type === 'idle') {
           const la = lastAsst.get(id);
@@ -486,7 +662,11 @@ export const CzekGuard = async (ctx, options) => {
           const contBefore = (continued.get(id) || []).length;
           const zenWhy = zenFail.get(id);
           zenFail.delete(id); zenAborted.delete(id);
-          if (zenWhy && !overflowIdle) autoContinue(id, { ...(la || {}), ...ZEN_FALLBACK, zenWhy }, 'zen');
+          if (zenWhy && !overflowIdle) {
+            const route = nativeRoute.get(id);
+            nativeRoute.delete(id);
+            autoContinue(id, { ...(lastModel.get(id) || {}), ...(la || {}), ...(route?.fallback || ZEN_FALLBACK), zenWhy }, 'zen');
+          }
           else if (la?.finish === 'length' && !overflowIdle) autoContinue(id, la);
           // vítěz závodu modelů zmlkl uprostřed odpovědi a proxy krok ukončila chybou (src/race.js) → pokračovat
           else if (la?.stalled && !overflowIdle) autoContinue(id, la, 'stalled');
@@ -496,11 +676,16 @@ export const CzekGuard = async (ctx, options) => {
             const rec = partsOf.get(id);
             const text = rec && rec.messageID === la.id && !rec.tool ? [...rec.texts.values()].join(' ') : null;
             const ask = askOf.get(id);
+            const lazy = text != null && ask?.action && !ask.lazySent && la.agent !== 'plan' && !la.summary ? lazyEnding(text) : null;
             if (text != null && TOOL_AS_TEXT.test(text)) autoContinue(id, la, 'tooltext');
+            // smyčka /ralph: dokud model nepotvrdí DONE, další kolo (má vlastní strop kol); shrnutí historie není odpověď
+            else if (ralph.has(id) && !la.summary) ralphNext(id, la, rec && rec.messageID === la.id ? [...rec.texts.values()].join(' ') : '');
             // úkol od uživatele, celé kolo bez nástroje, odpověď „hotovo/tady to máš“ nebo kód v chatu (ne otázka, ne odmítnutí)
             else if (text != null && ask?.action && !ask.tool && !ask.sent && la.agent !== 'plan' && PROMISE.test(text) && !REFUSE.test(text) && !/\?\s*$/.test(text.trim())) { ask.sent = true; autoContinue(id, la, 'promised'); }
             // po práci s nástroji oznámil další krok („Let me run…“) a skončil → pokračovat (stačí strop 2× za 10 min)
             else if (text != null && ask?.tool && la.agent !== 'plan' && announcesNext(text)) autoContinue(id, la, 'announced');
+            // kus práce přehodil na uživatele („pro stručnost…“, „you can add the remaining pages“) → jednou za zadání dodělat
+            else if (lazy) { ask.lazySent = true; autoContinue(id, { ...la, lazyPhrase: lazy }, 'lazy'); }
             // projekt nejde přeložit a model se uživatele neptá → pokračovat
             else if (text != null && broken.get(id) > 0 && !/\?\s*$/.test(text.trim())) autoContinue(id, la, 'broken');
           }
@@ -531,7 +716,9 @@ export const CzekGuard = async (ctx, options) => {
         // opakování na Zen (limit free modelů je na IP a hodiny, čekání nepomůže) → hned zastavit a jít na tier Max
         if (id && lastAsst.get(id)?.providerID === 'opencode' && !zenAborted.has(id)) {
           zenAborted.add(id);
-          glog('zen-retry-abort', `relace ${id}: Zen opakuje (${st.message}) → zastavuji a pokračuji na tieru Max`, { session: id, attempt: st.attempt, message: st.message });
+          const route = nativeRoute.get(id);
+          if (route) nativeTiers.failed(route.modelID);
+          glog('zen-retry-abort', `relace ${id}: Zen opakuje (${st.message}) → zastavuji a pokračuji na ${(route?.fallback || ZEN_FALLBACK).modelID}`, { session: id, attempt: st.attempt, message: st.message });
           if (!zenFail.has(id)) zenFail.set(id, String(st.message || 'retry').slice(0, 200));
           try { await ctx?.client?.session?.abort({ path: { id } }); } catch (e) { glog('retry-abort-error', `zastavení relace ${id} selhalo: ${e?.message || e}`, { session: id }); }
           return;

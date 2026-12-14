@@ -9,7 +9,8 @@ import { loadPresets, presetBlock, isTitleRequest } from '../src/guard/presets.m
 import { CzekGuard } from '../src/guard/index.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-gpreset-'));
-const file = path.join(dir, 'presets.json');
+const file = path.join(dir, 'plugins', 'czek-guard', 'presets.json');
+fs.mkdirSync(path.dirname(file), { recursive: true });
 fs.writeFileSync(file, JSON.stringify({ agents: {
   'web-design': { id: 'web-design', name: 'Web design', skills: ['impeccable', 'ui-ux-pro-max', 'BAD SKILL', 5], plan: '## Plan\n1. Do the design thing.' },
   empty: { id: 'empty', name: 'No plan', skills: ['x'], plan: '   ' },
@@ -33,7 +34,16 @@ assert.ok(isTitleRequest(['You are a title generator. Output only a title.']) &&
 
 // 3) hooky pluginu
 const BASE = 'You are OpenCode, the best coding agent.';
-const h = await CzekGuard({}, { presetsFile: file, search: false, look: false });
+const userSkills = path.join(dir, 'user-skills');
+for (const [root, name, body] of [
+  [path.join(dir, 'skills'), 'impeccable', 'Design instructions.\n\nLast line of design instructions.'],
+  [userSkills, 'ui-ux-pro-max', 'Usability instructions.\n\nLast line of usability instructions.'],
+]) {
+  const folder = path.join(root, name);
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, 'SKILL.md'), `---\nname: ${name}\ndescription: hidden metadata\n---\n${body}\n`);
+}
+const h = await CzekGuard({}, { presetsFile: file, userSkills, search: false, look: false });
 const sys = async (sessionID) => { const o = { system: [BASE] }; await h['experimental.chat.system.transform']({ sessionID, model: {} }, o); return o.system; };
 const msg = (sessionID, agent) => h['chat.message']({ sessionID, agent }, { message: {}, parts: [{ type: 'text', text: 'udělej landing page' }] });
 assert.strictEqual((await sys('s1')).length, 1, 'relace bez zprávy s presetem: beze změny');
@@ -42,6 +52,12 @@ let s = await sys('s1');
 assert.strictEqual(s.length, 2, 'preset přidán');
 assert.strictEqual(s[0], BASE, 'základní prompt OpenCode zůstává');
 assert.match(s[1], /czek-ai preset: Web design[\s\S]*Do the design thing/);
+const edit = { sessionID: 's1', tool: 'write', callID: 'regression-write' };
+assert.match(s[1], /Preset skill: impeccable[\s\S]*Last line of design instructions/);
+assert.match(s[1], /Preset skill: ui-ux-pro-max[\s\S]*Last line of usability instructions/);
+assert.doesNotMatch(s[1], /hidden metadata/);
+await h['tool.execute.before'](edit, { args: {} });
+assert.match((await sys('s1'))[1], /Last line of usability instructions/);
 assert.strictEqual((await sys('s1')).length, 2, 'i v dalších krocích téže relace');
 assert.strictEqual((await sys('s2')).length, 1, 'jiná relace bez presetu');
 const t = { system: ['You are a title generator. Output only a title.'] };
@@ -60,7 +76,7 @@ await off['experimental.chat.system.transform']({ sessionID: 's9', model: {} }, 
 assert.strictEqual(o2.system.length, 1, 'presets:false = nic');
 
 // 5) kombinace presetů (preset-extras.json): výslovně po relaci, pending z rozepsaného chatu, duplicita, bez primárního
-const file2 = path.join(dir, 'presets2.json');
+const file2 = path.join(path.dirname(file), 'presets2.json');
 fs.writeFileSync(file2, JSON.stringify({ agents: {
   'web-design': { id: 'web-design', name: 'Web design', skills: ['impeccable'], plan: '## Plan\n1. Design.' },
   backend: { id: 'backend', name: 'Backend', skills: ['api-design'], plan: '## Plan\n1. Build the API.' },
@@ -77,6 +93,9 @@ s = await sysC('c1');
 assert.strictEqual(s.length, 3, 'primární + 1 přidaný (duplicita primárního, neplatné a neznámé pryč)');
 assert.match(s[1], /czek-ai preset: Web design/);
 assert.match(s[2], /combined preset: Backend[\s\S]*"Web design" playbook wins[\s\S]*`api-design`[\s\S]*Build the API/);
+assert.match(s[2], /Preset skills unavailable in the installed library: api-design/);
+assert.equal(s.join('\n').match(/## Preset skill: impeccable/g).length, 1);
+await hc['tool.execute.before']({ sessionID: 'c1', tool: 'bash', callID: 'missing-skill' }, { args: { command: 'echo ready' } });
 // pending: rozepsaný chat → převezme 1. zpráva nové relace, další relace už ne (jen do 15 min)
 writeX({ sessions: {}, pending: { extras: ['game'], at: Date.now() } });
 await msgC('c2', 'backend');
@@ -96,5 +115,14 @@ assert.strictEqual(s.length, 2); assert.match(s[1], /added the "Game" preset/);
 fs.writeFileSync(xf, '{rozbite'); fs.utimesSync(xf, new Date(), new Date(Date.now() + 5e6));
 assert.strictEqual((await sysC('c4')).length, 1, 'poškozený soubor = bez kombinací');
 
+const rulesFile = path.join(path.dirname(file2), 'output-rules.json');
+fs.writeFileSync(rulesFile, JSON.stringify({ '*': 'GLOBAL', game: 'GAME', backend: 'API', build: 'GENERAL' }));
+writeX({ sessions: { c2: ['game'] }, pending: null });
+assert.match((await sysC('c2')).at(-1), /GLOBAL\s+GAME\s+API$/);
+await msgC('c2', 'build');
+assert.match((await sysC('c2')).at(-1), /GLOBAL\s+GAME\s+GENERAL$/);
+assert.match((await sysC('other')).at(-1), /GLOBAL$/);
+fs.writeFileSync(rulesFile, '{}');
+assert.equal((await sysC('other')).length, 1);
 fs.rmSync(dir, { recursive: true, force: true });
 console.log('guard-presets OK (načtení + filtr skills, blok, preset podle agenta relace, build vypne, titulek bez playbooku, vypínač, kombinace: relace/pending/duplicita/bez primárního)');

@@ -8,6 +8,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const { classOf } = require('./race.js'); // single source of truth: do jaké třídy model spadá (pauza openrouter :free)
 
 const MIN = 60000;
 const median = (xs) => { const a = xs.filter((x) => Number.isFinite(x)).sort((p, q) => p - q); return a.length ? a[Math.floor((a.length - 1) / 2)] : null; };
@@ -67,12 +68,19 @@ class Monitor {
       s.retryMsg = st.type === 'retry' ? String(st.message || '').slice(0, 300) : '';
     } else if (p.type === 'message.updated' && pr.info?.role === 'assistant') {
       const m = pr.info;
-      if (m.providerID) s.model = `${m.providerID}/${m.modelID}`;
+      if (m.providerID && m.modelID && !m.summary) {
+        s.model = `${m.providerID}/${m.modelID}`;
+        if (s.modelMessage !== m.id || !s.modelAt) s.modelAt = now;
+        s.modelMessage = m.id;
+        s.failed = !!m.error;
+        if (!m.error && (m.finish || m.time?.completed)) s.lastSuccess = { model: s.model, at: now };
+      }
       if (m.error && !s.errors.some((e) => e.msg === m.id)) s.errors.push({ at: now, msg: m.id, name: m.error.name, text: String(m.error.data?.message || '').slice(0, 300) });
     } else if (p.type === 'message.part.updated' && pr.part?.type === 'step-finish') {
       if (!s.stepIds) s.stepIds = new Set();
       if (!s.stepIds.has(pr.part.id)) { s.stepIds.add(pr.part.id); s.steps++; s.lastStepAt = now; s.tokensIn += pr.part.tokens?.input || 0; s.tokensOut += pr.part.tokens?.output || 0; if (s.stepIds.size > 2000) s.stepIds = new Set(); }
     } else if (p.type === 'session.error') {
+      s.failed = true;
       s.errors.push({ at: now, name: pr.error?.name || 'chyba', text: String(pr.error?.data?.message || '').slice(0, 300) });
     } else if (p.type === 'session.compacted') s.compactions++;
     if (s.errors.length > 20) s.errors.splice(0, s.errors.length - 20);
@@ -175,11 +183,33 @@ function buildModels(x, omniRows, now) {
   const coolMap = x.race?.cool || new Map();
   const lagMap = x.race?.lag || new Map();
   for (const ref of [...coolMap.keys(), ...lagMap.keys()]) row(ref);
+  // IT 88: účtový 429 (free-models-per-day) pauzuje v race.js celou třídu openrouter :free do 00:00 UTC
+  // (coolClass). Modely třídy pak nemají volání a nejsou ani v pauze OmniRoute → bez vlastního zdroje řádků
+  // z tabulky zmizí (poučení IT 74/77). Členství třídy bere z race.js (classOf), ne zduplikovaný regex.
+  const classMap = x.race?.coolClass instanceof Map ? x.race.coolClass : new Map();
+  const classUntil = new Map(); // ref → do kdy platí pauza třídy
+  for (const [cls, until] of classMap) {
+    if (!(until > now)) continue;
+    for (const [ref] of meta) if (classOf(ref) === cls) { row(ref); classUntil.set(ref, Math.max(classUntil.get(ref) || 0, until)); }
+  }
   // pauzy modelů v OmniRoute (OmniRoute.syncCooldowns) – i modely bez volání za poslední hodinu
   const paused = omni?.paused instanceof Map ? omni.paused : new Map();
   const keyRef = new Map([...meta].map(([ref, v]) => [`${v.provider}/${v.id}`, ref]));
   const pausedRefKey = new Map([...paused].map(([key, p]) => [p.ref || key, key])); // i model mimo combo (není v meta)
   for (const [key, p] of paused) if (p.until > now) row(keyRef.get(key) || p.ref || key);
+  // Odsun pomalých modelů 2. roundou kontroly čela (omni.probeSlow): odpověděli až po fast probe → konec
+  // combo, ne pauza. Bez vlastního zdroje řádků by model odsunutý jen přes probeSlow v monitoru úplně chyběl
+  // (řádky jsou jinak jen z volání < 1 h, závodů, cool/lag a pauz) – nález IT 74, oprava IT 75.
+  const probeSlow = omni?.probeSlow instanceof Map ? omni.probeSlow : new Map();
+  for (const [key, s] of probeSlow) if (s.until > now) row(keyRef.get(key) || key);
+  // Stavy z historie volání s delším oknem než řádky (1 h): vyčerpaný limit 429 (2 h), mrtví (6 h) a
+  // nespolehlivé. Model, který appka kvůli nim odsunula z combo, ale za poslední hodinu nic nezavolal,
+  // by bez vlastního zdroje řádků v tabulku vůbec nevstoupil – stejný důvod jako probeSlow výše (nález IT 77).
+  // Klíče motoru jsou kanonické provider/id (matchKey) → zpět na ref combo přes keyRef.
+  for (const s of [omni?.limited, omni?.flaky, omni?.deadModels]) {
+    for (const k of s || []) { const ref = keyRef.get(k); if (ref) row(ref); }
+  }
+  for (const [ref, v] of meta) if (has(omni?.deadProviders, v.provider)) row(ref);
   return [...rows.values()].map((m) => {
     const mm = meta.get(m.model);
     const key = mm ? `${mm.provider}/${mm.id}` : pausedRefKey.get(m.model) || m.model;
@@ -190,15 +220,31 @@ function buildModels(x, omniRows, now) {
     if (pzOn) st.push('paused');
     if (has(omni?.limited, key)) st.push('limited');
     if (has(omni?.flaky, key)) st.push('flaky');
-    if (has(omni?.slow, key)) st.push('slow');
-    if ((coolMap.get(m.model) || 0) > now) st.push('cooling');
+    // 'slow' z historie volání (omni.slow) i z odsunu 2. roundou kontroly čela (omni.probeSlow)
+    const ps = probeSlow.get(key);
+    const psOn = !!(ps && ps.until > now);
+    if (has(omni?.slow, key) || psOn) st.push('slow');
+    const coolE = coolMap.get(m.model);
+    const coolOn = !!(coolE && coolE.until > now);
+    if (coolOn) st.push('cooling');
     if ((lagMap.get(m.model)?.until || 0) > now) st.push('lagging');
+    // pauza třídy openrouter :free z race.js (coolClass) – ukazuje se jen když model zrovna není v pauze
+    // OmniRoute (tu reprezentuje stav 'paused', ať se stavy neduplikují)
+    const cu = classUntil.get(m.model) || 0;
+    const cuOn = cu > now;
+    if (cuOn && !pzOn) st.push('classPaused');
     const real = m.ok + m.fail;
     return {
       model: m.model, provider: mm?.provider || String(m.model).split('/')[0], states: st, calls: m.calls, ok: m.ok, fail: m.fail, aborted: m.aborted,
       okPct: real ? Math.round((m.ok / real) * 100) : null, medianMs: median(m.durOk), ttftMs: median(m.ttft), tokPerS: median(m.tps),
       wins: m.wins, winsTotal: m.winsTotal || 0, lastErr: m.lastErr, lastAt: m.lastAt || null,
-      coolUntil: (coolMap.get(m.model) || 0) > now ? coolMap.get(m.model) : null,
+      coolUntil: coolOn ? coolE.until : null,
+      // proč model vypadl v závodě (coolSpec v race.js): stav cooling musí říct ne jen „do kdy“, ale i „proč“ (IT 89)
+      coolWhy: coolOn ? coolE.why || null : null,
+      // pauza třídy openrouter :free z race.js (coolClass): do kdy platí (scalar – Map se do monitor-now.json nevyseralizuje)
+      classUntil: cuOn ? cu : null,
+      // odsun z 2. roundy kontroly čela (probeSlow): do kdy platí „pomalý → konec combo"
+      slowUntil: psOn ? ps.until : null,
       // pauza v OmniRoute: do kdy, důvod od OmniRoute, kdy ji czek-ai smaže a model zkusí znovu
       pausedUntil: pzOn ? pz.until : null, pausedReason: pzOn ? pz.reason || null : null, reprobeAt: pzOn ? pz.reprobeAt || null : null,
     };
@@ -220,6 +266,16 @@ function buildComponents(x, now) {
   const badKeys = (kh.items || []).filter((i) => !i.ok);
   c.push({ id: 'keys', ok: !badKeys.length, state: !kh.at ? 'unknown' : badKeys.length ? 'warn' : 'ok', detail: { checked: kh.at || null, total: (kh.items || []).length, bad: badKeys.map((b) => b.provider) } });
   if (x.diskFree != null) c.push({ id: 'disk', ok: x.diskFree > 2 * 1024 ** 3, state: x.diskFree > 2 * 1024 ** 3 ? 'ok' : 'warn', detail: { free: x.diskFree } });
+  // Web AI (fáze 4): stav služeb z enginu (states v src/webai/control.js). Výchozí stav VYPNUTO → „off";
+  // po zapnutí varování, když služba hlásí limit / přihlášení / CAPTCHA / zastaralé výběry / timeout.
+  // Success-rate: pokusy/úspěchy ze statistik control (st) – renderer zobrazí „úspěšnost X/Y" při prvním pokusu.
+  if (x.webai) {
+    const svcs = x.webai.services || [];
+    const bad = svcs.filter((s) => s.status && s.status !== 'ok');
+    const calls = svcs.reduce((a, s) => a + (s.st?.attempts || 0), 0);
+    const ok = svcs.reduce((a, s) => a + (s.st?.ok || 0), 0);
+    c.push({ id: 'webai', ok: !bad.length, state: !x.webai.enabled ? 'off' : bad.length ? 'warn' : 'ok', detail: { services: svcs, calls, ok } });
+  }
   return c;
 }
 
@@ -232,6 +288,7 @@ function buildAlerts({ x, models, calls, sessions, guard, components, rows }, no
     if (c.id === 'race' && c.state === 'down') add('warn', 'raceDown', {}, 'raceDown');
     if (c.id === 'keys' && c.state === 'warn') add('warn', 'badKeys', { list: c.detail.bad.join(', ') }, 'badKeys');
     if (c.id === 'disk' && c.state === 'warn') add('warn', 'disk', { gb: Math.round((c.detail.free / 1024 ** 3) * 10) / 10 }, 'disk');
+    if (c.id === 'webai' && c.state === 'warn') add('warn', 'webaiAttention', { services: c.detail.services.filter((s) => s.status && s.status !== 'ok').map((s) => `${s.name || s.id}: ${s.status}`).join(', ') }, 'webaiAttention');
   }
   // celkově: většina pokusů o model za 10 min selhává
   const recent = rows.filter((r) => now - r.at <= 10 * MIN && r.status !== 0 && !aborted499(r));
@@ -246,6 +303,13 @@ function buildAlerts({ x, models, calls, sessions, guard, components, rows }, no
   for (const m of models) {
     if (!m.pausedUntil || m.pausedUntil - now < 10 * MIN) continue;
     add('info', 'omniPaused', { model: m.model, until: when(m.pausedUntil, now), reason: m.pausedReason || '?', retry: m.reprobeAt ? when(m.reprobeAt, now) : when(m.pausedUntil, now) }, 'omniPaused:' + m.model);
+  }
+  // IT 88: pauza třídy openrouter :free z race.js (účtový 429 free-models-per-day, do 00:00 UTC) – modely třídy
+  // nemají volání ani pauzu OmniRoute, ale z tabulky a upozornění zmizet nesmějí (poučení IT 77). Modely, které
+  // právě pauzuje OmniRoute, pokrývá omniPaused výše (neduplikovat).
+  for (const m of models) {
+    if (!m.classUntil || m.pausedUntil || m.classUntil - now < 10 * MIN) continue;
+    add('info', 'raceClassPaused', { model: m.model, until: when(m.classUntil, now), retry: when(m.classUntil, now) }, 'raceClassPaused:' + m.model);
   }
   // volání za 15 min: dlouhý krok, chyba, záloha závodu, zmlklý vítěz
   for (const c of calls) {
@@ -278,8 +342,10 @@ function alertText(a) {
   const T = {
     omniDown: `OmniRoute neběží${p.error ? ': ' + p.error : ''}`, ocDown: 'server OpenCode neběží', raceDown: 'proxy závodu nenaběhla – dotazy jdou přímo na OmniRoute',
     badKeys: `neplatné nebo odmítnuté klíče: ${p.list}`, disk: `málo místa na disku (${p.gb} GB)`, mostFail: `většina pokusů o model selhává (${p.bad} z ${p.all} za 10 min)`,
+    webaiAttention: `Web AI potřebuje pozornost: ${p.services} – zkontroluj Nastavení → Web AI (přihlášení, limit, zastaralé výběry)`,
     modelFails: `${p.model}: ${p.n} selhání za 10 min (poslední ${p.status}${p.error ? ' ' + p.error : ''})`, slowCall: `krok modelu ${p.model} trval ${p.s} s`,
     omniPaused: `${p.model}: OmniRoute ho po limitu poskytovatele drží v pauze do ${p.until} (${p.reason}); czek-ai ho do závodu nedá, znovu zkusí v ${p.retry}`,
+    raceClassPaused: `${p.model}: OpenRouter denní free kvóta (limit účtu) – celá třída openrouter :free v pauze do ${p.until}; czek-ai ji do závodu nedá, znovu zkusí v ${p.retry}`,
     stalled: `vítěz závodu ${p.model} zmlkl uprostřed odpovědi`, callError: `volání ${p.model} skončilo chybou: ${p.error}`, fallback: `všichni závodníci selhali, dotaz šel na celé combo ${p.combo}`,
     retry: `relace ${p.session} opakuje dotaz (pokus ${p.attempt}): ${p.msg}`, sessionError: `chyba relace ${p.session}: ${p.name} ${p.text}`, stuck: `relace ${p.session} pracuje, ale ${p.min} min bez dokončeného kroku`,
     guard_retryabort: `guard zastavil nekonečné opakování: ${p.msg}`, guard_block: `guard zablokoval nástroj: ${p.msg}`, guardContinue: `guard poslal pokračování: ${p.msg}`,
