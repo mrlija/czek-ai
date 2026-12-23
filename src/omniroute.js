@@ -157,6 +157,30 @@ function splitChatUrl(url) {
   if (/\/chat\/completions\/?$/.test(u.pathname)) return { baseUrl: u.origin + u.pathname.replace(/\/chat\/completions\/?$/, ''), chatPath: '' }; // '' = výchozí /chat/completions
   return { baseUrl: u.origin, chatPath: u.pathname };
 }
+function splitAnthropicBase(url) {
+  const u = new URL(url);
+  const p = u.pathname.replace(/\/(?:chat\/completions|messages|models)\/?$/, '').replace(/\/+$/, '');
+  return { baseUrl: u.origin + (p || '/v1'), chatPath: '/messages' };
+}
+// Unauthenticated probe: zjistí, jestli custom provider podporuje nativní Anthropic /v1/messages
+// (HTTP 401/403 = endpoint žije, takže OmniRoute zapne cache_control i preserved thinking).
+const _anthropicProbe = new Map();
+async function supportsAnthropicMessages(baseUrl, fetchImpl = global.fetch) {
+  if (process.env.ZDARMA_AUTO_ANTHROPIC === '0' || typeof fetchImpl !== 'function') return false;
+  let probeUrl;
+  try { probeUrl = splitAnthropicBase(baseUrl).baseUrl + '/messages'; } catch { return false; }
+  if (_anthropicProbe.has(probeUrl)) return _anthropicProbe.get(probeUrl);
+  let ok = false;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 3000);
+  t.unref?.();
+  try {
+    const r = await fetchImpl(probeUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: ctrl.signal });
+    ok = r.status === 401 || r.status === 403;
+  } catch { ok = false; } finally { clearTimeout(t); }
+  _anthropicProbe.set(probeUrl, ok);
+  return ok;
+}
 
 /** Bez hlavičky s klíčem (tu dává OmniRoute z připojení). */
 function extraHeaders(prov) {
@@ -498,7 +522,7 @@ class OmniRoute {
     let data = null;
     try { data = JSON.parse(text); } catch {}
     if (!r.ok) {
-      const det = (data?.error?.details || []).map((d) => `${d.field}: ${d.message}`).join('; ');
+      const det = (Array.isArray(data?.error?.details) ? data.error.details : []).map((d) => `${d.field}: ${d.message}`).join('; ');
       throw new Error(`OmniRoute ${method} ${p}: HTTP ${r.status} ${(data?.error?.message || text).slice(0, 200)}${det ? ' (' + det + ')' : ''}`);
     }
     return data;
@@ -573,8 +597,29 @@ class OmniRoute {
       let url;
       try { url = chatUrlOf(prov.p, prov.key); } catch { continue; }
       if (!url) continue;
-      const { baseUrl, chatPath } = splitChatUrl(url);
-      want.set(id, { prov, ref: PREFIX + id, node: { type: 'openai-compatible', name: `czek-ai · ${prov.p.name || id}`, prefix: PREFIX + id, apiType: 'chat', baseUrl, chatPath, customHeaders: extraHeaders(prov) } });
+      const hasClaude = models.some((m) => m.usable && m.provider === id && /claude/i.test(String(m.id || '')));
+      const useAnthropic = prov.p.protocol === 'anthropic'
+        || (prov.p.custom && hasClaude && await supportsAnthropicMessages(prov.p.baseUrl || url));
+      if (useAnthropic) {
+        const { baseUrl, chatPath } = splitAnthropicBase(prov.p.baseUrl || url);
+        const fallback = splitChatUrl(url);
+        // OmniRoute Zod schema nepřijímá apiType: 'messages' (povoluje jen chat|responses|embeddings|audio-*|images-generations) →
+        // u anthropic-compatible vynechat apiType. Zároveň držíme fallback na openai-compatible, aby provider nikdy nezmizel.
+        want.set(id, {
+          prov, ref: PREFIX + id,
+          node: { type: 'anthropic-compatible', name: `czek-ai · ${prov.p.name || id}`, prefix: PREFIX + id, baseUrl, chatPath, customHeaders: extraHeaders(prov) },
+          fallbackNode: { type: 'openai-compatible', name: `czek-ai · ${prov.p.name || id}`, prefix: PREFIX + id, apiType: 'chat', baseUrl: fallback.baseUrl, chatPath: fallback.chatPath, customHeaders: extraHeaders(prov) },
+        });
+      } else {
+        const { baseUrl, chatPath } = splitChatUrl(url);
+        want.set(id, { prov, ref: PREFIX + id, node: { type: 'openai-compatible', name: `czek-ai · ${prov.p.name || id}`, prefix: PREFIX + id, apiType: 'chat', baseUrl, chatPath, customHeaders: extraHeaders(prov) } });
+      }
+    }
+    // Ochrana proti dočasnému výpadku sítě / probuzení notebooku ze spánku:
+    // když bylo dřív živých ≥ 3 poskytovatelů a teď se náhle načetl ≤ 1, nemažeme zdravá combo.
+    if (process.env.ZDARMA_SYNC_OFFLINE_GUARD !== '0' && (this.lastSync?.providers || 0) >= 3 && want.size <= 1) {
+      this.log(`OmniRoute: náhlý pokles poskytovatelů ${this.lastSync.providers}→${want.size} (síť nedostupná / probuzení) → stávající combo zachována`);
+      return this.lastSync;
     }
     const prefixes = new Set([...want.values()].filter((w) => w.node).map((w) => w.ref));
 
@@ -582,6 +627,7 @@ class OmniRoute {
     const conns = (await this.api('GET', '/api/providers')).connections || [];
     this.loadHashes();
     this.nodeToProvider.clear();
+    this.customProviders = new Set([...want.values()].filter((w) => w.prov.p.custom).map((w) => w.prov.p.id));
     for (const n of nodes) {
       if (!String(n.prefix || '').startsWith(PREFIX)) continue;
       if (!prefixes.has(n.prefix)) await this.api('DELETE', `/api/provider-nodes/${encodeURIComponent(n.id)}`).catch((e) => this.log(e.message));
@@ -611,10 +657,27 @@ class OmniRoute {
       }
       const prefix = w.ref;
       let node = nodes.find((n) => n.prefix === prefix);
-      const same = node && node.baseUrl === w.node.baseUrl && (node.chatPath || '') === (w.node.chatPath || '')
+      const nodeType = node?.type || 'openai-compatible';
+      const typeChanged = node && nodeType !== w.node.type;
+      if (typeChanged) {
+        // OmniRoute určuje protokol podle prefixu ID uzlu (anthropic-compatible-* vs openai-compatible-*):
+        // při změně typu se starý uzel smaže a založí nový.
+        await this.api('DELETE', `/api/provider-nodes/${encodeURIComponent(node.id)}`).catch((e) => this.log(e.message));
+        this.log(`OmniRoute: přepínám ${w.prov.p.id} na ${w.node.type} (prompt caching)`);
+        node = null;
+      }
+      const same = node && nodeType === w.node.type && node.baseUrl === w.node.baseUrl && (node.chatPath || '') === (w.node.chatPath || '')
         && JSON.stringify(node.customHeaders || null) === JSON.stringify(w.node.customHeaders);
       if (node && !same) node = (await this.api('PUT', `/api/provider-nodes/${encodeURIComponent(node.id)}`, w.node)).node || node;
-      if (!node) node = (await this.api('POST', '/api/provider-nodes', w.node)).node;
+      if (!node) {
+        try {
+          node = (await this.api('POST', '/api/provider-nodes', w.node)).node;
+        } catch (e) {
+          if (!w.fallbackNode) throw e;
+          this.log(`OmniRoute: ${w.prov.p.id} jako ${w.node.type} selhal (${e.message}) → vracím openai-compatible`);
+          node = (await this.api('POST', '/api/provider-nodes', w.fallbackNode)).node;
+        }
+      }
       this.nodeToProvider.set(node.id, w.prov.p.id);
       let conn = conns.find((c) => c.provider === node.id);
       if (!conn) conn = (await this.api('POST', '/api/providers', { provider: node.id, apiKey: key, name: 'zdarma', proxyEnabled: false })).connection;
@@ -697,13 +760,22 @@ class OmniRoute {
       });
     };
 
+    const allTierDefs = tiers.tierDefs(settings);
     for (const tid of defs) {
+      const tDef = allTierDefs.find((d) => d.id === tid);
+      const manualKeys = new Set(Array.isArray(tDef?.models) ? tDef.models : []);
       const order = tid === 'auto' ? registry.autoOrder(models) : tiers.order(tid, models, settings, registry);
       const picked = [];
       const seenRef = new Set();
       for (const m of order) {
         const w = want.get(m.provider);
         if (!w || m.tools === false) continue;
+        // Vlastní (často placené) API providery (např. Venus) nedávat do free tier combo (zdarma-*),
+        // pokud je tam uživatel ručně nepřidal – jinak by se tiše pálil placený kredit a probovala se jejich kvóta.
+        if (w.prov.p.custom && !manualKeys.has(`${m.provider}/${m.id}`) && !manualKeys.has(m.key)) continue;
+        // OpenCode Zen free modely přes OmniRoute vždy odmítají („Free models work in OpenCode“, 0/28 v živém logu),
+        // zatímco přímo v OpenCode (zen-tiers.mjs) fungují na 100 % → do OmniRoute combo patří jen případné placené modely.
+        if (m.provider === 'opencode' && /(-free|^big-pickle)$/i.test(String(m.id))) continue;
         const ref = `${w.ref}/${m.id}`;
         if (w.native && !catalogSupportsNative(nativeLive, w.ref, ref)) continue;
         if (seenRef.has(ref)) continue;
@@ -714,7 +786,6 @@ class OmniRoute {
       if (!base.length) continue;
       const name = comboName(tid);
       this.combos.set(tid, name);
-      const tDef = tiers.tierDefs(settings).find((d) => d.id === tid);
       const displayName = tDef ? `Tier · ${tDef.name} (${base.length} modelů)` : `Auto (${base.length} modelů)`;
       upsertCombo(name, base, {
         strategy: 'priority',
@@ -750,6 +821,7 @@ class OmniRoute {
       for (const m of u.usable) {
         const w = want.get(m.provider);
         if (!w || m.tools === false) continue;
+        if (m.provider === 'opencode' && /(-free|^big-pickle)$/i.test(String(m.id))) continue;
         const ref = availableRef(w, m);
         if (!ref || seenRef.has(ref)) continue;
         seenRef.add(ref);
@@ -935,6 +1007,11 @@ class OmniRoute {
         continue;
       }
       const recent = now - t <= (st === 402 ? CREDIT_WINDOW_MS : DEAD_WINDOW_MS);
+      const errTxt = String(r.error || r.error_summary || '');
+      // 403 „token quota is not enough“ (NewAPI/Venus): jen jeden velký dotaz se nevešel do zbývajícího zůstatku
+      // (např. zbývá $0.65, Opus chtěl $1.38) – nezabíjet celého poskytovatele na 6 h (levnější modely pořád fungují).
+      const partialBalance = st === 403 && /token quota is not enough|token remain quota/i.test(errTxt);
+      if (partialBalance) continue; // neschovávat ani model ani poskytovatele (menší dotaz / cache / dobití projde)
       if ([401, 402, 403].includes(st)) { if (recent && !(t < (this.keyChangedAt?.get(prov) || 0))) deadProviders.add(prov); }
       else if (st === 404 || (st === 400 && r.routeGone === true)) {
         if (recent) deadModels.add(this.matchKey(key));
@@ -1002,6 +1079,9 @@ class OmniRoute {
       const key = `${prov}/${r.model}`;
       const s = per.get(key) || { n: 0, bad: 0, n429: 0, okMs: [] };
       const status = Number(r.status) || 0;
+      // stav 0 do 30 s = rozpracovaný / zdvojený záznam OmniRoute („No HTTP response observed“),
+      // nesmí sám o sobě srazit zdravý model v pořadí ani započítat selhání
+      if (status === 0 && (Number(r.duration) || 0) < 30000) continue;
       // 499 do 30 s = dotaz zrušil klient: prohraný závod modelů (src/race.js) nebo uživatel zastavil – model za to
       // nemůže. Visení (499 po ≥ 30 s, limit OmniRoute) se počítá dál.
       if (status === 499 && (Number(r.duration) || 0) < 30000) continue;
@@ -1222,13 +1302,14 @@ class OmniRoute {
    * Pořadí výběru: spolehlivý a nový model → spolehlivý → nespolehlivý a nový model → ostatní.
    * Vrací řetězce modelů pro OmniRoute (jako v combo); [] = nezávodit.
    */
-  raceCandidates(comboName, n, racers = n, inputTokens = 0) {
+  raceCandidates(comboName, n, racers = n, inputTokens = 0, skill = null) {
     const base = this.baseLists.get(comboName) || this.baseLists.get(this.comboIdName?.get(comboName));
     if (!base || !base.length || !(n >= 2)) return [];
     // model v pauze OmniRoute by OmniRoute odmítl hned (429 model_cooldown) – ani jako náhradník (syncCooldowns)
     // směrovače nástrojů (…/toolcall) z uložených combo a seznamů z minula: k práci agenta nejsou (~128 tokenů výstupu, živý test 10. 12.)
-    const arranged = this.arrange(base).filter((x) => !this.isPaused(x) && !/\/toolcall(:free)?$/i.test(String(x.id))
-      && (!inputTokens || !x.context || x.context >= inputTokens + 1024));
+    // obor rozdělané práce (src/modelSkills.js) → nejvhodnější modely tieru dopředu ještě před výběrem čela RACE_TOP
+    const arranged = require('./modelSkills').order(this.arrange(base).filter((x) => !this.isPaused(x) && !/\/toolcall(:free)?$/i.test(String(x.id))
+      && (!inputTokens || !x.context || x.context >= inputTokens + 1024)), skill);
     const bad = (x) => (this.flaky || new Set()).has(`${x.provider}/${x.id}`) || (this.crowd || new Set()).has(`${x.provider}/${x.id}`) || (this.limited || new Set()).has(`${x.provider}/${x.id}`) || this.isSlow(x);
     // stejný model u různých poskytovatelů: „nvidia/nemotron-3-ultra-550b-a55b:free“ = „nemotron-3-ultra-550b-a55b“
     const fam = (x) => String(x.id).toLowerCase().split('/').pop().replace(/:[a-z-]+$/, '');
@@ -1325,9 +1406,10 @@ class OmniRoute {
     // odkud přijít (okno 2 h). Proto i ty, jejichž poslední 429 je starší než LIMIT_REPROBE_MS (hodinové limity se
     // obnovují dřív), nejvýš LIMIT_PROBE_MAX na kolo.
     let limitRetry = 0;
+    const isCustomProv = (p) => !!(this.customProviders && this.customProviders.has(p));
     for (const name of combos) {
       for (const x of this.baseLists.get(name) || []) {
-        if (limitRetry >= LIMIT_PROBE_MAX || refs.has(x.ref) || this.isPaused(x) || sharedFull(x)) continue;
+        if (x.provider === 'opencode' || isCustomProv(x.provider) || limitRetry >= LIMIT_PROBE_MAX || refs.has(x.ref) || this.isPaused(x) || sharedFull(x)) continue;
         const mk = this.matchKey(`${x.provider}/${x.id}`);
         const at = this.limitedAt?.get(mk);
         if (!this.limited?.has(mk) || !at || nowGate - at < LIMIT_REPROBE_MS) continue;
@@ -1337,7 +1419,7 @@ class OmniRoute {
     for (const name of combos) {
       const base = this.baseLists.get(name);
       if (!base?.length) continue;
-      for (const x of this.arrange(base).filter((y) => !this.isPaused(y)).slice(0, k)) {
+      for (const x of this.arrange(base).filter((y) => y.provider !== 'opencode' && !isCustomProv(y.provider) && !this.isPaused(y)).slice(0, k)) {
         if (refs.has(x.ref) || sharedFull(x)) continue;
         const kk = `${x.provider}/${x.id}`;
         if (freshMs > 0) {
@@ -1372,6 +1454,13 @@ class OmniRoute {
     }), concurrency).catch(() => {});
     const bad = Object.entries(results).filter(([, s]) => s !== 200);
     const spanMs = Date.now() - t0;
+    const timeouts = bad.filter(([, s]) => s === 0).length;
+    // Ochrana proti výpadku sítě / probuzení ze spánku: když selžou úplně všechny dotazy a ≥ 80 % jsou timeouty,
+    // nejde o výpadek 17 poskytovatelů najednou, ale o odpojenou síť → žádné pauzy modelů ani eskalace.
+    if (process.env.ZDARMA_PROBE_OFFLINE_GUARD !== '0' && refs.size >= 4 && bad.length === refs.size && timeouts / refs.size >= 0.8) {
+      this.log(`kontrola zdraví: všech ${refs.size} dotazů vypršelo za ${spanMs} ms (${timeouts}× timeout – síť nedostupná / probuzení) → pauzy modelů nenastavovány`);
+      return { checked: refs.size, ok: 0, bad: bad.length, spanMs, local: 0, offline: true };
+    }
     // Selhání, která OmniRoute nezapisuje do cooldownů (timeout, většina 429): bez lokalní pauzy je syncCooldowns()
     // nevidí a mrtvý model se vrátí do čela combo i do závodu. Timeout dostává jen krátkou pauzu – slowPass
     // rozhodne, jest model jen pomalý (→ konec combo) nebo skutečně mrtvý (→ dlouhá pauza).
@@ -1541,7 +1630,7 @@ class OmniRoute {
    */
   async probeModel(ref, key, ms) {
     const first = await this.probeOnce(ref, key, ms);
-    if (first.status !== 400) return first;
+    if (first.status !== 400 || /not available in the active live catalog|model[_ ]not[_ ]found|does not exist|no such model/i.test(first.body || '')) return first;
     const second = await this.probeOnce(ref, key, ms, { maxTokens: 64, content: 'OK' });
     return { ...second, firstStatus: first.status, firstBody: first.body };
   }
@@ -1662,7 +1751,7 @@ class OmniRoute {
         this.pausedSince.set(key, since);
         if (rem > PAUSE_LOG_MS) this.log(`OmniRoute: ${key} v pauze ${Math.round(rem / 3600000)} h (${it.reason || '?'}, do ${new Date(now + rem).toISOString()}) – czek-ai ho do závodu nedá, znovu zkusí za ${Math.round(this.reprobeMs / 60000)} min`);
       }
-      if (now - since >= this.reprobeMs) { reprobe.set(key, { provider: it.provider, model: it.model }); continue; }
+      if (prov !== 'opencode' && now - since >= this.reprobeMs) { reprobe.set(key, { provider: it.provider, model: it.model }); continue; }
       const until = now + rem;
       const prev = next.get(key);
       if (prev && prev.until >= until) continue;

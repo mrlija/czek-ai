@@ -13,6 +13,13 @@ const path = require('path');
 const { spawn } = require('child_process');
 const cdp = require('./app-cdp');
 
+const { draftFrames } = require('../src/designMain');
+const partial = draftFrames([{ as: 'desktop' }, {}, { as: 'mobile' }], [null, { id: 21 }, { id: 0 }]);
+assert.equal(partial.length, 2);
+assert.equal(partial[0].board, 'desktop');
+assert.match(partial[0].error, /frame ID/);
+assert.deepStrictEqual(partial[1], { board: 'mobile', id: 0 });
+
 const OC_PORT = Number(process.env.DESIGN_OC_PORT) || 4461;
 const CDP = Number(process.env.DESIGN_CDP_PORT) || 9367;
 const root = path.join(__dirname, '..');
@@ -49,6 +56,30 @@ const evAt = (part, expr) => Promise.race([cdp.evaluate(CDP, part, expr), wait(1
     console.log('tlačítko Plátno:', JSON.stringify(btn));
     assert.ok(btn?.shown, 'tlačítko Plátno v okně OpenCode');
     const api = async (action, body) => { const t = Date.now(); const r = await (await fetch(`${info.api}/${action}`, { method: 'POST', body: JSON.stringify({ dir: proj, ...body }) })).json(); console.log(`  ${action} ${Date.now() - t} ms: ${String(r.text || r.error).replace(/\s+/g, ' ').slice(0, 220)}`); return r; };
+
+    const mockBoard = width => ({ height: 420, background: '#F6F2E9', layers: [
+      { name: 'Colour band', x: 16, y: 120, width: width - 32, height: 240, color: '#113F46' },
+      { name: 'Heading', x: 16, y: 32, width: width - 32, height: 54, color: '#113F46', text: 'Northbank Book Exchange', size: 32 },
+    ] });
+    const draft = await api('draft', { name: 'Northbank', layout: { desktop: mockBoard(1440), mobile: mockBoard(390) } });
+    assert.ok(!draft.error, draft.error);
+    assert.match(draft.text, /Draft saved to design\/Northbank-/);
+    assert.deepEqual(draft.previews.map(p => p.board), ['desktop', 'mobile']);
+    for (const preview of draft.previews) {
+      const png = fs.readFileSync(path.join(proj, preview.file));
+      assert.ok(png.length > 1000 && png.toString('hex', 0, 8) === '89504e470d0a1a0a');
+    }
+    const draftStatus = await api('inspect', { depth: 4 });
+    assert.match(draftStatus.text, /Desktop 1440/);
+    assert.match(draftStatus.text, /Phone 390/);
+    assert.match(draftStatus.text, /Northbank Book Exchange/);
+    const frameIds = JSON.parse(draftStatus.text).pages.flatMap(page =>
+      page.children.filter(layer => ['Desktop 1440', 'Phone 390'].includes(layer.name)).map(layer => layer.id));
+    assert.equal(frameIds.length, 2);
+    for (const id of frameIds) {
+      const shot = await api('screenshot', { ids: [id] });
+      assert.ok(shot.png && fs.statSync(shot.png).size > 1000, shot.error || 'draft screenshot');
+    }
 
     const n = await api('new', { template: 'landing-page' });
     assert.ok(!n.error, n.error);
@@ -92,6 +123,10 @@ const evAt = (part, expr) => Promise.race([cdp.evaluate(CDP, part, expr), wait(1
       console.log('ladění:', fr ? JSON.stringify(d.result?.value || d).slice(0, 1800) : 'rám není cíl CDP');
     }
     assert.notStrictEqual(after, mtime, 'Ctrl+S v editoru uložil do projektu');
+    await cdp.click(CDP, OC, '[data-czek-fc] .fc-x');
+    assert.strictEqual(await evAt(OC, `document.documentElement.classList.contains('czek-fc-open')`), false);
+    await cdp.click(CDP, OC, '[data-czek-fc-btn]');
+    assert.strictEqual(await evAt(OC, `document.documentElement.classList.contains('czek-fc-open')`), true);
     const errs = readLog().split('\n').filter((l) => /renderer gone|renderer skončil|nezachycen|uncaught|unhandled|preload-error|TypeError|ReferenceError/i.test(l));
     console.log('chyby v logu:', errs.length); for (const e of errs.slice(0, 8)) console.log('  ', e.slice(0, 300));
     assert.deepStrictEqual(errs, [], 'žádné chyby v logu');

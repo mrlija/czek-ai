@@ -15,7 +15,8 @@ const FALLBACK_SEND = ['button[type="submit"]', 'form button'];
 const FALLBACK_MSG = ['[data-role="answer"]', '.message--assistant', '.assistant-message', '[class*="msg"][class*="ai"]'];
 const FALLBACK_STOP = ['[data-role="stop"]', 'button[aria-label*="stop" i]', 'button[title*="stop" i]'];
 const FALLBACK_CAPTCHA = ['iframe[src*="recaptcha"]', 'iframe[src*="hcaptcha"]', '.g-recaptcha', '.h-captcha', '.cf-turnstile', '#challenge-form', '.cf-browser-verification'];
-const LIMIT_RE_SRC = '(denn[ií]\\s+limit|daily\\s+limit|limit\\s+dosa\\w+|p\\vřekro\\w+\\s+limit|rate\\s+limit|zkus\\s+to\\s+z[ií]tra)';
+// The Czech completion status must occupy its own line, not appear in chat prose.
+const LIMIT_RE_SRC = '(denn[ií]\\s+limit|daily\\s+limit|limit\\s+dosa\\w+|(?<![^\\n])[ \\t]*překročen[ \\t]+limit[.!]?(?=[ \\t]*(?:\\r?\\n|$))|rate\\s+limit|zkus\\s+to\\s+z[ií]tra)';
 // Fáze 6 (kolo 19): self-heal výběr vstupu. Weby mají před chatovým polem i jiná pole (skrytý read-only,
 // zakázaný, hledací) – první match v DOM pak není prompt pole. Kořeny popisků chatu pro hodnocení kandidátů.
 const INPUT_LABEL_STEMS = '(zpráv|message|msg|prompt|otáz|question|napi[sš])';
@@ -69,13 +70,21 @@ function fitPrompt(prompt, limit) {
   if (L <= 0 || p.length <= L) return { text: p, truncated: false, from: p.length, to: p.length };
   const marker = '\n\n[… czek-ai shortened the prompt from ' + p.length + ' characters to fit the service length limit …]\n\n';
   const body = L - marker.length;
-  if (body < 40) return { text: p.slice(0, L), truncated: true, from: p.length, to: L }; // limit je příliš těsný na poznámku → holý řez
+  // Limit je v jednotkách UTF-16. Řez uvnitř páru posuň do vynechané části.
+  const splitsPair = (i) => p.codePointAt(i - 1) > 0xffff;
+  if (body < 40) {
+    const to = splitsPair(L) ? L - 1 : L;
+    return { text: p.slice(0, to), truncated: true, from: p.length, to };
+  }
   let head = Math.floor(body * 0.6);
   const nlH = p.lastIndexOf('\n', head);
   if (nlH > 0 && nlH >= head - 300) head = nlH; // řez na hraně řádku (celé řádky)
   let tailStart = p.length - (body - head);
   const nlT = p.indexOf('\n', tailStart);
-  if (nlT !== -1 && nlT <= tailStart + 300) tailStart = nlT + 1; // tail začíná na celém řádku
+  // Koncové prázdné řádky nesmí vytlačit poslední otázku.
+  if (nlT !== -1 && nlT <= tailStart + 300 && p.slice(nlT + 1).trim()) tailStart = nlT + 1;
+  if (splitsPair(head)) head--;
+  if (splitsPair(tailStart)) tailStart++;
   const text = p.slice(0, head) + marker + p.slice(tailStart);
   return { text, truncated: true, from: p.length, to: text.length };
 }
@@ -121,6 +130,8 @@ function parseStream(raw, parseEvent) {
   return plain.join('\n');
 }
 
+const DOM_BASELINE_MS = 250;
+let baselineSeq = 0;
 class Page {
   constructor(wc, log) {
     this.wc = wc; this.log = log || (() => {});
@@ -504,21 +515,66 @@ class Page {
     await this.cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     return { sel: 'enter', fallback: true };
   }
+  async baselineJs(script) {
+    // A renderer that does not respond must not block sending or finishing a turn.
+    let deadline;
+    try {
+      return await Promise.race([
+        this.js(script, 1),
+        new Promise((resolve) => { deadline = setTimeout(() => resolve(false), DOM_BASELINE_MS); }),
+      ]);
+    } finally { clearTimeout(deadline); }
+  }
+  async captureDomBaseline(adapter) {
+    const key = this.domBaselineKey = '__czekDomBaseline_' + (++baselineSeq);
+    const msgSels = JSON.stringify([...(adapter.messageSelectors || []), ...FALLBACK_MSG]);
+    // The snapshot is specific to this ask/document and never sends prior texts to Node.
+    const expires = Date.now() + DOM_BASELINE_MS;
+    try {
+      this.domBaselineReady = true === await this.baselineJs(`(function(){
+        var key=${JSON.stringify(key)}, sels=${msgSels}, nodes=new WeakMap(), doc=document;
+        if (Date.now()>=${expires} || Object.prototype.hasOwnProperty.call(window,key)) return false;
+        for (var i=0;i<sels.length;i++){
+          var els=document.querySelectorAll(sels[i]);
+          for (var j=0;j<els.length;j++) nodes.set(els[j],String(els[j].innerText||'').trim());
+        }
+        // A queued renderer evaluation must not recreate state after the caller times out.
+        if (Date.now()>=${expires}) return false;
+        Object.defineProperty(window,key,{configurable:true,value:{key:key,isFresh:function(currentDoc,node,text){
+          return currentDoc===doc && (!node || nodes.get(node)!==text);
+        }}});
+        return true;
+      })()`);
+    } catch { this.domBaselineReady = false; } // stream capture can still succeed
+  }
+  async clearDomBaseline() {
+    const key = this.domBaselineKey;
+    if (!key) return;
+    this.domBaselineKey = null;
+    try {
+      await this.baselineJs(`(function(){
+        var key=${JSON.stringify(key)};
+        if (window[key] && window[key].key===key) delete window[key];
+      })()`);
+    } catch { /* document may already be gone */ }
+  }
   async domState(adapter, prompt) {
     const msgSels = JSON.stringify([...(adapter.messageSelectors || []), ...FALLBACK_MSG]);
+    const baselineKey = JSON.stringify(this.domBaselineKey || null);
     const stopSels = JSON.stringify([...(adapter.stopSelectors || []), ...FALLBACK_STOP]);
     const limitSrc = adapter.limitPattern ? adapter.limitPattern.source : LIMIT_RE_SRC;
     const p = JSON.stringify(String(prompt || '').trim());
     return this.js(`(function(){
       var msgSels=${msgSels}, stopSels=${stopSels};
       var stop=false; for (var i=0;i<stopSels.length;i++){ if (document.querySelector(stopSels[i])) { stop=true; break; } }
-      var text=''; var matched=false;
-      for (var i=0;i<msgSels.length;i++){ var els=document.querySelectorAll(msgSels[i]); if (els.length){ matched=true; text=String(els[els.length-1].innerText||''); break; } }
+      var text=''; var node=null;
+      for (var i=0;i<msgSels.length;i++){ var els=document.querySelectorAll(msgSels[i]); if (els.length){ node=els[els.length-1]; text=String(node.innerText||''); break; } }
       // Kolo 14: poslední zpráva je prázdná placeholder (proud ještě neběží) nebo echo promptu → není odpověď.
-      // Záloza body.innerText jen když žádný výběr zprávy nesedl (zastaralé výběry); jinak by DOM záloha
-      // vrátila text GUI stránky jako „odpověď" (rodina chyby z kola 13, měřeno na /doublesend).
-      if (matched && text.trim()===${p}.trim()) text='';
-      if (!matched) text=String(document.body?document.body.innerText:'').slice(-3000);
+      // Bez rozpoznané zprávy asistenta zůstává výstup prázdný: text rozhraní není odpověď.
+      if (node && text.trim()===${p}.trim()) text='';
+      var baselineKey=${baselineKey}, baseline=baselineKey && window[baselineKey];
+      if (baselineKey && (!${this.domBaselineReady === true} || !baseline || typeof baseline.isFresh!=='function' ||
+          !baseline.isFresh(document,node,text.trim()))) text='';
       var limit=''; var m=new RegExp(${JSON.stringify(limitSrc)},'i').exec(String(document.body?document.body.innerText:'').slice(-2000)); if (m) limit=m[0];
       var pop=false; var boxes=document.querySelectorAll('[role="dialog"],[class*="modal" i],[class*="popup" i],[class*="overlay" i]');
       for (var i=0;i<boxes.length;i++){ if (boxes[i].getClientRects && boxes[i].getClientRects().length>0) { pop=true; break; } }
@@ -539,7 +595,7 @@ async function ask(o) {
   const opts = o.opts || {}; const page = new Page(o.wc, o.log);
   const t0 = Date.now();
   let truncInfo = null; // kolo 17: info o automatickém zkrácení promptu (do výsledku a logu)
-  const done = (status, extra = {}) => {
+  const done = async (status, extra = {}) => {
     // Režie (fáze 6, kolo 12): insertedMs = předání → vložení promptu do pole; streamEndMs = kdy service
     // dokončila proud (Network.loadingFinished); streamLagMs = production výsledku po konci proudu (cíl ≤ 1 s).
     const now = Date.now();
@@ -547,7 +603,7 @@ async function ask(o) {
       timing: { insertedMs: extra.insertedMs == null ? null : extra.insertedMs, streamEndMs: extra.streamEndMs == null ? null : extra.streamEndMs, streamLagMs: extra.streamEndMs == null ? null : now - extra.streamEndMs },
       ...(truncInfo ? { truncated: truncInfo } : {}) };
     states.set(adapter.id || '?', { status, at: Date.now(), ms: r.ms, mode: r.mode, detail: r.detail });
-    page.dispose();
+    try { await page.clearDomBaseline(); } finally { page.dispose(); }
     return r;
   };
 
@@ -604,6 +660,7 @@ async function ask(o) {
     if (!ins) return done('stale-selectors', { detail: 'prompt se do pole („' + (adapter.inputSelectors || []).join(', ') + '" + záloha) nevložil celých – výběr/změna vzhledu?' });
     const insertedMs = Date.now() - t0; // režie: předání → vložení promptu do pole (cíl ≤ 2 s)
 
+    await page.captureDomBaseline(adapter); // only before the initial send, never a popup retry
     const sent = await page.send(adapter);
     const stale = ins.fallback || sent.fallback;
     const tSend = Date.now(); // kolo 13: od odeslání měříme, kdy web blokoval (žádný POST) – popup retry

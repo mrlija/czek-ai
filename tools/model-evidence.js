@@ -25,6 +25,14 @@ function resultDirs() {
   return out;
 }
 
+function artifactSource(repo, absolute, pathImpl = path) {
+  const rel = pathImpl.relative(repo, absolute);
+  const parts = rel.split(pathImpl.sep);
+  if (pathImpl.isAbsolute(rel) || parts.length < 3 || parts[0] !== 'docs' || parts[1] !== 'research'
+      || !parts.at(-1).endsWith('.json')) return rel;
+  return parts.join('/');
+}
+
 function ingest(dirs) {
   const old = E.load(FILE);
   const records = [];
@@ -41,7 +49,7 @@ function ingest(dirs) {
   for (const d of dirs) {
     for (const f of fs.readdirSync(d).filter((x) => x.endsWith('.json'))) {
       let r; try { r = JSON.parse(fs.readFileSync(path.join(d, f), 'utf8')); } catch { continue; }
-      const rel = path.relative(repo, path.join(d, f));
+      const rel = artifactSource(repo, path.join(d, f));
       const got = E.recordsFrom(r, rel);
       if (got.length) files++;
       records.push(...got);
@@ -49,17 +57,28 @@ function ingest(dirs) {
   }
   const models = E.summarize(records);
   fs.writeFileSync(FILE, JSON.stringify({ updated: new Date().toISOString(), maxAgeDays: E.MAX_AGE_DAYS, minRate: E.MIN_RATE, models }, null, 1) + '\n');
+  publish(models);
   console.log(`model-evidence: ${files} souborů s výsledky, ${Object.keys(models).length} modelů → ${path.relative(repo, FILE)}`);
 }
 
+function publish(models = E.load(FILE)) {
+  const target = path.join(repo, 'site', 'quality.json');
+  fs.writeFileSync(target, JSON.stringify(E.qualityReport(models), null, 2) + '\n');
+}
+
 function show() {
-  const p = E.proven(E.load(FILE));
+  const p = E.proven(E.load(FILE), Date.now(), E.QUALITY);
   const rows = Object.values(p);
   if (!rows.length) return console.log('Žádný ověřený model (měření starší než ' + E.MAX_AGE_DAYS + ' dní vypršela).');
   for (const r of rows) console.log(`${String(r.rank + 1).padStart(2)}. ${r.key.padEnd(34)} úlohy ${r.fixtures}, úspěch ${r.ok}/${r.runs}, medián ${r.medianS ?? '?'} s, naposledy ${r.lastOk.slice(0, 10)}`);
 }
 
-const [cmd, ...args] = process.argv.slice(2);
-if (cmd === 'ingest') ingest(args.length ? args.map((a) => path.resolve(a)) : resultDirs());
-else if (cmd === 'show') show();
-else { console.error('použití: node tools/model-evidence.js ingest [složka…] | show'); process.exit(2); }
+if (require.main === module) {
+  const [cmd, ...args] = process.argv.slice(2);
+  if (cmd === 'ingest') ingest(args.length ? args.map((a) => path.resolve(a)) : resultDirs());
+  else if (cmd === 'show') show();
+  else if (cmd === 'publish') publish();
+  else { console.error('použití: node tools/model-evidence.js ingest [složka…] | show'); process.exit(2); }
+}
+
+module.exports = { artifactSource };

@@ -24,7 +24,16 @@ const { applyCommands } = require('./commands');
 // 128k (0.15.6: Z.ai GLM 4.5 Flash na 98,7k). Stejně jako vlastní combo zdarma-* (96 000): OpenCode zkracuje
 // od 96 000 − min(výstup, 32 000), tedy dřív, než to člen se 128k odmítne. Guard (přetečení → summarize) zůstává záloha.
 const AUTO_CONTEXT = 96000;
-const AUTO_MARK = '/*czek-auto-context-2*/';
+const AUTO_MARK = '/*czek-auto-context-3*/';
+// Claude 5.5+ přes OmniRoute plugin: dřív měl z-venus/claude-opus-5-6 jen max_output_tokens 8192 a combo 96k
+// kontext (compaction každých ~8 kroků). 32 000 = 4× víc místa než 8192 (stejně jako čisté OpenCode), přitom
+// bezpečné i pro NewAPI/Venus balance pre-check.
+const CLAUDE_55_PLUGIN_OUT = 32000;
+const CLAUDE_55_CTX = 200000;
+// Claude 5.5+ (Opus 5.5/5.6, Sonnet 5.5/5.6, Haiku 5.5+): thinking counts toward max_tokens;
+// Anthropic recommends 128,000 for agentic coding (claude.dev/blog/getting-the-most-out-of-opus-5-6/).
+const CLAUDE_55_PLUS_RE = /claude[-_](?:(?:opus|sonnet|haiku|fable|mythos)[-_])?(?:5[._-](?:[5-9]|\d{2,})|(?:[6-9]|\d{2,})(?:[._-]\d+)?)(?=$|[^0-9])/i;
+const claude55Out = (id) => (CLAUDE_55_PLUS_RE.test(String(id || '')) ? 128000 : null);
 // Výstup: plugin u combo hlásí MINIMUM přes všechny členy (zdarma-unlimited: 60 členů, 35 z HuggingFace s 8192),
 // OpenCode pak posílá max_tokens 8192. Se zapnutým uvažováním (reasoning_effort medium) to nestačí: 14. 11. krok
 // spotřeboval všech 8192 tokenů na uvažování a skončil „length“ bez nástroje. Čisté OpenCode s jedním modelem
@@ -40,10 +49,16 @@ const SMALL_MODEL = 'opencode-omniroute/zdarma-low';
 const DEFAULT_MODEL = 'opencode-omniroute/zdarma-max';
 // Zastropuje kontext modelů auto/* v obou místech, kde plugin vrací katalog (hook provider.models i config shim).
 const AUTO_CLAMP_FN = `function czekClampAuto(models) { ${AUTO_MARK}
+  const c55Re = ${CLAUDE_55_PLUS_RE.toString()};
   for (const [key, m] of Object.entries(models || {})) {
     if (!m || !m.limit) continue;
     const auto = /(^|\\/)auto(\\/|$)/.test(key);
     if ((auto || /(^|\\/)zdarma-/.test(key)) && !(m.limit.output >= ${COMBO_OUTPUT})) m.limit.output = ${COMBO_OUTPUT};
+    if (c55Re.test(key)) {
+      if (!(m.limit.output >= ${CLAUDE_55_PLUGIN_OUT})) m.limit.output = ${CLAUDE_55_PLUGIN_OUT};
+      if (!(m.limit.context >= ${CLAUDE_55_CTX})) m.limit.context = ${CLAUDE_55_CTX};
+      continue;
+    }
     if (!auto) continue;
     if (!(m.limit.context > 0) || m.limit.context > ${AUTO_CONTEXT}) m.limit.context = ${AUTO_CONTEXT};
     if (m.limit.input > ${AUTO_CONTEXT}) m.limit.input = ${AUTO_CONTEXT};
@@ -200,7 +215,7 @@ function modelEntries(models) {
     out[m.key] = {
       name: `${m.providerName || m.provider} · ${m.id}`.slice(0, 140),
       tool_call: true, // bez nativních nástrojů je doplní proxy textovým protokolem
-      limit: { context: ctx, output: m.maxLen || Math.min(8192, Math.max(1024, Math.floor(ctx / 4))) },
+      limit: { context: ctx, output: claude55Out(m.id) || m.maxLen || Math.min(8192, Math.max(1024, Math.floor(ctx / 4))) },
     };
   }
   return out;
@@ -234,7 +249,7 @@ function unitedEntries(models, o = {}) {
     out[u.slug] = {
       name: `${u.title} · ${u.usable.length}× (${u.providers.join(', ')})`.slice(0, 140),
       tool_call: true,
-      limit: { context: u.context, output: 8192 },
+      limit: { context: u.context, output: claude55Out(u.slug) || 8192 },
     };
   }
   return out;
@@ -412,6 +427,30 @@ function homeInGit(home = os.homedir()) {
     if (path.dirname(d) === d) return null;
   }
 }
+// Složka projektu (např. Documents\claude code), která je sama git repo a obsahuje vnořené .git repozitáře:
+// OpenCode pak při KAŽDÉM kroku volá `git add` přes všechny vnořené repozitáře a selhává s exitCode=128
+// (22. 12. 2026: 703× selhání = 3,17 hod. mrtvého času, ~30,7 s na snímek × 2–3 za krok).
+function hasEmbeddedGitRepos(dir, maxDepth = 2) {
+  if (!dir) return false;
+  let root;
+  try { root = path.resolve(dir); if (!fs.existsSync(path.join(root, '.git'))) return false; } catch { return false; }
+  const walk = (cur, depth) => {
+    if (depth > maxDepth) return false;
+    let entries;
+    try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { return false; }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name === '.git' || ent.name === 'node_modules' || ent.name === 'target' || ent.name === 'dist') continue;
+      const sub = path.join(cur, ent.name);
+      try { if (fs.existsSync(path.join(sub, '.git'))) return true; } catch {}
+      if (depth < maxDepth && walk(sub, depth + 1)) return true;
+    }
+    return false;
+  };
+  return walk(root, 1);
+}
+function dirNeedsNoSnapshot(dir, home = os.homedir()) {
+  return !!(homeInGit(home) || hasEmbeddedGitRepos(dir));
+}
 // Pokyny pro agenta, které OpenCode přidá do systémového promptu (konfigurace "instructions").
 // Každý bod je z živého záznamu 8. 11.: `npm run tauri dev` v popředí 2× po 124 s utnuté a procesy
 // visely dál; edit „Could not find oldString“; agent v nadřazené složce s 8 projekty; smyčky.
@@ -464,26 +503,25 @@ const LOOK_TIP = IS_WIN
 const AGENT_TIPS = `# Working rules (added by Zdarma)
 ${SHELL_TIP}
 ${KILL_TIP}
-- Never run long-running commands in the foreground (dev servers, \`npm run dev\`, \`tauri dev\`, \`vite\`, watchers, the app itself). The tool stops after 2 minutes and the process keeps running. Start them in the background exactly like this, with the parentheses and the log file: \`(npm run tauri dev > dev.log 2>&1 &)\`. Without the parentheses, or with output not going to a file, the tool still waits and gets killed. Wait and read the log in a separate command (\`sleep 15; tail -20 dev.log\`).
-- Long builds that do finish (\`cargo build --release\`, \`npx tauri build\`, first \`npm install\`) take 3–15 minutes. The bash tool stops after 2 minutes unless you pass its \`timeout\` parameter, so set it (e.g. \`600000\` = 10 min). If it may take longer, run it in the background with a log (\`(npx tauri build > build.log 2>&1 &)\`) and check it with \`sleep 60; tail -20 build.log\` – never sleep longer than 60 s in one command, because the whole command must finish within the tool's 2-minute limit.
-- Keep command output short: pipe builds and installs through \`2>&1 | tail -40\` (or \`grep -i error\`). Every line you print stays in the conversation and pushes out what you already know.
-- Fix compile/test errors in batches, not one at a time: get the full error list once, fix every error you can see (several edit calls in the same response), then re-run the check. One-line edit, re-check, one-line edit, re-check is the slowest way to work.
-- Read a file before editing it and copy oldString exactly from what you read. If an edit fails, read the file again instead of guessing.
-- Work inside the project folder. If the working directory contains several projects, cd into the one the user means.
-- Do not guess documentation URLs (each wrong guess is a 404 and a wasted step). The exact docs for the installed versions are already in the project: \`node_modules/<package>/\` (README, \`*.d.ts\` types, JSON schemas). Tauri config: \`node_modules/@tauri-apps/cli/config.schema.json\` and \`src-tauri/gen/schemas/\`; Rust crates: \`~/.cargo/registry/src/*/<crate>-<version>/\`. Search them with grep. Fetch a URL only if the user gave it or a file links to it.
-- When the same error comes back twice, stop and find the cause in the actual error output before changing more code. Do not delete user files or reinstall everything to get past an error.
-- After changing code, build or run the tests and check the result before saying it works.
-- For an app with a window, "it built and the process started" is not "it works". A blank or black window means a JavaScript error at startup. Read it without relaunching the app: after \`npm run build\`, run \`node <app-debugging skill folder>/scripts/cdp-console.cjs --dist ./dist\` (load the app-debugging skill for the path). It opens the built frontend in a headless browser and prints the exception. Fix that error first, then check again until the page has content.
-- Dependencies: add with the package manager (\`cargo add <crate>\`, \`npm install <pkg>\`), never write versions from memory. Unsure of a crate's API? Read its source in \`~/.cargo/registry/src/*/<crate>-<version>/\`.
+- Slow, finite commands (builds, installs, and tests): the bash tool stops a command after 2 minutes by default, but \`cargo build --release\`, \`npx tauri build\` or the first \`npm install\` take 3–15 minutes. Pass the bash \`timeout\` parameter in milliseconds (e.g. \`600000\` = 10 min). Wait for the exit status before reporting success.
+- For verbose builds or tests, redirect output to a local log with \`> build.log 2>&1\` so the shell still returns the command's status. Inspect the log with \`tail -40 build.log\` in a separate command; every line you print stays in the conversation. Never sleep longer than 60 s in one command.
+- Fix compile/test errors in batches, not one at a time: get the full error list once, fix every error you see (several edit calls in one response), then re-run the check.
+- Copy oldString exactly from what you read; fix all errors of one region in one edit. If an edit fails, read the file again instead of guessing.
+- Work inside the project folder; with several projects in the working directory, cd into the one the user means.
+- Don't guess documentation URLs (each wrong guess is a 404 and a wasted step). Exact docs for installed versions are in the project: \`node_modules/<package>/\` (README, \`*.d.ts\` types, JSON schemas), Tauri config \`node_modules/@tauri-apps/cli/config.schema.json\` and \`src-tauri/gen/schemas/\`, Rust crates \`~/.cargo/registry/src/*/<crate>-<version>/\`. Search them with grep; fetch a URL only if the user gave it or a file links to it. Unsure of an API? Read its source there.
+- Never delete user files or reinstall everything to get past an error.
+- For an app with a window, "it built and the process started" is not "it works". A blank or black window means a JavaScript error at startup. Read it without relaunching: after \`npm run build\`, run \`node <app-debugging skill folder>/scripts/cdp-console.cjs --dist ./dist\` (load the app-debugging skill for the path) — it prints the exception. Fix that error first, then check again until the page has content.
+- Dependencies: add with the package manager (\`cargo add <crate>\`, \`npm install <pkg>\`), never write versions from memory.
 - Frameworks: use the official scaffolder with its no-prompt flags (\`npm create tauri-app@latest app -- --template vanilla --manager npm --yes\`, \`cargo tauri init --ci\`; a prompt would hang the shell) and keep its layout (\`src-tauri/\`). Do not hand-write \`tauri.conf.json\` or icons, and do not create copies in other folders.
 - Keep reasoning short. Write a large file in several smaller write/edit calls, not one (output-token limit per reply).
-- While iterating, build in debug (\`cargo build\`, \`npm run dev\`); a release build (\`cargo build --release\`, \`tauri build\`) only once at the end, e.g. for the copy to the Desktop. A Tauri release build alone takes minutes.
-- To start an app or dev server just run it (\`cargo run\`, \`npm run dev\`, \`./app.exe\` on Windows / \`open -a App.app\` on macOS): czek-guard starts it in the background, returns its first output and keeps it running. Never add \`&\`, \`sleep\` or \`timeout\` around it and never run it again only to see output; read the log file the note names.
+- Iterate in debug (\`cargo build\`, \`npm run dev\`); release builds only once at the end, e.g. for the Desktop copy — a Tauri release build alone takes minutes.
+- For a recognized app or dev-server launch when czek-guard background handling is enabled, run the direct command (npm run dev, cargo run) and let the guard start it in the background. Do not wrap that launch in shell backgrounding, sleep, or timeout. If the guard returns a log path, read the log instead of relaunching. Without guard handling, do not assume the command will detach; use the project's supported background launcher or leave it stopped and explain what is needed.
 ${LOOK_TIP}
-- Images the user sends reach you as text: the image is saved in the project (\`.czek/obrazky/…\`, path given) and a vision model describes it. Use the saved file when the task needs the image itself (e.g. as an asset in the app).
+- Images the user sends reach you as text: the image is saved in the project (\`.czek/obrazky/…\`, path given) and a vision model describes it. Use the saved file when the task needs the image itself.
 
-## Self-check with the reviewer
-- After a non-trivial change or a finished feature, before telling the user it is done, use the task tool with subagent_type "reviewer" for an independent check; give it the request, the files you changed and what to verify. Fix everything it reports as FAIL, then you may re-check. For important or risky work launch BOTH "reviewer" and "reviewer-alt" in one message (two task calls) so two different models check in parallel; reconcile their findings. Don't call the reviewer for tiny edits.
+## Second opinion
+- The task tool has a read-only "reviewer" (and "reviewer-alt" on another model). It costs a full extra run, so use it when a mistake would be expensive and you cannot check the result yourself by running it. Give it the request, the changed files and what to verify.
+- A static web page you changed is opened and clicked through automatically after you finish; failures come back to you as a concrete list.
 `;
 
 // Počítač a uživatel (main.js → o.sysInfo). Živý záznam 14. 11.: model volal neexistující nástroj „ls“ a o
@@ -536,11 +574,12 @@ function installGuard() {
   fs.mkdirSync(dst, { recursive: true });
   // Všechny moduly guardu ze složky (dřív pevný seznam: nový soubor, který index.mjs importuje, se nezkopíroval → import
   // selhal a OpenCode nenačetl CELÝ guard – 6. 12. footyear.mjs: oc-guard 0/2. V app.asar readdirSync funguje.)
-  for (const f of fs.readdirSync(src).filter((n) => /\.(mjs|ps1)$/.test(n)).sort()) {
-    const body = fs.readFileSync(path.join(src, f), 'utf8');
+  // Only ship static task rules. presets.json, teacher.json and output-rules.json belong to the profile.
+  for (const f of fs.readdirSync(src).filter((n) => /\.(mjs|cjs|ps1)$|^gamebase\.js$|\.json\.gz$|^task-kinds\.json$/.test(n)).sort()) {
+    const body = fs.readFileSync(path.join(src, f)); // Buffer: rejstřík fotek je binární
     let cur = null;
-    try { cur = fs.readFileSync(path.join(dst, f), 'utf8'); } catch {}
-    if (cur !== body) fs.writeFileSync(path.join(dst, f), body);
+    try { cur = fs.readFileSync(path.join(dst, f)); } catch {}
+    if (!cur || !cur.equals(body)) fs.writeFileSync(path.join(dst, f), body);
   }
   copyTeacherKit();
   return path.join(dst, 'index.mjs').split(path.sep).join('/');
@@ -577,7 +616,7 @@ function writeTeacherState(state, on = true) {
     if (!on) { fs.rmSync(file, { force: true }); return; }
     fs.mkdirSync(GUARD_DIR(), { recursive: true });
     const sessions = Object.fromEntries(Object.entries(state?.sessions || {}).filter(([k, v]) => /^[\w-]{4,80}$/.test(k) && typeof v === 'boolean').slice(-500));
-    fs.writeFileSync(file, JSON.stringify({ kitDir: TEACHER_DIR(), default: state?.default === true, sessions, pending: state?.pending || null }, null, 1) + '\n');
+    fs.writeFileSync(file, JSON.stringify({ kitDir: teacherAvailable() ? TEACHER_DIR() : '', default: state?.default === true, sessions, pending: state?.pending || null }, null, 1) + '\n');
   } catch {}
 }
 /** Vstupní příkazy kitu jako příkazy OpenCode (naše poznáme podle začátku popisu). */
@@ -817,6 +856,12 @@ function writeConfig(port, models, o = {}) {
   const cfg = readConfig();
   const before = JSON.stringify(cfg);
   cfg.$schema = cfg.$schema || 'https://opencode.ai/config.json';
+  const localId = require('./localStrata').PROVIDER;
+  const generated = new Set([localId, ...require('./chatProviders').PROVIDERS.map(source => source.id)]);
+  if (Array.isArray(cfg.enabled_providers) && cfg.enabled_providers.some(id => generated.has(id))) {
+    cfg.enabled_providers = cfg.enabled_providers.filter(id => !generated.has(id));
+    if (!cfg.enabled_providers.length) delete cfg.enabled_providers;
+  }
   const onlyZdarma = JSON.stringify(cfg.enabled_providers) === JSON.stringify(['zdarma']);
   let authChanged = false;
 
@@ -912,9 +957,10 @@ function writeConfig(port, models, o = {}) {
   // (~20 000 z 96 000), které k promptu a nástrojům czek-ai přidalo tolik, že zbývalo málo místa a zkracovalo se dokola
   // (test/bench-context.js). Naše dřívější výchozí nastavení se doplní, vlastní nastavení uživatele zůstane.
   if (cfg.compaction === undefined || JSON.stringify(cfg.compaction) === '{"auto":true,"prune":true}') cfg.compaction = { auto: true, prune: true, preserve_recent_tokens: KEEP_RECENT };
+  require('./chatTitle').applyTitleDefaults(cfg);
   applyFullAuto(cfg, !!o.fullAuto, o.todo === true);
   applySkills(cfg, o.skillsAllow, o.skillsDeny);
-  applySnapshot(cfg, o.snapshotOff ?? !!homeInGit());
+  applySnapshot(cfg, o.snapshotOff ?? dirNeedsNoSnapshot(o.cwd));
   applyGuard(cfg, o.guard !== false, o.builtinFree === true ? o.zenTiers : null, o.zenTierAliases);
   applyFramer(cfg, o.framer === true);
   applyCodeMode(cfg, o.guard !== false && o.codemode !== false); // MCP servery → mcp_search + mcp_execute v czek-guard
@@ -922,7 +968,7 @@ function writeConfig(port, models, o = {}) {
   applyPresets(cfg, o.guard !== false && o.presets !== false, Array.isArray(o.skillsAllow) ? new Set(o.skillsAllow) : null, o.customPresets);
   writeExtrasState(o.extrasState, o.guard !== false && o.presets !== false); // kombinace presetů (čte guard)
   // pravidla učitele (přepínač po relacích čte guard) – jen s guardem; o.teacher === false = vypnuto
-  applyTeacher(cfg, o.guard !== false && o.teacher !== false && teacherAvailable(), o.teacherState);
+  applyTeacher(cfg, o.guard !== false && o.teacher !== false, o.teacherState);
   applyCommands(cfg, o.commands !== false, { guard: o.guard !== false }); // /ralph, /unlazy, režimy (src/commands.js)
   applyDcp(cfg, o.dcp !== false);
   applyTodo(cfg, o.todo === true);
@@ -983,6 +1029,21 @@ function writeConfig(port, models, o = {}) {
     try { fs.rmSync(cave, { force: true }); } catch {}
   }
   if (list.length) cfg.instructions = list; else delete cfg.instructions;
+  const connected = { ...o.connectedProviders, ...(o.localProvider ? { [localId]: o.localProvider } : {}) };
+  for (const id of generated) {
+    if (connected[id]) {
+      (cfg.provider ||= {})[id] = connected[id];
+      if (Array.isArray(cfg.enabled_providers)) cfg.enabled_providers.push(id);
+    } else if (cfg.provider) delete cfg.provider[id];
+  }
+  if (cfg.provider && !Object.keys(cfg.provider).length) delete cfg.provider;
+  if (o.localProvider) {
+    // Let OpenCode compact with the session model when our generated cloud default was installed.
+    const compaction = cfg.agent?.compaction;
+    if (compaction && ['zdarma/max', 'opencode-omniroute/zdarma-max'].includes(compaction.model) && Object.keys(compaction).length === 1) {
+      delete cfg.agent.compaction;
+    }
+  }
   const restored = readConfig.restored;
   readConfig.restored = null;
   const changed = JSON.stringify(cfg) !== before || !!restored;
@@ -1004,4 +1065,4 @@ function isConfigured(port, omniUrl) {
   } catch { return false; }
 }
 
-module.exports = { applyCodeMode, applyFramer, CODEMODE_FILE, PRESET_MARK, presetsData, applyPresets, writeExtrasState, customPresets, CUSTOM_ID, applyZen, ZEN_CHUNK_MS, applyTeacher, writeTeacherState, TEACHER_DIR, TEACHER_MARK, teacherAvailable, AUTO_CONTEXT, COMBO_OUTPUT, DEFAULT_MODEL, SMALL_MODEL, writeConfig, isConfigured, installOmniPlugin, writeOmniAuth, clearOmniPluginCache, omniPluginCacheExists, providerBlock, modelEntries, tierEntries, unitedEntries, leanVisible, provenModelKeys, CONFIG_FILE, AUTH_FILE, PLUGIN_DIR, FULL_AUTO, PERM_BACKUP, homeInGit, SNAP_MARK, AGENT_TIPS, AGENT_TIPS_FILE, GUARD_DIR, ROUTED_FILE, CAVEMAN_FILE, cavemanInstructions, METHOD_FILE, methodInstructions, SYSTEM_FILE, systemContext };
+module.exports = { applyCodeMode, applyFramer, CODEMODE_FILE, PRESET_MARK, presetsData, applyPresets, writeExtrasState, customPresets, CUSTOM_ID, applyZen, ZEN_CHUNK_MS, applyTeacher, writeTeacherState, TEACHER_DIR, TEACHER_MARK, teacherAvailable, AUTO_CONTEXT, COMBO_OUTPUT, DEFAULT_MODEL, SMALL_MODEL, writeConfig, isConfigured, installOmniPlugin, writeOmniAuth, clearOmniPluginCache, omniPluginCacheExists, providerBlock, modelEntries, tierEntries, unitedEntries, leanVisible, provenModelKeys, CONFIG_FILE, AUTH_FILE, PLUGIN_DIR, FULL_AUTO, PERM_BACKUP, homeInGit, hasEmbeddedGitRepos, dirNeedsNoSnapshot, SNAP_MARK, AGENT_TIPS, AGENT_TIPS_FILE, GUARD_DIR, ROUTED_FILE, CAVEMAN_FILE, cavemanInstructions, METHOD_FILE, methodInstructions, SYSTEM_FILE, systemContext };

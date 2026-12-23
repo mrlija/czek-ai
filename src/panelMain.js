@@ -6,6 +6,8 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { PROVIDERS } = require('./providers');
+const chatProviders = require('./chatProviders');
+const CONNECTIONS = [...PROVIDERS, ...chatProviders.PROVIDERS];
 const webaiProviders = require('./webai/providers'); // registry služeb Web AI (src/webai/providers.js)
 const keysync = require('./keysync');
 const sync = require('./sync');
@@ -113,21 +115,153 @@ function createPanel(app) {
     return Object.fromEntries(MENU_KEYS.map((k) => [k, all.find((i) => i.label === app.I18N.t(k))]).filter(([, i]) => i));
   }
 
+  const PROVIDER_GUIDES = {
+    freellmapi: {
+      cs: [
+        'Spusť aplikaci FreeLLMAPI Desktop (pokud ji nemáš, najdeš ji na GitHubu: tashfeenahmed/freellmapi).',
+        'Klikni na tlačítko „Panel brány“ — otevře se adresa http://127.0.0.1:31415.',
+        'V panelu FreeLLMAPI připoj své free účty (Groq, Gemini, OpenRouter…) a v sekci API Keys zkopíruj sjednocený API klíč.',
+        'Vlož klíč do pole níže a klikni na Uložit. czek-ai ho pak samo synchronizuje každou minutu.',
+      ],
+      en: [
+        'Start the FreeLLMAPI Desktop app (available on GitHub: tashfeenahmed/freellmapi).',
+        'Click “Dashboard” to open http://127.0.0.1:31415.',
+        'Connect your free-quota accounts inside FreeLLMAPI and copy the unified API key from API Keys.',
+        'Paste the key below and click Save. czek-ai syncs ready models every minute automatically.',
+      ],
+    },
+    modelscope: {
+      cs: [
+        'Klikni na „Získat klíč“ a přihlas se / založ účet ModelScope.',
+        'Propoj účet s Alibaba Cloud (vyžaduje ověření účtu; pro free tier bez platební karty).',
+        'V sekci My Access Token zkopíruj svůj token a vlož ho sem.',
+        'Ulož — získáš až 2 000 volání/den bez limitu tokenů (DeepSeek, Qwen, GLM).',
+      ],
+      en: [
+        'Click “Get key” and sign in or create a ModelScope account.',
+        'Bind your account to Alibaba Cloud (account verification required; no card for the free tier).',
+        'Copy your token from My Access Token and paste it below.',
+        'Save — up to 2,000 requests/day with no token cap (DeepSeek, Qwen, GLM).',
+      ],
+    },
+    dashscope: {
+      cs: [
+        'Klikni na „Získat klíč“ a přihlas se do Alibaba Cloud Model Studio (Singapur / Intl).',
+        'Aktivuj Model Studio — nové účty dostanou free trial kvótu tokenů na Qwen modely.',
+        'V záložce API Keys klikni na „Create API Key“, zkopíruj klíč a vlož ho sem.',
+      ],
+      en: [
+        'Click “Get key” and sign in to Alibaba Cloud Model Studio (Singapore / Intl).',
+        'Activate Model Studio — new accounts receive a free trial token quota for Qwen models.',
+        'In API Keys, click “Create API Key”, copy the key, and paste it below.',
+      ],
+    },
+    siliconflow: {
+      cs: [
+        'Klikni na „Získat klíč“ a zaregistruj se na cloud.siliconflow.com.',
+        'V menu Account → API Keys vytvoř nový klíč a zkopíruj ho.',
+        'Vlož klíč sem a klikni na Uložit (vybrané free/promo modely a vstupní kredity).',
+      ],
+      en: [
+        'Click “Get key” and sign up at cloud.siliconflow.com.',
+        'Go to Account → API Keys, create a new key, and copy it.',
+        'Paste it below and click Save (selected free/promo models and sign-up credits).',
+      ],
+    },
+    cloudflare: {
+      cs: [
+        'Klikni na „Získat klíč“ → Workers AI → Use REST API.',
+        'Vytvoř API token (s oprávněním Workers AI) a zkopíruj i své Account ID.',
+        'Vlož klíč přesně jako „AccountID:APItoken“ (s dvojtečkou uprostřed) a klikni na Uložit.',
+      ],
+      en: [
+        'Click “Get key” → Workers AI → Use REST API.',
+        'Create an API token (with Workers AI access) and copy your Account ID too.',
+        'Paste it as “AccountID:APItoken” (colon in between) and click Save.',
+      ],
+    },
+    sambanova: {
+      cs: [
+        'Klikni na „Získat klíč“ a přihlas se na cloud.sambanova.ai (bez karty).',
+        'Klikni na „Create API Key“, zkopíruj klíč a vlož ho sem.',
+      ],
+      en: [
+        'Click “Get key” and sign in at cloud.sambanova.ai (no card required).',
+        'Click “Create API Key”, copy it, and paste it below.',
+      ],
+    },
+    opencode: {
+      cs: [
+        'Free modely OpenCode Zen (např. DeepSeek Flash) fungují přímo v chatu i bez klíče.',
+        'Pro vlastní klíč klikni na „Získat klíč“ (opencode.ai/auth), přihlas se a vlož klíč sem.',
+      ],
+      en: [
+        'OpenCode Zen free models (such as DeepSeek Flash) work directly in chat even without a key.',
+        'For your own key, click “Get key” (opencode.ai/auth), sign in, and paste it below.',
+      ],
+    },
+    'czek-free-llm-router': {
+      cs: [
+        'Spusť Free-LLM Router na portu 4000 (viz tlačítko „Návod k nastavení“).',
+        'V jeho panelu vytvoř API klíč a vlož ho sem.',
+        'Po uložení klikni na „Obnovit seznam modelů“ a vyber ho přímo v chatu.',
+      ],
+      en: [
+        'Start Free-LLM Router on port 4000 (see “Setup guide”).',
+        'Create an API key in its dashboard and paste it below.',
+        'After saving, click “Refresh model list” and pick it directly in chat.',
+      ],
+    },
+  };
+
+  async function freellmapiAlive() {
+    if (offline) return false;
+    try {
+      const r = await fetch('http://127.0.0.1:31415/v1/models', { signal: AbortSignal.timeout(450), redirect: 'error' });
+      return r.status === 401 || r.status === 200;
+    } catch { return false; }
+  }
+
   async function state() {
     if (ghReady !== true) ghReady = testUrl ? true : offline ? false : await sync.github.ready();
     // nejdřív všechno, na co se čeká: stav synchronizace se musí číst až úplně nakonec, jinak pozdní odpověď ukáže starý
     const list = await projects();
     const me = await profile(S());
     const s = S();
+    const flmRunning = !s.providers?.freellmapi?.key && await freellmapiAlive();
+    const flmGw = typeof app.freellmStatus === 'function'
+      ? await app.freellmStatus().catch(() => null)
+      : { installed: false, running: flmRunning, managed: false, port: 31415 };
+    const en = app.I18N.lang === 'en';
     return {
-      profile: me,
+      profile: me, modelTiers: app.modelTiers?.() || [],
       lang: app.I18N.lang,
       version: app.version(),
+      pendingUpdate: typeof app.pendingUpdate === 'function' ? app.pendingUpdate() : null,
       menu: Object.fromEntries(Object.entries(menuItems()).map(([k, i]) => [k, { label: i.label, type: i.type, checked: i.checked }])),
-      providers: PROVIDERS.filter((p) => p.keyUrl).map((p) => ({
-        id: p.id, name: p.name, needsKey: p.needsKey !== false, keyUrl: p.keyUrl, hasKey: !!s.providers?.[p.id]?.key,
-        note: p.local && p.needsKey ? app.I18N.lang === 'en' ? p.noteEn : p.note : '',
-      })),
+      providers: CONNECTIONS.filter((p) => p.keyUrl).map((p) => {
+        let note = (p.local && p.needsKey || p.keyEnv || ['modelscope', 'dashscope', 'siliconflow', 'cloudflare', 'sambanova', 'opencode', 'cheapllm', 'longcat', 'anyapi', 'powertokens', 'navy', 'sealion', 'radeon', 'tokenreply'].includes(p.id))
+          ? (en ? p.noteEn : p.note)
+          : '';
+        if (p.id === 'freellmapi' && flmRunning) {
+          note += en
+            ? ' Detected locally on port 31415 – paste your unified API key from the dashboard.'
+            : ' Detekováno: běží na portu 31415 – vlož sjednocený API klíč z panelu brány.';
+        }
+        const guide = PROVIDER_GUIDES[p.id];
+        return {
+          id: p.id, name: en && p.nameEn ? p.nameEn : p.name, needsKey: p.needsKey !== false, keyUrl: p.keyUrl, hasKey: !!s.providers?.[p.id]?.key,
+          note,
+          steps: guide ? (en ? guide.en : guide.cs) : null,
+          gateway: p.id === 'freellmapi' ? {
+            installed: !!flmGw?.installed,
+            running: !!flmGw?.running,
+            managed: !!flmGw?.managed,
+            autoStart: s.providers?.freellmapi?.autoStart === true || (!!s.providers?.freellmapi?.key && s.providers?.freellmapi?.autoStart !== false),
+          } : null,
+          explicit: !!p.keyEnv,
+        };
+      }),
       // Web AI (fáze 4): hlavní přepínač + přepínače služeb a jejich poslední stav z enginu ( stavů nezná,
       // ctl je null, dokud Web AI není zapnuto → stav „zatím neověřeno“). Žádný provoz tady nevzniká.
       webai: (() => {
@@ -149,7 +283,22 @@ function createPanel(app) {
   async function handle(op, arg) {
     try {
       let message = '';
+      if (op === 'checkUpdate') return await app.checkUpdate();
+    if (op === 'applyUpdate') return typeof app.applyUpdate === 'function' ? app.applyUpdate() : { ok: false };
+      if (op === 'localAiStatus') return await app.localAiStatus();
+      if (op === 'localAiAction') {
+        if (!['install', 'plan', 'start', 'stop'].includes(arg?.op)) return { error: 'Invalid Local AI action.' };
+        return await app.localAiAction(arg.op, arg.options);
+      }
+      if (op === 'refreshChatProviders') {
+        return await app.refreshChatProviders() ? { ok: true } :
+          { error: app.I18N.lang === 'en' ? 'Wait for the active reply to finish, then refresh the model list.' : 'Počkej na konec odpovědi a potom obnov seznam modelů.' };
+      }
       if (op === 'profile') return await profile(S());
+      if (op === 'page' && ['models','tiers','providers','opencode','advanced','diag','wizard'].includes(arg)) {
+        app.openPage(arg);
+        return {ok:true};
+      }
       if (op === 'profileName') {
         S().profileName = String(arg || '').trim().slice(0, 40);
         app.saveSettings();
@@ -159,14 +308,60 @@ function createPanel(app) {
         const w = app.win();
         item.click(undefined, w, w.webContents);
       } else if (op === 'key') {
-        const p = PROVIDERS.find((x) => x.id === arg?.id);
+        const p = CONNECTIONS.find((x) => x.id === arg?.id);
         const key = app.cleanKey(String(arg?.key || ''));
         if (!p || !key) return { error: 'prázdný klíč' };
+        if (p.keyEnv) {
+          await chatProviders.validate(p, key);
+          message = app.I18N.lang === 'en'
+            ? 'Connection saved. Refresh the model list to pick this provider in chat.'
+            : 'Připojení uloženo. Obnov seznam modelů a vyber poskytovatele v chatu.';
+        }
+        if (p.id === 'freellmapi') {
+          const en = app.I18N.lang === 'en';
+          try {
+            const list = await p.listModels(key);
+            const tools = list.filter(m => m.tools === true).length;
+            message = en ? `FreeLLMAPI · ${list.length} chat models · ${tools} with tools` : `FreeLLMAPI · ${list.length} modelů pro chat · ${tools} s nástroji`;
+            if (!tools) message += en ? ' · Check provider quotas in the dashboard.' : ' · Zkontroluj kvóty poskytovatelů v panelu brány.';
+          } catch (e) {
+            return { error: [401, 403].includes(e.status)
+              ? (en ? 'Invalid FreeLLMAPI unified key.' : 'Neplatný sjednocený API klíč FreeLLMAPI.')
+              : (en ? 'Start FreeLLMAPI Desktop on port 31415 and retry.' : 'Spusť FreeLLMAPI Desktop na portu 31415 a zkus to znovu.') };
+          }
+        }
         S().providers[p.id] = { ...S().providers[p.id], key, enabled: true };
-        app.keysChanged();
+        if (!p.keyEnv) app.keysChanged();
         app.saveSettings();
+      } else if (op === 'disconnectChatProvider') {
+        if (!chatProviders.sourceFor(arg)) return { error: 'Invalid connection.' };
+        delete S().providers[arg];
+        app.saveSettings();
+        message = app.I18N.lang === 'en' ? 'Connection removed. Refresh the model list.' : 'Připojení odebráno. Obnov seznam modelů.';
+      } else if (op === 'freellmAutoStart') {
+        S().providers.freellmapi = { ...S().providers.freellmapi, autoStart: arg === true };
+        app.saveSettings();
+        if (arg === true && typeof app.freellmStart === 'function') {
+          const r = await app.freellmStart();
+          message = app.I18N.lang === 'en'
+            ? (r.ready ? 'FreeLLMAPI background auto-start enabled and running.' : r.missing ? 'Auto-start enabled. Place FreeLLMAPI.exe in %APPDATA%\\czek-ai\\gateway\\.' : 'Auto-start enabled.')
+            : (r.ready ? 'Auto-start FreeLLMAPI zapnut a brána běží.' : r.missing ? 'Auto-start zapnut. Vlož FreeLLMAPI.exe do %APPDATA%\\czek-ai\\gateway\\.' : 'Auto-start FreeLLMAPI zapnut.');
+        }
+      } else if (op === 'freellmStart') {
+        if (typeof app.freellmStart !== 'function') return { error: 'Not available.' };
+        const r = await app.freellmStart();
+        if (r.missing) return { error: app.I18N.lang === 'en' ? 'FreeLLMAPI.exe not found in gateway folder.' : 'FreeLLMAPI.exe nenalezeno ve složce gateway.' };
+        if (r.error) return { error: r.error };
+        message = app.I18N.lang === 'en'
+          ? (r.alreadyRunning ? 'FreeLLMAPI is already running on port 31415.' : r.ready ? 'FreeLLMAPI started in background.' : 'FreeLLMAPI started, waiting for port 31415.')
+          : (r.alreadyRunning ? 'FreeLLMAPI už běží na portu 31415.' : r.ready ? 'FreeLLMAPI spuštěno na pozadí.' : 'FreeLLMAPI spuštěno, čeká na port 31415.');
+      } else if (op === 'freellmStop') {
+        const stopped = typeof app.freellmStop === 'function' ? app.freellmStop() : false;
+        message = stopped
+          ? (app.I18N.lang === 'en' ? 'FreeLLMAPI stopped.' : 'FreeLLMAPI zastaveno.')
+          : (app.I18N.lang === 'en' ? 'FreeLLMAPI was started externally — close it directly.' : 'FreeLLMAPI běží externě — zavři ho přímo v jeho okně.');
       } else if (op === 'keyUrl') {
-        const p = PROVIDERS.find((x) => x.id === arg);
+        const p = CONNECTIONS.find((x) => x.id === arg);
         if (p?.keyUrl) app.openUrl(p.keyUrl);
       } else if (op === 'lang') {
         S().lang = arg === 'en' ? 'en' : 'cs';

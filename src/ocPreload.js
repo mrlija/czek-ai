@@ -11,29 +11,14 @@ const activeCadence = (hidden, running) => (hidden ? { poll: false, delay: HIDDE
 const limitsCadence = (hidden) => ({ poll: !hidden, delay: LIMITS_MS });
 
 let PREFS = {};
-function applyPopupSize(w, h) {
-  const width = Math.max(320, Math.min(1400, Number(w) || 640));
-  const height = Math.max(260, Math.min(1100, Number(h) || 560));
-  // Preload běží dřív, než vznikne <html>: document.documentElement je null a dřív to tu vyhodilo chybu, která
-  // přeskočila zbytek startovního bloku (klasické rozvržení, jazyk) – proto OpenCode 1.19 běželo s taby (10. 12.).
-  const set = () => {
-    document.documentElement.style.setProperty('--czek-model-w', width + 'px');
-    document.documentElement.style.setProperty('--czek-model-h', height + 'px');
-  };
-  if (document.documentElement) set(); else document.addEventListener('DOMContentLoaded', set, { once: true });
-  PREFS.modelPopupWidth = width;
-  PREFS.modelPopupHeight = height;
-}
 try {
   const prefs = ipcRenderer.sendSync('oc:prefs') || {};
   PREFS = prefs;
-  applyPopupSize(prefs.modelPopupWidth, prefs.modelPopupHeight);
-  ipcRenderer.on('oc:popupSize', (_e, d) => { if (d) applyPopupSize(d.w, d.h); });
-  if (typeof prefs.classicLayout === 'boolean') {
-    const KEY = 'settings.v3'; // úložiště nastavení rozhraní OpenCode
+  {
+    const KEY = 'settings.v3'; // úložiště nastavení rozhraní OpenCode (vždy rozložení czek-ai s chaty vlevo)
     let s = {};
     try { s = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch {}
-    s.general = { ...(s.general || {}), newLayoutDesigns: !prefs.classicLayout, shouldDisplayTabsToast: false };
+    s.general = { ...(s.general || {}), newLayoutDesigns: false, shouldDisplayTabsToast: false };
     localStorage.setItem(KEY, JSON.stringify(s));
   }
   // Jazyk rozhraní OpenCode podle Zdarmy (Nastavení → Obecné). Jen když si uživatel v OpenCode nevybral
@@ -44,59 +29,28 @@ try {
     let cur = null;
     try { cur = JSON.parse(localStorage.getItem(LK) || 'null')?.locale || null; } catch {}
     const ours = localStorage.getItem(MARK);
-    if (!cur || cur === ours) {
+    if (cur !== prefs.lang || ours !== prefs.lang) {
       localStorage.setItem(LK, JSON.stringify({ locale: prefs.lang }));
       localStorage.setItem(MARK, prefs.lang);
     }
   }
 } catch {}
 
+let bypassPermissionNotices = PREFS.bypassPermissionNotices === true;
+ipcRenderer.on('oc:bypass-permission-notices', (_event, on) => { bypassPermissionNotices = on === true; });
 contextBridge.exposeInMainWorld('__ZDARMA__', {
+  bypassPermissionNotices: () => bypassPermissionNotices,
   /** @returns {Promise<string|string[]|null>} */
   pickFolder: (opts) => ipcRenderer.invoke('oc:pickFolder', { title: String(opts?.title || ''), multiple: !!opts?.multiple }),
   openSettings: (page) => ipcRenderer.invoke('oc:openSettings', page || 'providers'),
   openMonitor: () => ipcRenderer.invoke('oc:openMonitor'),
-  setPopupSize: (w, h) => { applyPopupSize(w, h); return ipcRenderer.invoke('oc:setPopupSize', { w, h }); },
 });
 
-// ------------------------------------------------------------ Limity v panelu Kontext
-
-const BAR_SEL = 'div.h-2.w-full.rounded-full.overflow-hidden.flex';
-// OpenCode 1.19+ z panelu Kontext odstranil lištu využití; místo ní je ve hlavičce relace
-// kruh využití kontextu (progress-circle). Když BAR_SEL chybí, kotvíme součty pod hlavičkou relace.
-const CIRCLE_SEL = '[data-component="progress-circle-v2"], [data-component="progress-circle"]';
 // texty přeložené hlavním procesem (Nastavení → Obecné → Jazyk)
 const T = (k, v) => String((PREFS.strings || {})[k] ?? k).replace(/\{(\w+)\}/g, (m, x) => (v && v[x] != null ? String(v[x]) : m));
 const LOC = PREFS.locale || 'cs-CZ';
 const EN = PREFS.lang === 'en';
-const nf = new Intl.NumberFormat(LOC);
-const fmtNum = (n) => (n == null ? '–' : nf.format(n));
-const fmtTok = (n) => (n >= 10000 ? `${nf.format(Math.round(n / 1000))}k` : nf.format(n || 0));
-const fmtTime = (ms) => new Date(ms).toLocaleTimeString(LOC, { hour: '2-digit', minute: '2-digit' });
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-const plural = (n, a, b, c) => (EN ? (n === 1 ? a : c) : n === 1 ? a : n >= 2 && n <= 4 ? b : c);
-const reqWord = (n) => plural(n, T('oc.req1'), T('oc.req2'), T('oc.req5'));
-
-function limitBar(used, limit) {
-  const bar = el('div', 'h-2 w-full rounded-full bg-surface-base overflow-hidden flex');
-  bar.setAttribute('data-zdarma-bar', '');
-  const pct = Math.max(0, Math.min(100, (used / limit) * 100));
-  const fill = el('div', 'h-full');
-  fill.style.width = pct + '%';
-  fill.style.backgroundColor = pct >= 90 ? '#e5534b' : pct >= 70 ? '#e8a33d' : '#3fb86b';
-  bar.append(fill);
-  return bar;
-}
-
-function rateText(rate) {
-  if (!rate) return null;
-  const parts = [];
-  if (rate.reqRemaining != null) parts.push(T('oc.reqLeft', { n: fmtNum(rate.reqRemaining), of: rate.reqLimit != null ? T('oc.of', { n: fmtNum(rate.reqLimit) }) : '', reset: rate.reqReset ? T('oc.resetIn', { t: rate.reqReset }) : '' }));
-  if (rate.tokRemaining != null) parts.push(T('oc.tokLeft', { n: fmtTok(rate.tokRemaining), of: rate.tokLimit != null ? T('oc.of', { n: fmtTok(rate.tokLimit) }) : '', reset: rate.tokReset ? T('oc.resetIn', { t: rate.tokReset }) : '' }));
-  return parts.join(' · ') || null;
-}
-
-// Složka aktuálního projektu: OpenCode ji má v adrese jako base64url (/<složka>/session/…).
 function currentSession() {
   const parts = location.pathname.split('/');
   const i = parts.indexOf('session');
@@ -104,54 +58,6 @@ function currentSession() {
 }
 
 // velká čísla tokenů čitelně: 54 161 366 → „54,2 M“
-const fmtBig = (n) => (n >= 1e6 ? `${(n / 1e6).toLocaleString(LOC, { maximumFractionDigits: 1 })} M` : fmtTok(n || 0));
-
-// Součty v panelu Kontext: relace, projekt, dnes, vše (z databáze OpenCode) + dnešní pokusy přes OmniRoute.
-function renderTotals(host, d) {
-  const t = d.totals || {};
-  const box = el('div', 'flex flex-col gap-1');
-  box.setAttribute('data-czek-totals', '');
-  const line = (label, x, extra) => {
-    if (!x) return;
-    const row = el('div', 'flex items-baseline justify-between gap-2');
-    row.append(el('div', 'text-12-regular text-text-weak', label));
-    const v = el('div', 'text-12-medium', T('oc.callsTokens', { c: fmtNum(x.calls), t: fmtBig(x.tokens.total) }) + (extra || ''));
-    v.style.whiteSpace = 'nowrap';
-    row.append(v);
-    box.append(row);
-  };
-  const s = t.session;
-  if (s) {
-    const top = el('div', 'flex items-baseline justify-between gap-2');
-    top.append(el('div', 'text-12-regular text-text-weak', T('oc.sessionTotals')));
-    top.append(el('div', 'text-14-medium', T('oc.callsTokens', { c: fmtNum(s.calls), t: fmtBig(s.tokens.total) })));
-    box.append(top);
-    box.append(el('div', 'text-11-regular text-text-weaker', T('oc.tokDetail', { i: fmtBig(s.tokens.input), c: fmtBig(s.tokens.cacheRead), o: fmtBig(s.tokens.output), r: fmtBig(s.tokens.reasoning), u: fmtNum(s.userMessages) })));
-  } else if (t.error) box.append(el('div', 'text-11-regular text-text-weaker', t.error));
-  line(T('oc.projectTotals', { s: fmtNum(t.project?.sessions) }), t.project);
-  line(T('oc.todayTotals'), t.today);
-  line(T('oc.allTotals', { p: fmtNum(t.all?.projects) }), t.all);
-  box.style.marginBottom = '10px';
-  host.append(box);
-  const o = d.omni;
-  if (!o || o.error) { if (o?.error) host.append(el('div', 'text-11-regular text-text-weaker', o.error)); return; }
-  const head = el('div', 'flex items-baseline justify-between gap-2');
-  head.append(el('div', 'text-12-regular text-text-weak', T('oc.omniToday')));
-  head.append(el('div', 'text-11-regular text-text-weak', T('oc.omniSummary', { n: fmtNum(o.calls), ok: fmtNum(o.ok), e: fmtNum(o.errors) })));
-  host.append(head);
-  for (const m of o.models.slice(0, 15)) {
-    const row = el('div', 'flex items-baseline justify-between gap-2 text-11-regular');
-    const name = el('div', 'text-text-weak truncate', `${m.key.slice(m.key.indexOf('/') + 1)} · ${m.providerName}`);
-    name.style.minWidth = '0';
-    const st = el('div', 'text-text-weaker', T('oc.omniModel', { n: fmtNum(m.calls), ok: fmtNum(m.ok), e: fmtNum(m.errors), t: fmtBig(m.tokens), s: m.calls ? (m.ms / m.calls / 1000).toFixed(1) : '0' }));
-    st.style.whiteSpace = 'nowrap';
-    if (m.errors) { st.title = m.lastError; if (m.errors >= m.calls) st.style.color = '#e5534b'; }
-    row.append(name, st);
-    host.append(row);
-  }
-  if (o.models.length > 15) host.append(el('div', 'text-11-regular text-text-weaker', T('oc.moreModels', { n: o.models.length - 15 })));
-}
-
 function currentDir() {
   const seg = location.pathname.split('/')[1];
   if (!seg) return null;
@@ -159,113 +65,6 @@ function currentDir() {
     const b64 = seg.replace(/-/g, '+').replace(/_/g, '/');
     return decodeURIComponent(escape(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4))));
   } catch { return null; }
-}
-
-function renderProject(host, d) {
-  const p = d.project;
-  const box = el('div', 'flex flex-col gap-1');
-  const head = el('div', 'flex items-baseline justify-between gap-2');
-  head.append(el('div', 'text-12-regular text-text-weak', T('oc.projectTokens')));
-  head.append(el('div', 'text-11-regular text-text-weaker', p ? T('oc.since', { d: new Date(p.firstAt).toLocaleDateString(LOC) }) : ''));
-  box.append(head);
-  if (!p) {
-    box.append(el('div', 'text-12-regular text-text-weaker', T('oc.noProject')));
-  } else {
-    const total = el('div', 'flex items-baseline justify-between gap-2');
-    total.append(el('div', 'text-14-medium', T('oc.tokens', { n: fmtNum(p.tokensIn + p.tokensOut) })));
-    total.append(el('div', 'text-11-regular text-text-weak', T('oc.inOut', { in: fmtTok(p.tokensIn), out: fmtTok(p.tokensOut), req: `${fmtNum(p.requests)} ${reqWord(p.requests)}` })));
-    box.append(total);
-    for (const m of p.models.slice(0, 10)) {
-      const row = el('div', 'flex items-baseline justify-between gap-2 text-11-regular');
-      const name = el('div', 'text-text-weak truncate', `${m.key.slice(m.key.indexOf('/') + 1)}${m.providerName ? ` · ${m.providerName}` : ''}`);
-      name.style.minWidth = '0';
-      const st = el('div', 'text-text-weaker', `${fmtTok(m.tokensIn + m.tokensOut)} ${T('oc.tok')} · ${fmtNum(m.requests)}×`);
-      st.style.whiteSpace = 'nowrap';
-      row.append(name, st);
-      box.append(row);
-    }
-    if (p.models.length > 10) box.append(el('div', 'text-11-regular text-text-weaker', T('oc.moreModels', { n: p.models.length - 10 })));
-  }
-  if (d.allProjects?.projects > 1) {
-    const a = d.allProjects;
-    box.append(el('div', 'text-11-regular text-text-weaker', T('oc.allProjects', { n: fmtNum(a.tokensIn + a.tokensOut), p: a.projects })));
-  }
-  box.style.marginBottom = '10px';
-  host.append(box);
-}
-
-function render(host, d) {
-  host.replaceChildren();
-  if (d.totals || d.omni) { renderTotals(host, d); return; }
-  renderProject(host, d);
-  const head = el('div', 'flex items-baseline justify-between');
-  head.append(el('div', 'text-12-regular text-text-weak', T('oc.limits')), el('div', 'text-11-regular text-text-weaker', d.day ? T('oc.today') : ''));
-  host.append(head);
-  if (d.note) host.append(el('div', 'text-11-regular text-text-weaker', d.note));
-  if (!d.providers?.length) { host.append(el('div', 'text-12-regular text-text-weaker', T('oc.noToday'))); return; }
-  for (const p of d.providers) {
-    const box = el('div', 'flex flex-col gap-1');
-    box.style.padding = '6px 0';
-    box.style.borderTop = '1px solid var(--border-weak-base, rgba(127,127,127,.18))';
-    const top = el('div', 'flex items-baseline justify-between gap-2');
-    top.append(el('div', 'text-12-medium', p.name));
-    top.append(el('div', 'text-11-regular text-text-weak', `${fmtNum(p.requests)} ${reqWord(p.requests)}${p.errors ? T('oc.errors', { n: fmtNum(p.errors) }) : ''} · ${T('oc.tokens', { n: fmtTok(p.tokensIn + p.tokensOut) })}`));
-    box.append(top);
-    const rt = rateText(p.rate);
-    if (p.rate?.reqLimit && p.rate.reqRemaining != null) box.append(limitBar(p.rate.reqLimit - p.rate.reqRemaining, p.rate.reqLimit));
-    if (rt) box.append(el('div', 'text-11-regular text-text-weaker', rt));
-    if (p.cooling) {
-      const c = el('div', 'text-11-regular', T('oc.accountPause', { t: fmtTime(p.cooling.until), reason: p.cooling.reason }));
-      c.style.color = '#e8a33d';
-      box.append(c);
-    }
-    for (const m of p.models) {
-      const row = el('div', 'flex items-baseline justify-between gap-2 text-11-regular');
-      const name = el('div', 'text-text-weak truncate', m.key.slice(m.key.indexOf('/') + 1) + (m.tier && d.tierNames?.[m.tier] ? ` · ${d.tierNames[m.tier]}` : ''));
-      name.style.minWidth = '0';
-      let status = `${fmtNum(m.requests)}× · ${fmtTok(m.tokensIn + m.tokensOut)} ${T('oc.tok')}`;
-      const st = el('div', 'text-text-weaker');
-      st.style.whiteSpace = 'nowrap';
-      if (m.cooling) { status += T('oc.pauseUntil', { t: fmtTime(m.cooling.until) }); st.style.color = '#e8a33d'; st.title = m.cooling.reason; }
-      else if (m.lastError) { status += ` · ${m.lastError.kind}`; st.title = m.lastError.message; }
-      st.textContent = status;
-      row.append(name, st);
-      box.append(row);
-    }
-    host.append(box);
-  }
-}
-
-function initLimits() {
-  let host = null;
-  let timer = null;
-  const refresh = async () => {
-    if (!host || !host.isConnected) { clearInterval(timer); timer = null; host = null; return; }
-    if (!limitsCadence(document.hidden).poll) return; // skryté okno: data se obnoví po návratu (visibilitychange)
-    try { const d = await ipcRenderer.invoke('oc:limits', currentDir(), currentSession()); if (d && host) render(host, d); } catch {}
-  };
-  const check = () => {
-    if (host && host.isConnected) return;
-    const bar = [...document.querySelectorAll(BAR_SEL)].find((b) => !b.hasAttribute('data-zdarma-bar') && !b.closest('[data-zdarma-limits]'));
-    // OpenCode 1.19+ nemá lištu využití → kroužek kontextu v hlavičce relace; součty dáme pod hlavičku
-    const circle = bar ? null : [...document.querySelectorAll(CIRCLE_SEL)].find((c) => !c.closest('[data-zdarma-limits]'));
-    const section = bar?.parentElement || circle?.closest('[data-session-title]') || null;
-    if (!section) return;
-    host = el('div', 'flex flex-col gap-2');
-    host.setAttribute('data-zdarma-limits', '');
-    host.style.marginTop = '16px';
-    section.after(host);
-    refresh();
-    clearInterval(timer);
-    timer = setInterval(refresh, limitsCadence(false).delay); // limity se mění pomalu → 8 s (dřív 3 s)
-  };
-  let queued = false;
-  new MutationObserver(() => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => { queued = false; check(); });
-  }).observe(document.documentElement, { childList: true, subtree: true });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 }
 
 // ------------------------------------------------------------ Který model právě pracuje
@@ -287,16 +86,30 @@ function initActive() {
   let tick = 0;
   // uživatel 9. 12.: „ať je vidět přesně jaký model aktuálně pracuje, stačí drobně pod chatem“ → řádek pod polem promptu
   const formOf = () => (document.querySelector('[data-component="prompt-input"], [aria-label="Prompt"]') || document.querySelector('form [contenteditable="true"]'))?.closest('form') || null;
+  let latestRequest = 0;
+  let paintedSession;
   const update = async () => {
+    const request = ++latestRequest;
     let a = null;
     const sid = currentSession();
+    if (paintedSession !== undefined && paintedSession !== sid) {
+      // The form can survive navigation; never label a new chat with the old model while IPC is pending.
+      const previous = document.querySelector('[data-zdarma-active]');
+      if (previous) {
+        previous.title = '';
+        const contents = previous.querySelector('[data-czek-bypass]')?.nextElementSibling;
+        const globalWarning = contents?.querySelector('[data-czek-full-auto]');
+        if (globalWarning) contents.replaceChildren(globalWarning);
+        else contents?.replaceChildren();
+      }
+    }
     try { a = await ipcRenderer.invoke('oc:active', sid); } catch {}
-    if (sid !== currentSession()) return false;
+    if (request !== latestRequest || sid !== currentSession()) return false;
     const names = a ? Object.values(a.tierNames || {}) : [];
     const btn = [...document.querySelectorAll('button')].find((b) => !b.closest('[data-zdarma-limits]') && (names.some((n) => b.textContent.trim().startsWith(`${n} ·`)) || /\bauto\/|OmniRoute|·\s*\d+×/i.test(b.textContent)));
     if (btn && !document.querySelector('[data-czek-keys-btn]')) {
       const kb = el('button', 'text-12-regular text-text-weak', '⚙ ' + T('oc.keysBtn'));
-      kb.setAttribute('data-czek-keys-btn', '');
+      kb.type = 'button'; kb.setAttribute('data-czek-keys-btn', '');
       kb.title = T('oc.keysBtnTitle');
       kb.style.cssText = 'display:inline-flex;align-items:center;padding:2px 8px;margin-left:6px;border-radius:5px;border:1px solid var(--border-weak-base,rgba(127,127,127,.28));background:transparent;cursor:pointer;white-space:nowrap';
       kb.onclick = (e) => { e.preventDefault(); e.stopPropagation(); ipcRenderer.invoke('oc:openSettings', 'providers'); };
@@ -306,12 +119,12 @@ function initActive() {
     const form = formOf();
     if (!form || !a) { pill?.remove(); return false; }
     const box = form.parentElement; // rámeček chatu = formulář + řada s presetem a modelem
-    if (!pill || pill.previousElementSibling !== box) {
+    if (!pill || pill.nextElementSibling !== box) {
       pill?.remove();
       pill = el('div', 'text-text-weak');
       pill.setAttribute('data-zdarma-active', '');
       pill.style.cssText = 'display:flex;align-items:center;min-width:0;margin:6px 6px 0;font-size:11.5px;line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.85';
-      box.after(pill);
+      box.before(pill);
     }
     const c = a.current?.[0];
     const dot = el('span', 'dot');
@@ -330,11 +143,21 @@ function initActive() {
       dot.style.background = a.last.ok ? '#8a8a8a' : '#e5534b';
       text = a.last.ok ? `${T('oc.mlLast')}: ${a.last.model} · ${a.last.providerName}` : T('oc.error', { e: a.last.error || '' });
       pill.title = a.last.ok ? T('oc.last', { model: a.last.model, s: (a.last.ms / 1000).toFixed(1) }) : (a.last.error || '');
+      if (a.last.ok && a.last.quotaFallbackToMax) {
+        text += ` · ${T('oc.quotaFallbackMax')}`;
+        pill.title += ` · ${T('oc.quotaFallbackMax')}`;
+      }
+      if (a.last.ok && a.last.outputTruncated === true) {
+        const warning = T('oc.outputTruncated');
+        text = warning + ' · ' + text;
+        pill.title = warning + ' · ' + pill.title;
+      }
     } else pill.title = '';
     const parts = text ? [dot, document.createTextNode(text)] : [];
     if (a.fullAuto) {
       // plný automatický režim: agent se na nic neptá – musí být pořád vidět
       const warn = el('span');
+      warn.dataset.czekFullAuto = '';
       warn.textContent = T('oc.fullAuto');
       warn.title = T('oc.fullAutoTitle');
       warn.style.cssText = 'color:#fff;background:#c62828;font-weight:600;padding:1px 6px;border-radius:3px;margin-right:6px;letter-spacing:.02em';
@@ -345,17 +168,18 @@ function initActive() {
       toggle = el('button');
       toggle.type = 'button'; toggle.dataset.czekBypass = '';
       toggle.style.cssText = 'flex:none;cursor:pointer;margin-right:8px;padding:2px 6px;border:1px solid currentColor;border-radius:6px';
-      toggle.title = T('menu.bypass');
+      toggle.title = PREFS.lang==='cs'?'Automaticky schvalovat oprávnění':'Automatically approve permission requests';
       toggle.onclick = async () => {
         await ipcRenderer.invoke('oc:bypass', toggle.getAttribute('aria-pressed') !== 'true');
         await update();
       };
       pill.append(toggle, el('span'));
     }
-    toggle.textContent = a.bypass ? 'Bypass ON' : 'Bypass OFF';
+    toggle.textContent = (PREFS.lang==='cs'?'Bypass režim':'Bypass mode') + (a.bypass ? ' · ON' : ' · OFF');
     toggle.setAttribute('aria-pressed', String(!!a.bypass));
     toggle.style.color = a.bypass ? '#e57550' : 'inherit';
     toggle.nextElementSibling.replaceChildren(...parts);
+    paintedSession = sid;
     tick++;
     return !!c; // běží volání → živý odpočet potřebuje rychlé obnovení
   };
@@ -368,63 +192,17 @@ function initActive() {
     try { on = await update(); } catch {}
     setTimeout(loop, activeCadence(false, on).delay);
   };
+  ipcRenderer.on('czek:catalog-stale',()=>{
+    if(document.querySelector('[data-catalog-warning]'))return;
+    const b=el('button','',PREFS.lang==='cs'?'Modely nejsou dostupné · Nastavení':'Models unavailable · Settings');
+    b.dataset.catalogWarning='';b.type='button';b.onclick=()=>{b.remove();ipcRenderer.invoke('oc:openSettings','models');};
+    document.querySelector('[data-zdarma-active]')?.append(b);
+  });
   loop();
   document.addEventListener('visibilitychange', () => { if (!document.hidden) update().catch(() => {}); });
 }
 
 // ------------------------------------------------------------ Vylepšená vyskakovací nabídka modelů (velikost S/M/L/XL + tlačítko Klíče a poskytovatelé)
-
-const POPUP_SIZES = [
-  { id: 'S', w: 440, h: 380 },
-  { id: 'M', w: 640, h: 560 },
-  { id: 'L', w: 840, h: 680 },
-  { id: 'XL', w: 1040, h: 780 },
-];
-
-function initModelPopupBar() {
-  const decorate = () => {
-    const scroll = document.querySelector('[data-slot="model-selector-scroll"]') || document.querySelector('div.w-72.h-80 [data-slot="list-scroll"]');
-    const pop = scroll?.closest('[data-component="dropdown-menu-content"], div.w-72.h-80, [role="dialog"]');
-    if (!pop || pop.querySelector('[data-czek-popup-bar]')) return;
-    const bar = el('div');
-    bar.setAttribute('data-czek-popup-bar', '');
-    bar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-top:1px solid var(--border-weak-base,rgba(127,127,127,.22));font-size:11.5px;background:var(--surface-raised-base,rgba(127,127,127,.06))';
-    const left = el('div');
-    left.style.cssText = 'display:flex;gap:6px;align-items:center';
-    const keysBtn = el('button', null, '⚙ ' + T('oc.keysBtn'));
-    keysBtn.style.cssText = 'padding:2px 8px;border-radius:4px;border:1px solid var(--border-weak-base,rgba(127,127,127,.3));background:transparent;cursor:pointer;font-weight:500';
-    keysBtn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); ipcRenderer.invoke('oc:openSettings', 'providers'); };
-    const modelsBtn = el('button', null, T('oc.unitedBtn'));
-    modelsBtn.style.cssText = 'padding:2px 8px;border-radius:4px;border:1px solid var(--border-weak-base,rgba(127,127,127,.3));background:transparent;cursor:pointer';
-    modelsBtn.onclick = (e) => { e.preventDefault(); e.stopPropagation(); ipcRenderer.invoke('oc:openSettings', 'models'); };
-    left.append(keysBtn, modelsBtn);
-
-    const right = el('div');
-    right.style.cssText = 'display:flex;gap:3px;align-items:center';
-    right.append(el('span', 'text-text-weaker', T('oc.popupSize') + ': '));
-    const renderSizes = () => {
-      right.querySelectorAll('button').forEach((b) => b.remove());
-      for (const sz of POPUP_SIZES) {
-        const active = Math.abs((PREFS.modelPopupWidth || 640) - sz.w) < 50;
-        const b = el('button', null, sz.id);
-        b.title = `${sz.w} × ${sz.h} px`;
-        b.style.cssText = `padding:1px 6px;border-radius:3px;border:1px solid ${active ? '#3fb86b' : 'var(--border-weak-base,rgba(127,127,127,.25))'};background:${active ? 'rgba(63,184,107,.15)' : 'transparent'};cursor:pointer;font-weight:${active ? '600' : '400'}`;
-        b.onclick = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          applyPopupSize(sz.w, sz.h);
-          ipcRenderer.invoke('oc:setPopupSize', { w: sz.w, h: sz.h });
-          renderSizes();
-        };
-        right.append(b);
-      }
-    };
-    renderSizes();
-    bar.append(left, right);
-    pop.append(bar);
-  };
-  new MutationObserver(() => requestAnimationFrame(decorate)).observe(document.documentElement, { childList: true, subtree: true });
-}
 
 // ------------------------------------------------------------ Hlídání prázdného výběru modelu
 // „No model results“ při prázdném hledání = web nemá žádné modely (instance vznikla, když OmniRoute ještě
@@ -495,8 +273,7 @@ function initVideoDock() {
   // src až po „load“ okna: rámeček s adresou nastavenou dřív je součástí načítání stránky, takže když YouTube neodpovídá
   // (školní síť zahazuje pakety, skryté okno), OpenCode „dokončí načtení“ až po ~5 min timeoutu a vše, co na to čeká
   // (hlídač instance…), se zdrží (26. 11.: did-finish-load za 4 min 47 s, ERR_TIMED_OUT youtube-nocookie.com).
-  const start = () => { if (!hidden) frame.src = src(); };
-  if (document.readyState === 'complete') start(); else window.addEventListener('load', start, { once: true });
+  // Load media only when the context pane is actually visible.
   paint();
   // poloha: dole v pravém panelu na záložce Kontext; jinde (Recenze, zavřený panel) schované
   const place = () => {
@@ -504,6 +281,7 @@ function initVideoDock() {
     const view = document.querySelector('#review-panel .scroll-view__viewport > div > div.grid')?.closest('.scroll-view__viewport');
     const r = view?.getBoundingClientRect();
     if (!r || r.width < 200 || r.height < 200 || r.right > window.innerWidth + 1) { wrap.style.display = 'none'; return; }
+    if (document.readyState === 'complete' && !document.hidden && !frame.hasAttribute('src')) frame.src = src();
     const w = Math.min(Math.round(r.width) - 32, 420);
     wrap.style.display = 'block';
     wrap.style.width = `${w}px`;
@@ -530,7 +308,7 @@ const UPD_CSS = `
 @keyframes czekUpdIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){[data-czek-upgrade]{animation:none}}
 [data-czek-upgrade] .cu-top{display:flex;align-items:center;gap:8px}
-[data-czek-upgrade] .cu-dot{width:8px;height:8px;border-radius:50%;background:#2f9e5f;flex:none}
+[data-czek-upgrade] .cu-dot{width:8px;height:8px;border-radius:50%;background:#c96442;flex:none}
 [data-czek-upgrade] .cu-title{font-size:14px;font-weight:600;color:var(--text-strong,#ededed);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 [data-czek-upgrade] .cu-x{background:transparent;border:0;color:var(--text-base,#a0a0a0);cursor:pointer;font-size:14px;line-height:1;padding:4px;border-radius:6px}
 [data-czek-upgrade] .cu-x:hover{background:var(--surface-base-hover,rgba(127,127,127,.12))}
@@ -540,11 +318,11 @@ const UPD_CSS = `
 [data-czek-upgrade] li::marker{color:var(--text-base,#a0a0a0)}
 [data-czek-upgrade] .cu-act{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
 [data-czek-upgrade] .cu-act button{border-radius:6px;padding:5px 12px;font:inherit;font-weight:600;cursor:pointer}
-[data-czek-upgrade] .cu-go{background:#2f9e5f;color:#fff;border:1px solid #2f9e5f}
-[data-czek-upgrade] .cu-go:hover{background:#278a52}
+[data-czek-upgrade] .cu-go{background:#c96442;color:#fff;border:1px solid #c96442}
+[data-czek-upgrade] .cu-go:hover{background:#b4532f}
 [data-czek-upgrade] .cu-go:disabled{opacity:.7;cursor:default}
 [data-czek-upgrade] .cu-later{background:transparent;color:var(--text-strong,#ededed);border:1px solid var(--border-weak-base,rgba(127,127,127,.3))}
-[data-czek-upgrade] button:focus-visible{outline:2px solid #2f9e5f;outline-offset:2px}
+[data-czek-upgrade] button:focus-visible{outline:2px solid #c96442;outline-offset:2px}
 `;
 function initUpgradeBar() {
   let shown = '';
@@ -599,9 +377,9 @@ const BS_CSS = `
   box-shadow:inset 0 0 0 1px var(--border-weak-base,rgba(127,127,127,.3))}
 [data-czek-brainstorm] .cb-act{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:12px}
 [data-czek-brainstorm] .cb-act button{border-radius:6px;padding:5px 12px;font:inherit;font-weight:600;cursor:pointer;background:transparent;color:var(--text-strong,#ededed);border:1px solid var(--border-weak-base,rgba(127,127,127,.3))}
-[data-czek-brainstorm] .cb-use{background:#2f9e5f!important;color:#fff!important;border-color:#2f9e5f!important}
+[data-czek-brainstorm] .cb-use{background:#c96442!important;color:#fff!important;border-color:#c96442!important}
 [data-czek-brainstorm] .cb-use:disabled{opacity:.45;cursor:default}
-[data-czek-brainstorm] button:focus-visible{outline:2px solid #2f9e5f;outline-offset:2px}
+[data-czek-brainstorm] button:focus-visible{outline:2px solid #c96442;outline-offset:2px}
 `;
 function initBrainstormCard() {
   let id = '';
@@ -684,6 +462,47 @@ const PRESET_CSS = `
   box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--text-strong,#888) 22%,transparent)}
 [data-czek-presets] .fr-go:hover{background:var(--surface-base-hover,rgba(127,127,127,.08))}
 [data-czek-presets] .fr-go:focus-visible{outline:2px solid var(--text-strong,#ededed);outline-offset:2px}
+[data-czek-welcome-panel]{box-sizing:border-box;flex:0 1 auto;min-height:0;width:min(100%,800px);margin:auto auto 16px;padding:12px 12px 2px;overflow:auto;container-type:inline-size}
+[data-czek-presets]{--line:color-mix(in srgb,currentColor 18%,transparent);--ink:var(--text-strong,#eee);--accent:#de7955;max-height:calc(100dvh - 260px);overflow:auto;padding:6px 5px 12px;scrollbar-width:thin;container-type:inline-size}
+[data-czek-presets] .brand{font-size:clamp(24px,3vw,32px);font-weight:620;letter-spacing:-.045em;line-height:1.2;color:var(--ink);margin:0 0 14px}
+[data-czek-presets] .brand span{color:var(--accent)}
+[data-czek-presets] .cp-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+[data-czek-presets] .cp-cell>.cp-opt{height:49px;display:grid;grid-template-columns:32px 1fr;grid-template-rows:1fr 1fr;gap:0 10px;padding:8px 36px 8px 12px;border-radius:12px;background:color-mix(in srgb,var(--ink) 3%,transparent)}
+[data-czek-presets] .cp-cell>.cp-opt:hover,[data-czek-presets] .ws-choice:hover{background:color-mix(in srgb,var(--c,#de7955) 10%,transparent)}
+[data-czek-presets] .cp-cell>.cp-opt[aria-checked=true]{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--c) 70%,transparent);background:color-mix(in srgb,var(--c) 9%,transparent)}
+[data-czek-presets] .cp-cell .cp-mark{grid-row:1/3;align-self:center;display:grid;place-items:center;width:32px;height:32px;color:color-mix(in srgb,var(--c) 75%,var(--ink));background:color-mix(in srgb,var(--c) 14%,transparent);border-radius:9px}
+[data-czek-presets] .cp-name{font-weight:560;overflow:hidden;text-overflow:ellipsis}
+[data-czek-presets] .cp-cell .cp-name{align-self:end}
+[data-czek-presets] .cp-cell .cp-desc{align-self:start;display:block}
+[data-czek-presets] .cp-head{margin:0 0 12px;align-items:center}
+[data-czek-presets] .cp-add{height:30px;box-shadow:none;padding:0 5px;display:flex;gap:6px}
+[data-czek-presets] .cp-add .cp-mark{display:none}
+[data-czek-presets] .cp-add .cp-name{color:inherit;font-weight:450}
+[data-czek-presets] .cp-status{margin:4px 0}
+[data-czek-presets] .ws,[data-czek-presets] .ws-ready,[data-czek-presets][data-studio]>.cp-grid,[data-czek-presets][data-studio]>.cp-head,[data-czek-presets][data-studio]>.cp-status,[data-czek-presets] .fr,[data-czek-presets] [hidden]{display:none!important}
+[data-czek-presets][data-studio=open]>.ws{display:grid!important;gap:12px}
+[data-czek-presets][data-studio=ready]>.ws-ready{display:flex!important;justify-content:space-between}
+[data-czek-presets] .ws-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+[data-czek-presets] .ws h2{color:var(--ink);font-size:20px;letter-spacing:-.025em;font-weight:550;margin:3px 0}
+[data-czek-presets] .ws-choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+[data-czek-presets] .ws-choice,[data-czek-presets] .ws :is(input,textarea,select){border-radius:12px;border:1px solid var(--line);padding:12px 14px;background:var(--background-base);color:var(--ink);text-align:left;min-width:0;font:inherit}
+[data-czek-presets] .ws input,[data-czek-presets] .ws textarea{width:100%;resize:vertical;user-select:text}
+[data-czek-presets] .ws-choice[aria-pressed=true]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent)}
+[data-czek-presets] .ws-choice small{display:block;color:var(--text-base);font-size:12px;margin-top:3px}
+[data-czek-presets] .ws-link{background:none;color:var(--text-base);font-size:13px;border:0;padding:3px}
+[data-czek-presets] .ws-link:hover{color:var(--ink);text-decoration:underline}
+[data-czek-presets] button{cursor:pointer}
+[data-czek-presets] .ws-apply{background:var(--ink);color:var(--background-base);font-size:14px;font-weight:600;border-radius:10px;padding:11px 20px}
+[data-czek-presets] .ws-note{color:var(--accent)}
+[data-czek-presets] :is(button,input,textarea,select):focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+[data-czek-presets] :is(.ws-note:empty,.ws-links:not(:has(button:not([hidden])))){display:none}
+[data-zdarma-active]{margin:4px 3px 9px!important;flex-wrap:wrap;gap:4px;line-height:22px!important}
+[data-zdarma-active]>span{flex:1;overflow:hidden;text-overflow:ellipsis}
+[data-zdarma-active] [data-czek-bypass]{padding:2px 9px!important;border-radius:8px!important;font-weight:500;line-height:20px}
+[data-zdarma-active] [data-czek-teacher]{position:static!important;margin-left:auto}
+[data-czek-welcome]{display:none!important}
+@container(max-width:530px){[data-czek-presets] .cp-grid,[data-czek-presets] .ws-choices{grid-template-columns:1fr}[data-czek-presets] .cp-head{flex-wrap:wrap}[data-czek-presets] .ws-row{flex-wrap:wrap}}
+@media(max-height:820px){[data-czek-presets] .brand{margin-bottom:10px;font-size:28px}[data-czek-presets] .cp-cell>.cp-opt{height:48px;padding-block:4px}[data-czek-presets] .cp-grid{gap:5px}}
 `;
 
 function initPresetPicker() {
@@ -693,7 +512,7 @@ function initPresetPicker() {
   style.textContent = PRESET_CSS;
   document.head.append(style);
   const known = new Set([...list.map((p) => p.agent), 'build', 'plan']);
-  let host = null; let logo = null; let busy = false; let failUntil = 0;
+  let host = null; let welcome = null; let busy = false; let failUntil = 0;
   const isNew = () => isNewPath(location.pathname);
   const promptBox = () => document.querySelector('[data-component="prompt-input"], [aria-label="Prompt"]') || document.querySelector('form [contenteditable="true"]');
   // tlačítko agenta v liště promptu: aria-label je podle jazyka, poznáme ho podle textu = jméno aktuálního agenta
@@ -809,11 +628,109 @@ function initPresetPicker() {
   }
   window.addEventListener('czek:preset', (e) => { const a = e.detail?.agent; if (a && isNew() && list.some((p) => p.agent === a)) choose(a); });
 
+  function skillIcon(agent){
+    const paths={
+      'web-design':'M3 4h18v16H3z M3 9h18 M9 9v11 M6 6.5h.3',
+      'ui-design':'M7 3h10v18H7z M3 7h18 M3 17h18',
+      'web-app':'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+      backend:'M3 4h18v6H3z M3 14h18v6H3z M6 7h1 M6 17h1',
+      bugfix:'M7 8h10v8a5 5 0 0 1-10 0z M9 8V5a3 3 0 0 1 6 0v3 M3 6l4 4 M17 10l4-4 M3 14h4 M17 14h4 M3 21l4-4 M17 17l4 4 M12 11v9',
+      'game-3d':'M5 6h14l3 13-6-4H8l-6 4z M7 9v4 M5 11h4 M16 11h.3 M18 9h.3',
+      school:'M2 9l10-5 10 5-10 5z M6 12v5l6 3 6-3v-5 M22 9v7',
+      refactor:'M8 5L2 12l6 7 M16 5l6 7-6 7 M14 3l-4 18',
+      build:'M4 4h16v13H9l-5 4z M8 9h8 M8 12h5'
+    };
+    const mark=el('span','cp-mark');
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    const p=document.createElementNS(svg.namespaceURI,'path');
+    for(const [k,v] of Object.entries({width:18,height:18,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':1.7,'stroke-linejoin':'round','stroke-linecap':'round','aria-hidden':'true'}))svg.setAttribute(k,String(v));
+    p.setAttribute('d',paths[agent]||'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0 M15 15l6 6');
+    svg.append(p);mark.append(svg);return mark;
+  }
+  const tx = (en, cs) => PREFS.lang === 'cs' ? cs : en;
+  const btn = (label, cls, click) => {
+    const b = el('button', cls, label); b.type='button';
+    b.addEventListener('click',click); return b;
+  };
+  function studio(h) {
+    const panel=el('section','ws');
+    const back=btn(tx('← All skills','← Všechny dovednosti'),'ws-link',()=>{delete h.dataset.studio;h.querySelector('[data-agent="web-design"]')?.focus();});
+    const top=el('div','ws-row');
+    top.append(back, el('strong','', 'Web Studio'));
+    const title=el('h2','',tx('How should we build your site?','Jak chceš vytvořit web?'));
+    const choices=el('div','ws-choices');
+    const options=[
+      ['ai',tx('From scratch','Od nuly'),tx('Original design in FigCraft and custom code','Vlastní návrh ve FigCraftu a vlastní kód')],
+      ['static',tx('Static website','Statický web'),tx('HTML, CSS or a starter repository','HTML, CSS nebo repozitář')],
+      ['framer','Framer',tx('Start from a template','Začni ze šablony')],
+      ['reference',tx('Use a reference','Podle předlohy'),tx('Work from a link or screenshot','Podle odkazu nebo snímku')]
+    ];
+    const brief=el('textarea'); brief.rows=2;brief.maxLength=2500;
+    brief.placeholder=tx('What is the site for? Who will use it?','K čemu web slouží a pro koho je?');
+    brief.setAttribute('aria-label',tx('Website brief','Zadání webu'));
+    const link=el('input');link.type='url';link.hidden=true;
+    const style=el('select');style.setAttribute('aria-label',tx('Visual direction','Vizuální styl'));
+    for (const [en,cs] of [['Let AI decide','Výběr nechám na AI'],['Editorial','Redakční'],['Minimal','Minimalistický'],['Bold','Výrazný'],['Playful','Hravý']]) style.append(el('option','',tx(en,cs)));
+    let mode='ai';
+    const browse=btn(tx('Browse Framer templates ↗','Procházet šablony Framer ↗'),'ws-link',()=>window.dispatchEvent(new CustomEvent('czek:br-open',{detail:{url:FRAMER}})));
+    const local=btn(tx('Local HTML builder ↗','Lokální generátor HTML ↗'),'ws-link',()=>ipcRenderer.invoke('oc:openSettings','sites'));
+    const craft=btn(tx('Reference editor ↗','Editor předlohy ↗'),'ws-link',()=>ipcRenderer.invoke('oc:openSettings','craft'));
+    const note=el('div','ws-note');note.setAttribute('role','status');
+    const urls={};
+    function select(id){
+      urls[mode]=link.value;mode=id;link.value=urls[mode]||'';
+      for(const b of choices.children)b.setAttribute('aria-pressed',String(b.dataset.mode===mode));
+      link.hidden=mode==='ai';browse.hidden=mode!=='framer';local.hidden=mode!=='static';craft.hidden=mode!=='reference';
+      link.placeholder=mode==='framer'?tx('Framer template URL','Odkaz na šablonu Framer'):mode==='static'?tx('Starter repository URL (optional)','Odkaz na repozitář (volitelné)'):tx('Reference URL or attach a screenshot in chat','URL předlohy nebo přidej snímek do chatu');
+      link.setAttribute('aria-label',link.placeholder);
+      note.textContent='';
+    }
+    for(const [id,name,desc] of options){
+      const b=btn('','ws-choice',()=>select(id)); b.dataset.mode=id;
+      b.append(el('strong','',name),el('small','',desc));choices.append(b);
+    }
+    const row=el('div','ws-row');
+    const apply=btn(tx('Add to chat →','Přidat do chatu →'),'ws-apply',async()=>{
+      if(link.value&&!link.hidden&&(!link.validity.valid||!/^https?:\/\//i.test(link.value))){link.focus();note.textContent=tx('Use an HTTP or HTTPS link.','Použij odkaz HTTP nebo HTTPS.');return;}
+      if(mode==='framer'&&!link.value){link.focus();note.textContent=tx('Choose a template or paste its link.','Vyber šablonu nebo vlož její odkaz.');return;}
+      if(!brief.value.trim()&&(link.hidden||!link.value)){brief.focus();note.textContent=tx('Describe what you want to make.','Popiš, co chceš vytvořit.');return;}
+      if(current()!=='web-design')await choose('web-design');
+      if(current()!=='web-design'){note.textContent=T('oc.presetFail');return;}
+      const method={
+        ai:tx('Design and build a responsive website from scratch, without a template. Start with a blank FigCraft canvas and create an original desktop and mobile layout. Write custom HTML and CSS from that design.','Navrhni a vytvoř responzivní web od nuly, bez šablony. Začni prázdným plátnem ve FigCraftu. Navrhni vlastní rozvržení pro desktop a mobil a převeď ho do vlastního HTML a CSS.'),
+        static:tx('Build a static HTML and CSS website.','Vytvoř statický web v HTML a CSS.'),
+        framer:tx('Use the Framer workflow for this template. Check access before editing.','Použij postup pro Framer. Před úpravou šablony ověř přístup.'),
+        reference:tx('Design a website inspired by my reference.','Navrhni web podle mé předlohy.')
+      }[mode];
+      const text=[method,brief.value.trim(),link.hidden?'':link.value.trim(),style.selectedIndex?tx('Visual style — ','Vizuální styl — ')+style.value:''].filter(Boolean).join(' · ');
+      const pb=promptBox();
+      if(!pb)return;
+      pb.focus();
+      const sel=window.getSelection();
+      if(pb.isContentEditable && sel){sel.selectAllChildren(pb);sel.collapseToEnd();}
+      const prefix=(pb.innerText||pb.value||'').trim()?' · ':'';
+      if(!document.execCommand('insertText',false,prefix+text)){
+        if(pb.isContentEditable)pb.append(document.createTextNode(prefix+text));else pb.value+=prefix+text;
+        pb.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:prefix+text}));
+      }
+      brief.value=''; link.value=''; style.selectedIndex=0; for(const key of Object.keys(urls))delete urls[key];
+      h.dataset.studio='ready';focusPrompt();
+    });
+    row.append(style,apply);
+    const links=el('div','ws-links');links.append(browse,local,craft);
+    panel.append(top,title,choices,links,link,brief,row,note);
+    const ready=el('div','ws-ready');ready.append(btn('Web Studio','ws-link',()=>{h.dataset.studio='open';brief.focus();}),btn(tx('All skills','Všechny dovednosti'),'ws-link',()=>{delete h.dataset.studio;}));
+    h.append(panel,ready);select('ai');
+    panel.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Escape')back.click();});
+    panel.addEventListener('pointerdown',e=>e.stopPropagation());
+  }
   function render() {
     const h = el('div');
     h.setAttribute('data-czek-presets', '');
     const head = el('div', 'cp-head');
-    head.append(el('div', 'cp-title', T('oc.presetTitle')), el('div', 'cp-hint', T('oc.presetHint')));
+    const title=el('div','brand','Czek ');title.append(el('span','','AI'));
+    h.append(title);
+    head.append(el('div','cp-title',tx('Choose a skill or start typing','Vyber dovednost nebo začni psát')),btn(tx('Settings','Nastavení'),'ws-link',()=>ipcRenderer.invoke('oc:openSettings','general')));
     const grid = el('div', 'cp-grid');
     grid.setAttribute('role', 'radiogroup');
     grid.setAttribute('aria-label', T('oc.presetGroup'));
@@ -826,8 +743,11 @@ function initPresetPicker() {
       b.dataset.agent = p.agent;
       b.style.setProperty('--c', /^#[0-9a-f]{6}$/i.test(p.color || '') ? p.color : '#8A8F98');
       b.title = p.desc || '';
-      b.append(el('span', 'cp-mark'), el('span', 'cp-name', p.name || p.agent), el('span', 'cp-desc', p.tag || ''));
-      b.addEventListener('click', (e) => { if (e.shiftKey && combinable.has(p.agent)) { toggleExtra(p.agent); focusPrompt(); } else choose(p.agent); });
+      b.append(skillIcon(p.agent), el('span', 'cp-name', p.agent==='web-design'?'Web Studio':p.name||p.agent), el('span','cp-desc',p.agent==='web-design'?tx('Web design, static sites, Framer','Webdesign, statické weby, Framer'):p.tag||''));
+      b.addEventListener('click', (e) => { if (e.shiftKey && combinable.has(p.agent)) { toggleExtra(p.agent); focusPrompt(); } else {
+        if(p.agent==='web-design'){h.dataset.studio='open';h.scrollTop=0;}
+        choose(p.agent).then(()=>{if(h.dataset.studio==='open')h.querySelector('.ws textarea')?.focus();});
+      } });
       // náhled: plný popis ve stavovém řádku při najetí / fokusu
       const peek = () => { if (!busy && Date.now() >= failUntil) { status.classList.remove('cp-fail'); status.textContent = p.desc || p.name; shown = 'peek'; } };
       b.addEventListener('mouseenter', peek);
@@ -872,7 +792,7 @@ function initPresetPicker() {
     rules.onclick = () => openRules(status);
     grid.append(rules);
     h.append(head, grid, status);
-    h.append(renderFramer());
+    studio(h);
     return h;
   }
 
@@ -896,22 +816,24 @@ function initPresetPicker() {
       }
     }
     if (!nowNew) {
-      if (host) { host.remove(); host = null; }
-      if (logo) { logo.style.display = ''; logo = null; }
+      document.querySelectorAll('[data-czek-welcome]').forEach(x=>x.removeAttribute('data-czek-welcome'));
+      welcome?.remove();
+      welcome = null;
+      host = null;
       return;
     }
-    const form = promptBox()?.closest('form');
-    if (!form) return;
-    let col = form;
-    while (col && !String(col.className || '').includes('max-w-')) col = col.parentElement;
-    col = col || form.parentElement;
-    if (!host || !host.isConnected) {
+    const dock = promptBox()?.closest('[data-component="session-prompt-dock"]');
+    if (!dock) return;
+    const cover = dock.parentElement.querySelector('div.pb-30.items-center.justify-center.text-center');
+    if (cover && !cover.contains(dock) && !dock.contains(cover)) cover.setAttribute('data-czek-welcome', '');
+    if (!welcome) {
+      welcome = el('div');
+      welcome.setAttribute('data-czek-welcome-panel', '');
       host = render();
       shown = '';
-      const lg = [...col.children].find((c) => !c.contains(form) && (c.matches('svg') || c.querySelector('svg')));
-      if (lg) { lg.style.display = 'none'; logo = lg; }
-      col.insertBefore(host, col.firstChild);
+      welcome.append(host);
     }
+    if (welcome.nextElementSibling !== dock) dock.before(welcome);
     update();
   };
   let queued = false;
@@ -1159,7 +1081,7 @@ function initTeacherSwitch() {
   btn.type = 'button';
   btn.setAttribute('role', 'switch');
   btn.setAttribute('data-czek-teacher', '');
-  btn.title = T('oc.teacherTitle');
+  btn.title = PREFS.lang==='cs'?'Vysvětlit rozhodnutí a ověřit řešení podle zadání':'Explain key decisions and verify the solution against the assignment';
   const track = el('span', 'ct-track');
   track.append(el('span', 'ct-knob'));
   const label = el('span', 'ct-label');
@@ -1169,7 +1091,7 @@ function initTeacherSwitch() {
   const sidOf = () => { const m = location.pathname.match(/\/session\/([\w-]{4,80})/); return m ? m[1] : null; };
   const render = () => {
     btn.setAttribute('aria-checked', String(on));
-    const t = `${T('oc.teacherLabel')}: ${on ? T('oc.teacherOn') : T('oc.teacherOff')}`;
+    const t = PREFS.lang==='cs'?'Pravidla učitele':'Teacher rules';
     if (label.textContent !== t) label.textContent = t;
   };
   const refresh = async () => {
@@ -1203,7 +1125,7 @@ function initTeacherSwitch() {
   const place = () => {
     refresh();
     // nová relace s výběrem presetu (sedí přímo nad promptem): přepínač do hlavičky výběru, jinak plovoucí nad promptem
-    const head = document.querySelector('[data-czek-presets] .cp-head');
+    const head = document.querySelector('[data-zdarma-active]');
     if (head && head.getBoundingClientRect().width > 0) {
       if (btn.parentElement !== head) { head.append(btn); btn.classList.add('ct-inline'); btn.style.left = ''; btn.style.top = ''; }
       if (btn.style.display !== 'inline-flex') btn.style.display = 'inline-flex';
@@ -1232,8 +1154,8 @@ html.czek-fc-open body{margin-right:var(--czek-fc-w,50vw)!important;width:auto!i
 [data-czek-fc] .fc-bar{display:flex;align-items:center;gap:8px;height:36px;padding:0 8px 0 12px;font:500 12px/1 Inter,ui-sans-serif,system-ui,sans-serif;color:var(--text-base,#a0a0a0)}
 [data-czek-fc] .fc-bar b{color:var(--text-strong,#ededed);font-weight:600}
 [data-czek-fc] .fc-sp{flex:1}
-[data-czek-fc] .fc-x{all:unset;width:26px;height:26px;border-radius:7px;display:grid;place-items:center;cursor:pointer;color:var(--text-base,#a0a0a0)}
-[data-czek-fc] .fc-x:hover{color:var(--text-strong,#ededed);background:color-mix(in srgb,var(--text-strong,#ededed) 8%,transparent)}
+[data-czek-fc] .fc-x{all:unset;flex-shrink:0;width:28px;height:28px;border-radius:7px;display:grid;place-items:center;cursor:pointer;font-size:18px;line-height:1;color:var(--text-strong,#ededed);background:color-mix(in srgb,var(--text-strong,#ededed) 7%,transparent)}
+[data-czek-fc] .fc-x:hover{color:#fff;background:color-mix(in srgb,var(--czek-accent,#e05a32) 32%,var(--surface-raised-base,#1c1c1c))}
 [data-czek-fc] .fc-x:focus-visible,[data-czek-fc-btn]:focus-visible{outline:2px solid var(--text-strong,#ededed);outline-offset:2px}
 [data-czek-fc] iframe{flex:1;width:100%;border:0;background:#2c2c2c}
 [data-czek-fc] .fc-msg{flex:1;display:grid;place-items:center;padding:24px;text-align:center;font:13px/1.5 Inter,ui-sans-serif,system-ui,sans-serif;color:var(--text-base,#a0a0a0)}
@@ -1242,7 +1164,14 @@ html.czek-fc-open body{margin-right:var(--czek-fc-w,50vw)!important;width:auto!i
 body>[data-czek-fc-btn]{position:fixed;top:12px;right:56px;z-index:45}
 [data-czek-fc-btn]{order:2;flex-shrink:0;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:0;border-radius:7px;background:var(--surface-raised-base,#1c1c1c);box-shadow:0 0 0 .5px color-mix(in srgb,var(--text-strong,#ededed) 16%,transparent);color:var(--text-base,#a0a0a0);font:500 12px/1 Inter,ui-sans-serif,system-ui,sans-serif;cursor:pointer}
 [data-czek-fc-btn]:hover,[data-czek-fc-btn][aria-pressed="true"]{color:var(--text-strong,#ededed)}
-html.czek-fc-open [data-czek-fc-btn]{display:none}`;
+[data-czek-fc-btn][aria-pressed="true"]{background:color-mix(in srgb,var(--czek-accent,#d97757) 22%,var(--surface-raised-base,#1c1c1c));box-shadow:0 0 0 1px color-mix(in srgb,var(--czek-accent,#d97757) 55%,transparent)}
+[data-czek-fc],[data-czek-br]{top:var(--czek-tools-top,48px)!important;-webkit-app-region:no-drag}
+@media (width < 720px){
+  html:root :is([data-czek-fc],[data-czek-br]){width:100%;min-width:0;max-width:none}
+  html:root:is(.czek-fc-open,.czek-br-open) body{margin-right:0!important}
+  html :is([data-czek-fc] .fc-grip,[data-czek-br] .br-grip){display:none}
+}
+[data-czek-title-lift]{position:fixed!important;top:var(--czek-title-y)!important;left:var(--czek-title-x)!important;width:var(--czek-title-width)!important;max-width:var(--czek-title-width)!important;transform:none!important;z-index:42;-webkit-app-region:no-drag;app-region:no-drag}`;
 // Tlačítka czek-ai patří do hlavičky OpenCode do toku (dřív position:fixed → překryla „Nová relace“ a další prvky).
 // Hlavička se překresluje, proto slot hlídá MutationObserver; bez hlavičky zůstane tlačítko plovoucí (záloha).
 const hdrBtns = [];
@@ -1254,6 +1183,32 @@ function headerSlotPlace() {
   const classic = document.querySelector('header > div.grid > div:last-child > div');
   if (classic) return { row: classic, ref: (kids) => kids[0] || null };
   return null;
+}
+// Keep the native session title (including rename/menu handlers) in the unused
+// classic titlebar lane. Narrow or populated lanes keep the original layout.
+function syncTitleLane() {
+  const root = document.documentElement;
+  const slot = headerSlotPlace();
+  const header = slot?.row.closest('header');
+  const h = header?.getBoundingClientRect();
+  const title = document.querySelector('[data-session-title]');
+  const lane = header?.querySelector(':scope > div.grid > div:nth-child(2)');
+  if (h?.height) root.style.setProperty('--czek-tools-top', Math.ceil(h.bottom) + 'px');
+  if (!title) return;
+  // The classic grid is 1fr / auto / 1fr: the empty center track can be
+  // zero pixels wide. Bound the free space by the *controls*, not that track.
+  const rects = n => n ? [...n.querySelectorAll('button,a,input,[role="tab"],[data-czek-hdr]')].map(e=>e.getBoundingClientRect()).filter(r=>r.width && r.height) : [];
+  const nav = document.querySelector('[data-component="sidebar-nav-desktop"]')?.getBoundingClientRect();
+  const x = Math.ceil(Math.max(h?.left || 0, nav?.right || 0, ...rects(lane?.previousElementSibling).map(r=>r.right))) + 8;
+  const end = Math.min(h?.right || 0, ...[...rects(lane), ...rects(lane?.nextElementSibling)].map(r=>r.left));
+  const width = Math.min(540, Math.floor(end - x - 8));
+  if (!h || !lane || width < 140 || !title.getBoundingClientRect().height) {
+    title.removeAttribute('data-czek-title-lift'); return;
+  }
+  root.style.setProperty('--czek-title-y', Math.max(h.top, h.top + (h.height - title.offsetHeight)/2) + 'px');
+  root.style.setProperty('--czek-title-x', x + 'px');
+  root.style.setProperty('--czek-title-width', width + 'px');
+  title.setAttribute('data-czek-title-lift','');
 }
 function placeHeaderBtns() {
   const at = headerSlotPlace();
@@ -1269,11 +1224,83 @@ let hdrQueued = false;
 function headerBtn(btn) {
   hdrBtns.push(btn); placeHeaderBtns();
   if (hdrBtns.length > 1) return;
+  requestAnimationFrame(syncTitleLane); addEventListener('resize', syncTitleLane);
+  // Opening a dock changes the header width without inserting DOM or resizing the window.
+  new MutationObserver(() => requestAnimationFrame(syncTitleLane))
+    .observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
   new MutationObserver(() => {
     if (hdrQueued) return; hdrQueued = true;
-    requestAnimationFrame(() => { hdrQueued = false; const at = headerSlotPlace(); const s = at?.row.querySelector(':scope > [data-czek-hdr]'); if (!s || hdrBtns.some((b) => b.parentNode !== s)) placeHeaderBtns(); });
+    requestAnimationFrame(() => { hdrQueued = false; syncTitleLane(); const at = headerSlotPlace(); const s = at?.row.querySelector(':scope > [data-czek-hdr]'); if (!s || hdrBtns.some((b) => b.parentNode !== s)) placeHeaderBtns(); });
   }).observe(document.body, { childList: true, subtree: true });
 }
+
+// Delegate to OpenCode's PTY toggle: no second terminal, synthetic shortcut, or shell IPC.
+function initTerminalControl() {
+  const selector = 'button[aria-controls="terminal-panel"][aria-expanded]:not([data-czek-terminal])';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = document.documentElement.lang?.startsWith('en') ? 'Terminal' : 'Termin\u00e1l';
+  btn.setAttribute('data-czek-terminal','');
+  btn.setAttribute('aria-controls','terminal-panel');
+  btn.style.cssText = 'order:3;flex:none;height:26px;padding:0 10px;border:1px solid var(--border-weak-base,#555);border-radius:7px;background:var(--surface-raised-base,#222);color:var(--text-strong,#eee);font:500 12px system-ui;cursor:pointer';
+  const native = () => document.querySelector(selector);
+  const sync = () => {
+    const target = native();
+    const disabled = !target || target.disabled;
+    if (btn.disabled !== disabled) btn.disabled = disabled;
+    if (btn.hidden !== !target) btn.hidden = !target;
+    const value = target?.getAttribute('aria-expanded') === 'true' ? 'true' : 'false';
+    if (btn.getAttribute('aria-expanded') !== value) btn.setAttribute('aria-expanded', value);
+  };
+  btn.addEventListener('click', () => { const target = native(); if (target && !target.disabled) target.click(); sync(); });
+  headerBtn(btn);
+  let queued = false;
+  new MutationObserver(() => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; sync(); }); } })
+    .observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['aria-controls','aria-expanded','disabled']});
+  sync();
+}
+
+// Okno bez horní lišty (src/winFrame.js): systémová tlačítka mají barvu toho, co je pod nimi (hlavička, nastavení, panel).
+ipcRenderer.on('oc:frame-on', (_e, o) => {
+  const under = () => {
+    for (let n = document.elementFromPoint(innerWidth - 12, 12); n; n = n.parentElement) {
+      const c = getComputedStyle(n).backgroundColor;
+      if (c && c !== 'transparent' && !/(,|\/)\s*0\)$/.test(c)) return c;
+    }
+    return getComputedStyle(document.body).backgroundColor;
+  };
+  const cv = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  let last = '', queued = false;
+  const send = () => {
+    queued = false;
+    const raw = under(); if (!raw || raw === last) return;
+    last = raw; cv.clearRect(0, 0, 1, 1); cv.fillStyle = raw; cv.fillRect(0, 0, 1, 1); // oklch() i rgb() → rgb
+    const [r, g, b, a] = cv.getImageData(0, 0, 1, 1).data;
+    if (a > 200) ipcRenderer.send('oc:frame-color', `rgb(${r}, ${g}, ${b})`);
+  };
+  const soon = () => { if (!queued) { queued = true; requestAnimationFrame(send); } };
+  new MutationObserver(soon).observe(document.documentElement, { attributes: true });
+  new MutationObserver(soon).observe(document.body, { childList: true, attributes: true });
+  setInterval(soon, 1500); soon();
+  if (o?.menu && !document.querySelector('[data-czek-menu-btn]')) {
+    const b = document.createElement('button');
+    b.setAttribute('data-czek-menu-btn', ''); b.textContent = 'Menu';
+    b.style.cssText = 'all:unset;box-sizing:border-box;height:26px;padding:0 10px;border-radius:7px;font:500 12px/26px Inter,ui-sans-serif,system-ui,sans-serif;color:var(--text-strong);cursor:pointer';
+    b.addEventListener('click', () => ipcRenderer.send('oc:menu')); headerBtn(b);
+  }
+});
+
+let frameStatus = null;
+ipcRenderer.on('oc:frame-status', (_e, text) => {
+  if (!frameStatus) {
+    if (!text) return;
+    frameStatus = document.createElement('span');
+    frameStatus.setAttribute('data-czek-status', ''); frameStatus.setAttribute('role', 'status');
+    frameStatus.style.cssText = 'font:500 12px/26px Inter,ui-sans-serif,system-ui,sans-serif;color:var(--text-base);white-space:nowrap;padding:0 6px';
+    headerBtn(frameStatus);
+  }
+  frameStatus.textContent = String(text || ''); frameStatus.hidden = !text;
+});
 
 function initFigcraftDock() {
   if (window.__CZEK_WEB__) return; // ve VS Code (webový most) agent rám panelu nevidí → jen v okně czek-ai
@@ -1282,8 +1309,10 @@ function initFigcraftDock() {
   document.head.append(style);
   const W_KEY = 'czek-fc-w';
   let w = 0; try { w = Number(localStorage.getItem(W_KEY)) || 0; } catch {}
-  const setW = (px) => { w = Math.max(360, Math.min(innerWidth - 360, Math.round(px))); document.documentElement.style.setProperty('--czek-fc-w', w + 'px'); };
-  setW(w || innerWidth * 0.55);
+  const fitW = (px) => Math.max(360, Math.min(innerWidth - 360, Math.round(px)));
+  const layoutW = () => document.documentElement.style.setProperty('--czek-fc-w', fitW(w || innerWidth * 0.55) + 'px');
+  const setW = (px) => { w = fitW(px); layoutW(); };
+  layoutW();
   const dock = el('div'); dock.setAttribute('data-czek-fc', '');
   const bar = el('div', 'fc-bar');
   const title = el('b', '', T('oc.fcTitle'));
@@ -1292,41 +1321,75 @@ function initFigcraftDock() {
   const body = el('div', 'fc-msg', T('oc.fcLoading'));
   const grip = el('div', 'fc-grip');
   dock.append(grip, bar, body);
-  const btn = el('button'); btn.type = 'button'; btn.setAttribute('data-czek-fc-btn', ''); btn.textContent = T('oc.fcTitle'); btn.title = T('oc.fcBtnTitle');
-  document.body.append(dock); headerBtn(btn);
-  let frame = null; let url = null;
+  const btn = el('button'); btn.type = 'button'; btn.setAttribute('data-czek-fc-btn', ''); btn.setAttribute('aria-pressed', 'false'); btn.textContent = T('oc.fcTitle'); btn.title = T('oc.fcBtnTitle');
+  document.body.append(dock); headerBtn(btn); initTerminalControl();
+  const root = document.documentElement;
+  const isOpen = () => root.classList.contains('czek-fc-open');
+  let frame = null; let url = null; let version = 0; let loadedTimer = null;
   const mount = (u) => {
     if (!u) return;
     url = u;
-    if (frame && frame.src === u) return;
-    frame = document.createElement('iframe');
-    frame.title = T('oc.fcTitle');
-    frame.allow = 'clipboard-read; clipboard-write; fullscreen';
-    frame.addEventListener('load', () => { let n = 0; const t = setInterval(() => { ipcRenderer.invoke('fc:loaded').catch(() => {}); if (++n > 40) clearInterval(t); }, 1500); });
-    frame.src = u;
-    body.replaceWith(frame);
+    if (frame?.getAttribute('src') === u) return;
+    if (loadedTimer !== null) { clearInterval(loadedTimer); loadedTimer = null; }
+    if (!frame) {
+      frame = document.createElement('iframe');
+      frame.title = T('oc.fcTitle');
+      frame.allow = 'clipboard-read; clipboard-write; fullscreen';
+      frame.addEventListener('load', () => {
+        if (loadedTimer !== null) clearInterval(loadedTimer);
+        let n = 0;
+        loadedTimer = setInterval(() => {
+          ipcRenderer.invoke('fc:loaded').catch(() => {});
+          if (++n > 40) { clearInterval(loadedTimer); loadedTimer = null; }
+        }, 1500);
+      });
+      frame.src = u;
+      body.replaceWith(frame);
+    } else frame.src = u;
   };
   const open = async (u) => {
-    document.documentElement.classList.add('czek-fc-open');
+    const request = ++version;
+    root.classList.add('czek-fc-open');
     btn.setAttribute('aria-pressed', 'true');
-    mount(u || url || await ipcRenderer.invoke('fc:url').catch(() => null));
-    if (!url) body.textContent = T('oc.fcDownloading');
+    if (u || url) { mount(u || url); return; }
+    const resolved = await ipcRenderer.invoke('fc:url').catch(() => null);
+    if (version !== request || !isOpen()) return;
+    if (resolved) mount(resolved);
+    else body.textContent = T('oc.fcDownloading');
   };
-  const hide = () => { document.documentElement.classList.remove('czek-fc-open'); btn.setAttribute('aria-pressed', 'false'); };
-  btn.addEventListener('click', () => open());
-  close.addEventListener('click', hide);
+  const hide = () => { ++version; root.classList.remove('czek-fc-open'); btn.setAttribute('aria-pressed', 'false'); };
+  btn.setAttribute('aria-pressed', 'false');
+  btn.addEventListener('click', () => (isOpen() ? hide() : open()));
+  close.addEventListener('click', () => { hide(); btn.focus(); });
   ipcRenderer.on('fc:show', (_e, u) => open(u));
-  ipcRenderer.on('fc:toggle', (_e, u) => (document.documentElement.classList.contains('czek-fc-open') ? hide() : open(u)));
-  ipcRenderer.on('fc:url', (_e, u) => { if (document.documentElement.classList.contains('czek-fc-open')) mount(u); else url = u; });
-  ipcRenderer.on('fc:error', (_e, msg) => { if (!frame) body.textContent = T('oc.fcError', { err: String(msg || '') }); });
-  grip.addEventListener('pointerdown', (e) => {
-    e.preventDefault(); grip.setPointerCapture(e.pointerId);
-    if (frame) frame.style.pointerEvents = 'none';
-    const mv = (m) => setW(innerWidth - m.clientX);
-    const up = () => { grip.removeEventListener('pointermove', mv); grip.removeEventListener('pointerup', up); if (frame) frame.style.pointerEvents = ''; try { localStorage.setItem(W_KEY, String(w)); } catch {} };
-    grip.addEventListener('pointermove', mv); grip.addEventListener('pointerup', up);
+  ipcRenderer.on('fc:toggle', (_e, u) => (isOpen() ? hide() : open(u)));
+  ipcRenderer.on('fc:url', (_e, u) => {
+    if (!u) return;
+    ++version;
+    if (isOpen()) mount(u); else url = u;
   });
-  addEventListener('resize', () => setW(w));
+  ipcRenderer.on('fc:error', (_e, msg) => { if (!frame) body.textContent = T('oc.fcError', { err: String(msg || '') }); });
+  let dragging = false;
+  grip.addEventListener('pointerdown', (e) => {
+    if (dragging || e.button !== 0) return;
+    const id = e.pointerId;
+    try { grip.setPointerCapture(id); } catch { return; }
+    e.preventDefault(); dragging = true;
+    if (frame) frame.style.pointerEvents = 'none';
+    const endEvents = ['pointerup', 'pointercancel', 'lostpointercapture'];
+    const mv = (m) => { if (m.pointerId === id) setW(innerWidth - m.clientX); };
+    const finish = (m) => {
+      if (m.pointerId !== id) return;
+      grip.removeEventListener('pointermove', mv);
+      for (const type of endEvents) grip.removeEventListener(type, finish);
+      dragging = false;
+      if (frame) frame.style.pointerEvents = '';
+      try { localStorage.setItem(W_KEY, String(w)); } catch {}
+    };
+    grip.addEventListener('pointermove', mv);
+    for (const type of endEvents) grip.addEventListener(type, finish);
+  });
+  addEventListener('resize', layoutW);
 }
 
 // ------------------------------------------------------------ Prohlížeč pro agenta (src/browserMain.js)
@@ -1340,8 +1403,10 @@ html.czek-br-open body{margin-right:var(--czek-br-w,48vw)!important;width:auto!i
 [data-czek-br] .br-bar b{color:var(--text-strong,#ededed);font-weight:600;margin-right:4px}
 [data-czek-br] .br-url{flex:1;min-width:0;height:24px;padding:0 8px;border:0;border-radius:7px;background:var(--surface-raised-base,#1c1c1c);color:var(--text-strong,#ededed);font:12px/24px ui-monospace,SFMono-Regular,Menlo,monospace;outline:none}
 [data-czek-br] .br-url:focus-visible{box-shadow:0 0 0 1.5px var(--text-strong,#ededed)}
-[data-czek-br] .br-b{all:unset;width:26px;height:26px;border-radius:7px;display:grid;place-items:center;cursor:pointer;color:var(--text-base,#a0a0a0);font-size:14px}
+[data-czek-br] .br-b{all:unset;flex-shrink:0;width:28px;height:28px;border-radius:7px;display:grid;place-items:center;cursor:pointer;color:var(--text-base,#a0a0a0);font-size:15px;line-height:1}
 [data-czek-br] .br-b:hover{color:var(--text-strong,#ededed);background:color-mix(in srgb,var(--text-strong,#ededed) 8%,transparent)}
+[data-czek-br] .br-x{font-size:18px;color:var(--text-strong,#ededed);background:color-mix(in srgb,var(--text-strong,#ededed) 7%,transparent)}
+[data-czek-br] .br-x:hover{color:#fff;background:color-mix(in srgb,var(--czek-accent,#e05a32) 32%,var(--surface-raised-base,#1c1c1c))}
 [data-czek-br] .br-b:focus-visible,[data-czek-br-btn]:focus-visible,[data-czek-br] .br-done:focus-visible{outline:2px solid var(--text-strong,#ededed);outline-offset:2px}
 [data-czek-br] .br-hand{display:none;align-items:center;gap:10px;padding:10px 12px;font:13px/1.45 Inter,ui-sans-serif,system-ui,sans-serif;color:var(--text-strong,#ededed);background:color-mix(in srgb,#e5a50a 16%,var(--background-base,#0c0c0c));border-top:1px solid color-mix(in srgb,#e5a50a 45%,transparent);border-bottom:1px solid color-mix(in srgb,#e5a50a 45%,transparent)}
 [data-czek-br].br-handoff .br-hand{display:flex}
@@ -1362,8 +1427,9 @@ html.czek-br-open body{margin-right:var(--czek-br-w,48vw)!important;width:auto!i
 body>[data-czek-br-btn]{position:fixed;top:12px;right:var(--czek-br-btn-r,140px);z-index:45}
 [data-czek-br-btn]{order:1;flex-shrink:0;white-space:nowrap;display:inline-flex;align-items:center;height:26px;padding:0 10px;border:0;border-radius:7px;background:var(--surface-raised-base,#1c1c1c);box-shadow:0 0 0 .5px color-mix(in srgb,var(--text-strong,#ededed) 16%,transparent);color:var(--text-base,#a0a0a0);font:500 12px/1 Inter,ui-sans-serif,system-ui,sans-serif;cursor:pointer}
 [data-czek-br-btn]:hover,[data-czek-br-btn][aria-pressed="true"]{color:var(--text-strong,#ededed)}
+[data-czek-br-btn][aria-pressed="true"]{background:color-mix(in srgb,var(--czek-accent,#d97757) 22%,var(--surface-raised-base,#1c1c1c));box-shadow:0 0 0 1px color-mix(in srgb,var(--czek-accent,#d97757) 55%,transparent)}
 [data-czek-br] .br-done[hidden]{display:none}
-html.czek-br-open [data-czek-br-btn],html.czek-fc-open [data-czek-br-btn]{display:none}`;
+`;
 function initBrowserDock() {
   if (window.__CZEK_WEB__) return; // webový most (VS Code): nativní view tam není
   const style = document.createElement('style');
@@ -1372,12 +1438,14 @@ function initBrowserDock() {
   const root = document.documentElement;
   const W_KEY = 'czek-br-w';
   let w = 0; try { w = Number(localStorage.getItem(W_KEY)) || 0; } catch {}
-  const setW = (px) => { w = Math.max(360, Math.min(innerWidth - 360, Math.round(px))); root.style.setProperty('--czek-br-w', w + 'px'); };
-  setW(w || innerWidth * 0.48);
+  const fitW = (px) => Math.max(360, Math.min(innerWidth - 360, Math.round(px)));
+  const layoutW = () => root.style.setProperty('--czek-br-w', fitW(w || innerWidth * 0.48) + 'px');
+  const setW = (px) => { w = fitW(px); layoutW(); };
+  layoutW();
   const dock = el('div'); dock.setAttribute('data-czek-br', '');
   const bar = el('div', 'br-bar');
   const mk = (txt, title) => { const b = el('button', 'br-b', txt); b.type = 'button'; b.title = title; b.setAttribute('aria-label', title); return b; };
-  const back = mk('\u2190', T('oc.brBack')); const reload = mk('\u21bb', T('oc.brReload')); const close = mk('\u00d7', T('oc.brClose'));
+  const back = mk('\u2190', T('oc.brBack')); const reload = mk('\u21bb', T('oc.brReload')); const close = mk('\u00d7', T('oc.brClose')); close.classList.add('br-x');
   const url = document.createElement('input'); url.className = 'br-url'; url.spellcheck = false; url.placeholder = 'https://…'; url.setAttribute('aria-label', T('oc.brUrl'));
   bar.append(el('b', '', T('oc.brTitle')), back, reload, url, close);
   const hand = el('div', 'br-hand'); const handText = el('span', '', ''); const done = el('button', 'br-done', T('oc.brDone')); done.type = 'button';
@@ -1424,7 +1492,7 @@ function initBrowserDock() {
     if (!document.execCommand('insertText', false, pre + text)) { pb.append(document.createTextNode(pre + text)); pb.dispatchEvent(new InputEvent('input', { bubbles: true })); }
     return true;
   };
-  const toAgent = (text) => { window.dispatchEvent(new CustomEvent('czek:preset', { detail: { agent: 'web-design' } })); setTimeout(() => insertPrompt(text), 400); };
+  const toAgent = (text, isCurrent = () => true) => { window.dispatchEvent(new CustomEvent('czek:preset', { detail: { agent: 'web-design' } })); setTimeout(() => { if (isCurrent()) insertPrompt(text); }, 400); };
   const frBuild = () => { if (frCur) toAgent(T('oc.frBuildBrief', { title: frCur.title, url: frCur.url, preview: frCur.preview ? ` – ${T('oc.frPreviewAt')} ${frCur.preview}` : '' })); };
   const frLoggedIn = () => frAuth.status === 'connected';
   // proužek „otevřel jsem to v tvém prohlížeči“ (stejné místo jako předání, bez tlačítka), sám za minutu zmizí
@@ -1462,8 +1530,8 @@ function initBrowserDock() {
     if (frCur.kind === 'page' && frCur.remix && frLoggedIn()) { ipcRenderer.invoke('open:external', frCur.remix); notice(T('oc.frRemixOut')); return; }
     if (frCur.kind !== 'list') frBuild();
   });
-  window.addEventListener('czek:br-open', (e) => { const u = e.detail?.url; if (!/^https:\/\//.test(u || '')) return; open(); ipcRenderer.send('br:nav', { type: 'url', url: u }); });
-  const btn = el('button'); btn.type = 'button'; btn.setAttribute('data-czek-br-btn', ''); btn.textContent = T('oc.brTitle'); btn.title = T('oc.brBtnTitle');
+  window.addEventListener('czek:br-open', (e) => { const u = e.detail?.url; if (!/^https:\/\//.test(u || '')) return; ++addressIntent; open(); ipcRenderer.send('br:nav', { type: 'url', url: u }); });
+  const btn = el('button'); btn.type = 'button'; btn.setAttribute('data-czek-br-btn', ''); btn.setAttribute('aria-pressed', 'false'); btn.textContent = T('oc.brTitle'); btn.title = T('oc.brBtnTitle');
   document.body.append(dock); headerBtn(btn);
   const fcBtn = () => document.querySelector('[data-czek-fc-btn]');
   const placeBtn = () => { const f = fcBtn(); root.style.setProperty('--czek-br-btn-r', (f && f.offsetWidth ? 56 + f.offsetWidth + 8 : 56) + 'px'); };
@@ -1474,11 +1542,18 @@ function initBrowserDock() {
     const r = view.getBoundingClientRect();
     ipcRenderer.send('br:rect', { open: true, x: r.left, y: r.top, w: r.width, h: r.height });
   };
-  const open = () => { root.classList.remove('czek-fc-open'); root.classList.add('czek-br-open'); btn.setAttribute('aria-pressed', 'true'); requestAnimationFrame(() => requestAnimationFrame(report)); };
-  const hide = () => { root.classList.remove('czek-br-open'); btn.setAttribute('aria-pressed', 'false'); report(); };
+  let browserStateVersion = 0;
+  let addressIntent = 0;
+  let submittingAddress = false;
+  const syncAddress = (s = frLast) => {
+    url.value = s?.url && s.url !== 'about:blank' ? s.url : '';
+  };
+  url.addEventListener('blur', () => { if (!submittingAddress) syncAddress(); });
+  const open = () => { ++browserStateVersion; root.classList.remove('czek-fc-open'); fcBtn()?.setAttribute('aria-pressed', 'false'); root.classList.add('czek-br-open'); btn.setAttribute('aria-pressed', 'true'); requestAnimationFrame(() => requestAnimationFrame(report)); };
+  const hide = () => { ++browserStateVersion; ++addressIntent; root.classList.remove('czek-br-open'); btn.setAttribute('aria-pressed', 'false'); report(); };
   const apply = (s) => {
     if (!s) return;
-    if (document.activeElement !== url) url.value = s.url && s.url !== 'about:blank' ? s.url : '';
+    if (document.activeElement !== url) syncAddress(s);
     view.textContent = s.url && s.url !== 'about:blank' ? '' : T('oc.brEmpty');
     const wasFr = !!frCur;
     frLast = s;
@@ -1506,34 +1581,75 @@ function initBrowserDock() {
     strip();
     reload.textContent = s.loading ? '\u00b7\u00b7\u00b7' : '\u21bb';
   };
-  btn.addEventListener('click', () => { open(); ipcRenderer.invoke('br:state').then(apply).catch(() => {}); });
-  close.addEventListener('click', hide);
-  back.addEventListener('click', () => ipcRenderer.send('br:nav', { type: 'back' }));
-  reload.addEventListener('click', () => ipcRenderer.send('br:nav', { type: 'reload' }));
+  btn.setAttribute('aria-pressed', 'false');
+  btn.addEventListener('click', () => {
+    if (isOpen()) { hide(); return; }
+    open();
+    const version = browserStateVersion;
+    ipcRenderer.invoke('br:state').then((state) => {
+      if (isOpen() && version === browserStateVersion) apply(state);
+    }).catch(() => {});
+  });
+  close.addEventListener('click', () => { hide(); btn.focus(); });
+  back.addEventListener('click', () => { ++addressIntent; ipcRenderer.send('br:nav', { type: 'back' }); });
+  reload.addEventListener('click', () => { ++addressIntent; ipcRenderer.send('br:nav', { type: 'reload' }); });
   url.addEventListener('keydown', async (e) => {
-    if (e.key !== 'Enter') return; let u = url.value.trim(); if (!u) return; if (!/^https?:\/\//i.test(u)) u = 'https://' + u; url.blur();
+    // Let the input method handle its key, including a final VK_PROCESSKEY.
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      syncAddress();
+      return;
+    }
+    if (e.key !== 'Enter') return;
+    const draft = url.value;
+    let u = draft.trim();
+    if (!u || !isOpen()) return;
+    const intent = ++addressIntent;
+    const route = location.pathname;
+    const isCurrent = () => intent === addressIntent && isOpen() && route === location.pathname;
+    if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+    // Leave the submitted address visible until the browser reports navigation.
+    submittingAddress = true;
+    try { url.blur(); } finally { submittingAddress = false; }
     // adresa Framer projektu z prohlížeče uživatele: panel přihlášený není → rovnou zadání pro agenta (Framer MCP)
     if (/^https:\/\/(www\.)?framer\.com\/projects\/[^/]+/i.test(u)) {
       const r = await ipcRenderer.invoke('fr:status', curDir()).catch(() => null);
-      if (r?.status === 'connected') { notice(''); toAgent(T('oc.frEditBrief', { url: u })); return; }
+      if (!isCurrent()) return;
+      if (r?.status === 'connected') {
+        if (document.activeElement !== url && url.value === draft) syncAddress();
+        notice(''); toAgent(T('oc.frEditBrief', { url: u }), isCurrent); return;
+      }
     }
     ipcRenderer.send('br:nav', { type: 'url', url: u });
   });
   done.addEventListener('click', () => ipcRenderer.send('br:done'));
   ipcRenderer.on('br:show', (_e, s) => { open(); apply(s); });
-  ipcRenderer.on('br:state', (_e, s) => apply(s));
+  ipcRenderer.on('br:state', (_e, s) => { if (s) { ++browserStateVersion; apply(s); } });
   ipcRenderer.on('br:external', () => notice(T('oc.brExternal')));
   // „Pokračovat přes Google“ na Frameru v panelu → rovnou přihlášení účtu v prohlížeči
   ipcRenderer.on('br:framer-login', () => frSignIn());
   // plátno a prohlížeč sdílí pravý okraj: otevření plátna prohlížeč zavře
   new MutationObserver(() => { if (root.classList.contains('czek-fc-open') && isOpen()) hide(); placeBtn(); }).observe(root, { attributes: true, attributeFilter: ['class'] });
   grip.addEventListener('pointerdown', (e) => {
-    e.preventDefault(); grip.setPointerCapture(e.pointerId); dragging = true; report();
-    const mv = (m) => setW(innerWidth - m.clientX);
-    const up = () => { grip.removeEventListener('pointermove', mv); grip.removeEventListener('pointerup', up); dragging = false; try { localStorage.setItem(W_KEY, String(w)); } catch {} report(); };
-    grip.addEventListener('pointermove', mv); grip.addEventListener('pointerup', up);
+    if (dragging || e.button !== 0) return;
+    const id = e.pointerId;
+    try { grip.setPointerCapture(id); } catch { return; }
+    e.preventDefault(); dragging = true; report();
+    const endEvents = ['pointerup', 'pointercancel', 'lostpointercapture'];
+    const mv = (m) => { if (m.pointerId === id) setW(innerWidth - m.clientX); };
+    const finish = (m) => {
+      if (m.pointerId !== id) return;
+      grip.removeEventListener('pointermove', mv);
+      for (const type of endEvents) grip.removeEventListener(type, finish);
+      dragging = false;
+      try { localStorage.setItem(W_KEY, String(w)); } catch {}
+      report();
+    };
+    grip.addEventListener('pointermove', mv);
+    for (const type of endEvents) grip.addEventListener(type, finish);
   });
-  addEventListener('resize', () => { setW(w); report(); });
+  addEventListener('resize', () => { layoutW(); report(); });
   new ResizeObserver(() => report()).observe(view);
   setTimeout(placeBtn, 500); setTimeout(placeBtn, 3000);
 }
@@ -1592,7 +1708,7 @@ function initBlankWatch() {
   let card = null; let auto = false; let busy = false;
   // obsah OpenCode bez vlastních prvků czek-ai (tento stav, přehrávač, lišty) – jinak by se stav sám „vyplnil“ a blikal
   // noscript: jeho text („You need to enable JavaScript…“) innerText vrací, i když se nekreslí → prázdná stránka by nebyla prázdná
-  const OWN = 'script,style,noscript,[data-czek-blank],[data-czek-video],[data-czek-upgrade],[data-czek-teacher],[data-czek-br],[data-czek-br-btn],[data-czek-hdr],[data-czek-fc],[data-czek-fc-btn],dialog[data-czek-cpe]';
+  const OWN = 'script,style,noscript,[data-czek-blank],[data-czek-video],[data-czek-upgrade],[data-czek-teacher],[data-czek-br],[data-czek-br-btn],[data-czek-hdr],[data-czek-menu-btn],[data-czek-status],[data-zdarma-active],[data-czek-fc],[data-czek-fc-btn],[data-czek-brainstorm],dialog[data-czek-cpe]';
   const empty = () => {
     const b = document.body;
     if (!b) return true;
@@ -1637,9 +1753,181 @@ function initBlankWatch() {
   setInterval(tick, 1000);
 }
 
+// Keep native tool views in their original positions. Only their visibility and an
+// adjacent disclosure are owned by Czek AI, so OpenCode can keep streaming into them.
+const ACTIVITY_CSS = `
+[data-czek-activity-hidden]{display:none!important}
+[data-czek-activity-quiet]{min-height:1px!important;padding-top:0!important;padding-bottom:0!important}
+[data-czek-activity]{display:flex;align-items:center;gap:8px;max-width:100%;margin:2px 0;padding:4px 7px;border:0;border-radius:6px;background:transparent;color:var(--text-base,#a0a0a0);font:inherit;text-align:start;cursor:pointer}
+[data-czek-activity]:hover{background:var(--surface-base-hover,#2f2f2f);color:var(--text-strong,#eee)}
+[data-czek-activity]:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+[data-czek-activity] .czek-activity-name{color:var(--text-strong,#eee);font-weight:550}
+[data-czek-activity] .czek-activity-arrow{font-size:14px;line-height:1}
+[data-czek-activity][aria-expanded=true] .czek-activity-arrow{transform:rotate(90deg)}
+`;
+const TOOL_ROW = '[data-component="tool-part-wrapper"]';
+const ASSISTANT_TIMELINE = '[data-slot="session-turn-assistant-content"]';
+const TOOL_LABEL = '[data-slot="basic-tool-tool-title"]';
+function activityKind(row) {
+  // Questions, requests for permission and failures keep their original, visible controls.
+  if (row.querySelector('[data-component="tool-error-card-icon"], [data-component*="permission"], [data-component*="question"], [data-slot^="permission-"], [data-slot^="question-"], [role=alert]')) return null;
+  const head = row.querySelector('[data-component="tool-trigger"]');
+  const title = head?.querySelector(TOOL_LABEL)?.textContent || head?.querySelector('[data-component="tool-status-title"]')?.textContent || '';
+  const label = title.normalize('NFD').replace(/\p{M}/gu,'').trim().toLowerCase();
+  const text = (head?.textContent || '').slice(0, 400);
+  const design = /\b(?:design|figcraft|css_(?:inspect|find|conditions))\b/.test(label);
+  if (/\b(?:question|permission|otazka|povoleni)\b/.test(label)) return null;
+  if (design) return 'ui';
+  if (/^(?:write|edit|apply patch|upravit|upravuje|napiste|zapisuje|zapise)\b/.test(label) ||
+      row.querySelector('[data-component="edit-tool"],[data-component="write-tool"],[data-component="apply-patch-tool"]')) {
+    return /\.(?:html?|css|scss|tsx|jsx|vue|svelte|astro)\b/i.test(text) ? 'ui' : 'files';
+  }
+  const shell = head?.querySelector('[data-component="shell-submessage"]');
+  if (shell || /^(?:bash|shell|terminal|powershell|prikaz)\b/.test(label)) {
+    return /\b(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|lint|check|build|typecheck)|node\s+--(?:test|check)|cargo\s+(?:check|test|build)|pytest|vitest|playwright test)\b/i.test(shell?.textContent || text) ? 'checks' : 'shell';
+  }
+  if (/\b(?:browser(?:_js)?|open page|websearch|webfetch|web search|fetch|search web)\b/i.test(label)) return 'web';
+  return title.trim() ? 'tools' : null;
+}
+
+function initActivities() {
+  const tx = (en, cs) => PREFS.lang === 'cs' ? cs : en;
+  const style = document.createElement('style'); style.textContent = ACTIVITY_CSS; document.head.append(style);
+  const labels = {
+    ui: tx('Updating UI', 'Upravuji vzhled UI'),
+    files: tx('Editing files', 'Upravuji soubory'),
+    checks: tx('Running checks', 'Ověřuji výsledek'),
+    shell: tx('Running commands', 'Spouštím příkazy'),
+    web: tx('Working in the browser', 'Pracuji v prohlížeči'),
+    tools: tx('Using tools', 'Pracuji s nástroji'),
+    mixed: tx('Actions', 'Akce'),
+  };
+  const rendered = new Map();
+  const expanded = new Set();
+  const locales = new Intl.PluralRules(PREFS.lang === 'cs' ? 'cs' : 'en');
+  const labelCount = (n) => n + ' ' + tx(n === 1 ? 'action' : 'actions', ({one:'akce',few:'akce',other:'akcí'})[locales.select(n)]);
+  const setGroup = (group) => {
+    const open = expanded.has(group.id);
+    group.button.setAttribute('aria-expanded', String(open));
+    for (const { row, nativeSlot } of group.items) {
+      row.toggleAttribute('data-czek-activity-hidden', !open);
+      if (nativeSlot && row !== group.items[0].row) nativeSlot.toggleAttribute('data-czek-activity-quiet', !open);
+    }
+  };
+  const titleFor = (group, kind) => {
+    const active = group.items.some(({row}) => row.querySelector('[data-run="true"], [data-component="tool-status-title"][data-active=true]'));
+    const count = labelCount(group.items.length) + (active ? ' · ' + tx('running','probíhá') : '');
+    const text = labels[kind] || labels.mixed;
+    if (group.label.textContent !== text) group.label.textContent = text;
+    if (group.count.textContent !== count) group.count.textContent = count;
+  };
+  const addGroup = (first) => {
+    const button = el('button');
+    button.type = 'button'; button.setAttribute('data-czek-activity','');
+    const arrow = el('span','czek-activity-arrow','›'); arrow.setAttribute('aria-hidden','true');
+    const label = el('span','czek-activity-name'), count = el('span');
+    button.append(arrow,label,count);
+    const group = { button,label,count,items:[],id:null };
+    button.addEventListener('click', () => {
+      if (expanded.has(group.id)) expanded.delete(group.id);
+      else {
+        expanded.add(group.id);
+        if (expanded.size > 200) expanded.delete(expanded.keys().next().value);
+      }
+      setGroup(group);
+    });
+    first.before(button);
+    rendered.set(first, group);
+    return group;
+  };
+  const isVisibleBreak = (slot) => !!(
+    slot.textContent.trim().length > 0 ||
+    slot.querySelector('button,input,textarea,select,img,svg,[role=alert]')
+  );
+  const sync = () => {
+    const timelines = new Map();
+    for (const row of document.querySelectorAll(ASSISTANT_TIMELINE + ' ' + TOOL_ROW)) {
+      if (row.parentElement.closest(TOOL_ROW)) continue;
+      const container = row.closest('[data-timeline-row="AssistantPart"]');
+      const nativeSlot = container?.querySelectorAll(TOOL_ROW).length === 1 ? container : null;
+      let slot = nativeSlot || row;
+      const viewport = slot.closest('[data-timeline-virtual-content]');
+      while (viewport && nativeSlot && slot.parentElement !== viewport) slot = slot.parentElement;
+      const parent = slot.parentElement;
+      if (!timelines.has(parent)) timelines.set(parent, new Map());
+      timelines.get(parent).set(slot, { row, nativeSlot });
+    }
+    const seen = new Set();
+    const grouped = new Set();
+    const quiet = new Set();
+    for (const [parent, items] of timelines) {
+      let run = [];
+      let kinds = new Set();
+      const flush = () => {
+        if (!run.length) return;
+        const first = run[0].row;
+        const group = rendered.get(first) || addGroup(first);
+        group.items = run;
+        group.id = first.dataset.timelinePartId || first;
+        if (group.button.nextElementSibling !== first) first.before(group.button);
+        titleFor(group, kinds.size === 1 ? [...kinds][0] : 'mixed');
+        setGroup(group);
+        seen.add(first);
+        for (const { row, nativeSlot } of run) {
+          grouped.add(row);
+          if (row !== first && nativeSlot) quiet.add(nativeSlot);
+        }
+        run = [];
+        kinds = new Set();
+      };
+      for (const slot of [...parent.children]) {
+        if (slot.hasAttribute('data-czek-activity')) continue;
+        const item = items.get(slot);
+        if (item) {
+          const next = activityKind(item.row);
+          if (!next) { flush(); continue; } // errors, permissions, questions stay visible
+          run.push(item);
+          kinds.add(next);
+          continue;
+        }
+        // Only split the single box on visible content (e.g. assistant text, user message), not empty step wrappers.
+        if (isVisibleBreak(slot)) flush();
+      }
+      flush();
+    }
+    for (const [first, group] of rendered) {
+      if (seen.has(first)) continue;
+      group.button.remove();
+      rendered.delete(first);
+    }
+    for (const row of document.querySelectorAll('[data-czek-activity-hidden]')) {
+      if (!grouped.has(row)) row.removeAttribute('data-czek-activity-hidden');
+    }
+    for (const slot of document.querySelectorAll('[data-czek-activity-quiet]')) {
+      if (!quiet.has(slot)) slot.removeAttribute('data-czek-activity-quiet');
+    }
+  };
+  let queued = false;
+  const schedule = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; sync(); });
+  };
+  const relevant = node => node.nodeType === 1 &&
+    (node.matches(ASSISTANT_TIMELINE) || node.querySelector(ASSISTANT_TIMELINE));
+  new MutationObserver(records => {
+    if (records.some(r => {
+      const target = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+      return !!target?.closest(ASSISTANT_TIMELINE) ||
+        (r.type === 'childList' && [...r.addedNodes, ...r.removedNodes].some(relevant));
+    })) schedule();
+  }).observe(document.body, {childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['data-run','data-active','data-timeline-part-id']});
+  sync();
+}
+
 // každá část zvlášť: chyba jedné (např. v prohlížeči přes most bez Electronu) nesmí vypnout ostatní
 window.addEventListener('DOMContentLoaded', () => {
-  for (const f of [initLimits, initActive, initModelPopupBar, initNoModelsWatch, initVideoDock, initUpgradeBar, initBrainstormCard, initPresetPicker, initTeacherSwitch, initVscodeInsert, initBlankWatch, initFigcraftDock, initBrowserDock]) {
+  for (const f of [initActive, initNoModelsWatch, initVideoDock, initUpgradeBar, initBrainstormCard, initPresetPicker, initTeacherSwitch, initVscodeInsert, initActivities, initBlankWatch, initFigcraftDock, initBrowserDock]) {
     try { f(); } catch (e) { try { console.error('[czek-ai]', f.name, e); window.__czekErr = `${f.name}: ${e && e.message}`; } catch {} }
   }
 });

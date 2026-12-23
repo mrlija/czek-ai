@@ -82,6 +82,19 @@ function render(s) {
     return tr;
   }, 'mon.noAlerts', 3);
 
+  const fmtUsd = (v) => (v == null ? '–' : '$' + Number(v).toFixed(v < 1 ? 4 : 2));
+  const u = s.usage;
+  $('usage-sum').textContent = u && u.calls
+    ? t('mon.usageSum', { calls: u.calls, ok: u.ok, tokIn: u.tokensIn.toLocaleString('cs-CZ'), tokOut: u.tokensOut.toLocaleString('cs-CZ'), cache: u.cacheHitPct == null ? '–' : u.cacheHitPct + ' %' })
+    : t('mon.usageEmpty');
+  rows($('balances').tBodies[0], s.balances || [], (b) => {
+    const tr = el('tr');
+    const remCls = b.remainingUsd != null && b.remainingUsd < 1 ? 'num err' : b.remainingUsd != null ? 'num ok' : 'num';
+    const src = b.source === 'billing-api' ? 'billing API' : b.source === 'user-self' ? 'NewAPI' : b.source === 'error-403' ? t('mon.balErr403', { need: fmtUsd(b.neededUsd) }) : (b.error || '–');
+    tr.append(td(b.name || b.id, 'mono'), td(fmtUsd(b.remainingUsd), remCls), td(fmtUsd(b.usedUsd), 'num'), td(fmtUsd(b.limitUsd), 'num'), td(src, b.source === 'error-403' ? 'warn' : 'muted'));
+    return tr;
+  }, 'mon.noBalances', 5);
+
   rows($('active').tBodies[0], s.active, (a) => {
     const tr = el('tr');
     const r = el('td');
@@ -151,7 +164,9 @@ async function toggleDetail(tr, id) {
   const cell = el('td'); cell.colSpan = 10;
   const box = el('div', 'detail', t('mon.d.loading'));
   cell.append(box); row.append(cell); tr.after(row);
-  const rec = await window.monitor.call(id);
+  let rec;
+  try { rec = await window.monitor.call(id); }
+  catch { box.textContent = t('mon.d.loadError'); return; }
   box.textContent = '';
   if (!rec) { box.textContent = t('mon.d.notFound'); return; }
   renderDetail(box, rec);

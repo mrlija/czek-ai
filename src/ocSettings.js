@@ -7,7 +7,7 @@
 const TEXT = {
   cs: {
     title: 'Nastavení', back: 'Zpět do chatu', loading: 'Načítám…', failed: 'Nepovedlo se: ',
-    general: 'Obecné', keys: 'Klíče a modely', agent: 'Agent', webai: 'Web AI', sync: 'Synchronizace', projects: 'Projekty', data: 'Data a diagnostika', about: 'O aplikaci',
+    localai: 'Lokální AI', general: 'Obecné', keys: 'Klíče a modely', agent: 'Agent', webai: 'Web AI', sync: 'Synchronizace', projects: 'Projekty', data: 'Data a diagnostika', about: 'O aplikaci',
     open: 'Otevřít', run: 'Spustit', save: 'Uložit', getKey: 'Získat klíč', saved: 'Klíč je uložený – vložením nového ho přepíšeš', paste: 'Vlož klíč', noKeyNeeded: 'Funguje i bez klíče',
     profileName: 'Jméno profilu', profileNameD: 'Zobrazuje se vlevo dole. Prázdné pole = jméno účtu tohoto počítače.',
     language: 'Jazyk', languageD: 'Jazyk czek-ai. Okno se po změně načte znovu.',
@@ -44,7 +44,7 @@ const TEXT = {
   },
   en: {
     title: 'Settings', back: 'Back to chat', loading: 'Loading…', failed: 'Failed: ',
-    general: 'General', keys: 'Keys and models', agent: 'Agent', webai: 'Web AI', sync: 'Sync', projects: 'Projects', data: 'Data and diagnostics', about: 'About',
+    localai: 'Local AI', general: 'General', keys: 'Keys and models', agent: 'Agent', webai: 'Web AI', sync: 'Sync', projects: 'Projects', data: 'Data and diagnostics', about: 'About',
     open: 'Open', run: 'Run', save: 'Save', getKey: 'Get a key', saved: 'Key saved – paste a new one to replace it', paste: 'Paste key', noKeyNeeded: 'Works without a key',
     profileName: 'Profile name', profileNameD: 'Shown at the bottom left. Leave empty to use this computer account name.',
     language: 'Language', languageD: 'czek-ai language. The window reloads after a change.',
@@ -120,6 +120,7 @@ function page(T) {
   const menuRow = (key) => {
     const m = state.menu[key];
     if (!m) return null;
+    if(key==='menu.reload')return row(tx('Refresh model list','Obnovit seznam modelů'),tx('Restarts the chat window when idle. Save your draft first.','Restartuje okno chatu v klidu. Nejdřív si ulož rozepsaný text.'),button(tx('Refresh','Obnovit'),()=>act('menu',key)));
     const label = m.label.replace(/…$|\.\.\.$/, '');
     return row(label, T.desc[key], m.type === 'checkbox'
       ? toggle(label, m.checked, () => act('menu', key))
@@ -128,13 +129,208 @@ function page(T) {
 
   const providerRow = (p) => {
     const input = el('input', { type: 'password', placeholder: p.hasKey ? T.saved : T.paste, 'aria-label': p.name, autocomplete: 'off', spellcheck: 'false' });
-    const save = () => (input.value.trim() ? act('key', { id: p.id, key: input.value }) : null);
+    const save = () => {
+      if (!input.value.trim()) return;
+      if (p.explicit) connectionChanged = true;
+      return act('key', { id: p.id, key: input.value });
+    };
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+    const steps = Array.isArray(p.steps) && p.steps.length
+      ? el('ol', { 'data-steps': '' }, ...p.steps.map((s) => el('li', {}, s)))
+      : null;
+    const gwBar = p.gateway ? el('div', { 'data-gw-bar': '' },
+      el('span', { 'data-gw-state': '' }, p.gateway.running
+        ? tx('Running on 127.0.0.1:31415', 'Běží na 127.0.0.1:31415')
+        : p.gateway.installed
+          ? tx('Installed · stopped', 'Nainstalováno · zastaveno')
+          : tx('FreeLLMAPI.exe not found in gateway folder', 'FreeLLMAPI.exe nenalezeno ve složce gateway')),
+      p.gateway.installed && !p.gateway.running ? button(tx('Start in background', 'Spustit na pozadí'), () => act('freellmStart')) : null,
+      p.gateway.managed ? button(tx('Stop', 'Zastavit'), () => act('freellmStop')) : null,
+      toggle(tx('Auto-start in background', 'Spouštět na pozadí při startu'), !!p.gateway.autoStart, () => act('freellmAutoStart', !p.gateway.autoStart))) : null;
     return el('div', { 'data-row': '', 'data-provider': p.id },
       el('div', { 'data-text': '' }, el('b', {}, p.name, p.hasKey ? el('span', { 'data-ok': '' }) : null),
         p.note ? el('p', {}, p.note) : p.needsKey ? null : el('p', {}, T.noKeyNeeded)),
-      el('div', { 'data-keyline': '' }, input, button(T.save, save), p.keyUrl ? button(T.getKey, () => ask('keyUrl', p.id)) : null));
+      el('div', { 'data-keyline': '' }, gwBar, steps, input, button(T.save, save), p.keyUrl ? button(p.id==='freellmapi' ? tx('Dashboard','Panel brány') : p.id==='czek-free-llm-router' ? tx('Setup guide','Návod k nastavení') : T.getKey, () => ask('keyUrl', p.id)) : null));
   };
+
+  const tx = (en, cs) => T.title === 'Settings' ? en : cs;
+  T.keys = tx('Connections', 'Připojení');
+  T.models = T.tools;
+  T.agent = tx('Skills & permissions', 'Dovednosti a oprávnění');
+  const detail = (title, hint, page) => row(title, hint, button(T.open, () => act('page', page)));
+  const shortcut = (key) => button(T[key] + ' →', () => root.querySelector('[data-section="'+key+'"]').click());
+  const shortcuts = (...keys) => el('div', {'data-shortcuts':''}, ...keys.map(shortcut));
+  let filter = '', savedOnly = false;
+  let connectionChanged = false;
+  function connections() {
+    const placeholder = tx('Search providers', 'Hledat poskytovatele');
+    const search = el('input', {type:'search', placeholder, 'aria-label':placeholder});
+    search.value = filter;
+    const saved = button(tx('Saved', 'Uložené') + ' · ' + state.providers.filter(p=>p.hasKey).length, () => { savedOnly = !savedOnly; update(); });
+    const list = el('div', {'data-connections':''});
+    const empty = el('p', {'data-lead':'', role:'status'}, tx('No matches. Try another name or clear the filter.', 'Bez výsledků. Zkus jiné jméno nebo zruš filtr.'));
+    const items = state.providers.slice().sort((a,b)=>Number(b.id==='freellmapi')-Number(a.id==='freellmapi')||Number(b.explicit)-Number(a.explicit)||Number(b.hasKey)-Number(a.hasKey)||a.name.localeCompare(b.name)).map(p=>{
+      const r = providerRow(p);
+      const fields = r.querySelector('[data-keyline]');
+      const edit = button(p.hasKey ? tx('Replace key','Změnit klíč') : tx('Connect','Připojit'), () => {
+        fields.hidden = !fields.hidden;
+        edit.setAttribute('aria-expanded', String(!fields.hidden));
+        if (!fields.hidden) fields.querySelector('input').focus();
+      });
+      fields.hidden = true;
+      edit.setAttribute('aria-expanded','false');
+      edit.setAttribute('aria-label',edit.textContent+' · '+p.name);
+      r.insertBefore(edit,fields);
+      if (p.explicit && p.hasKey) fields.append(button(tx('Disconnect', 'Odpojit'), () => {
+        connectionChanged = true;
+        return act('disconnectChatProvider', p.id);
+      }));
+      list.append(r);
+      return {p,r};
+    });
+    function update(){
+      saved.setAttribute('aria-pressed',String(savedOnly));
+      for(const {p,r} of items) r.hidden = (savedOnly && !p.hasKey) || !(p.id+' '+p.name).toLowerCase().includes(filter.trim().toLowerCase());
+      empty.hidden = items.some(({r})=>!r.hidden);
+    }
+    search.oninput=()=>{filter=search.value;update();};
+    update();
+    return [el('p',{'data-lead':''},T.providersD),shortcuts('models'),
+      connectionChanged || state.providers.some(p => p.explicit && p.hasKey)
+        ? row(tx('Apply connections', 'Použít připojení'), tx('Refresh OpenCode models after saving a connection.', 'Po uložení připojení obnov modely OpenCode.'),
+          button(tx('Refresh model list', 'Obnovit seznam modelů'), () => act('refreshChatProviders'))) : null,
+      el('div',{'data-filter':''},search,saved),empty,list,
+      row(tx('Free quota directories', 'Katalogy bezplatných kvót'), tx('Check provider limits and where to create accounts.', 'Ověř limity poskytovatelů a kde si založit účet.'),
+        el('div', { 'data-shortcuts': '' },
+          el('a', { href: 'https://apifreellm.com/en/free-unlimited-ai-api-key', target: '_blank', rel: 'noopener noreferrer' }, 'ApiFreeLLM'),
+          el('a', { href: 'https://free-llm.com/free-api', target: '_blank', rel: 'noopener noreferrer' }, 'Free-LLM.com'))),
+      detail(tx('Custom providers','Vlastní poskytovatelé'),tx('Endpoints and advanced key options','Adresy služeb a další možnosti klíčů'),'providers'),menuRow('menu.wizard')];
+  }
+
+  function checkUpdateRow() {
+    const status = el('p', { role: 'status' });
+    const actionWrap = el('span', { style: 'margin-left:8px' });
+    const renderAction = (info) => {
+      actionWrap.textContent = '';
+      if (!info) return;
+      if (info.status === 'ready' || info.ready === true) {
+        const apply = button(tx(`Update & restart (${info.version})`, `Aktualizovat a restartovat (${info.version})`), async () => {
+          apply.disabled = true;
+          status.textContent = tx('Starting installer…', 'Spouštím instalátor…');
+          const res = await ask('applyUpdate');
+          if (!res?.ok) {
+            apply.disabled = false;
+            status.textContent = tx('Could not start installer. Try checking again.', 'Instalátor se nepodařilo spustit. Zkus znovu zkontrolovat.');
+          }
+        });
+        actionWrap.append(apply);
+      } else if ((info.status === 'available' || info.ready === false) && info.page) {
+        actionWrap.append(el('a', { href: info.page, target: '_blank', rel: 'noopener noreferrer' }, tx(`Open release ${info.version}`, `Otevřít vydání ${info.version}`)));
+      }
+    };
+    if (state.pendingUpdate) {
+      status.textContent = state.pendingUpdate.ready
+        ? tx(`Version ${state.pendingUpdate.version} is downloaded and ready.`, `Verze ${state.pendingUpdate.version} je stažená a připravená.`)
+        : tx(`Version ${state.pendingUpdate.version} is available.`, `Je dostupná verze ${state.pendingUpdate.version}.`);
+      renderAction(state.pendingUpdate);
+    }
+    const check = button(tx('Check for updates', 'Zkontrolovat aktualizace'), async () => {
+      check.disabled = true;
+      status.textContent = tx('Checking GitHub…', 'Kontroluji GitHub…');
+      actionWrap.textContent = '';
+      try {
+        const result = await ask('checkUpdate');
+        const messages = {
+          current: tx('No update is available for this build.', 'Pro toto sestavení není dostupná aktualizace.'),
+          available: tx(`Version ${result?.version} is available.`, `Je dostupná verze ${result?.version}.`),
+          ready: tx(`Version ${result?.version} is ready to install.`, `Verze ${result?.version} je připravená k instalaci.`),
+          unavailable: tx('Updates are disabled for this build.', 'V tomto sestavení je aktualizátor vypnutý.'),
+        };
+        status.textContent = messages[result?.status] || tx('Update check failed. Try again.', 'Kontrola selhala. Zkus to znovu.');
+        renderAction(result);
+      } finally { check.disabled = false; }
+    });
+    return row(T.version, state.version, el('div', {}, check, actionWrap, status));
+  }
+
+  let localForm;
+  let localPlan;
+  let localStatus;
+  let localLoading = false;
+  function localAiRows() {
+    if (!localStatus && !localLoading) {
+      localLoading = true;
+      ask('localAiStatus').then(result => {
+        localStatus = result || { error: T.failed };
+        localLoading = false;
+        if (section === 'localai') draw();
+      });
+    }
+    const st = localStatus;
+    const desc = el('p', { 'data-lead': '' }, tx(
+      'Run Qwen through Strata on this computer. Choose Local AI in the chat model picker after starting a model.',
+      'Spusť Qwen přes Stratu na tomto počítači. Po spuštění vyber v chatu poskytovatele Lokální AI.'));
+    if (!st) return [desc, el('p', { role: 'status' }, T.loading)];
+    if (st.error) return [desc, el('p', { role: 'alert' }, st.error)];
+    if (!st.supported) return [desc, el('p', {}, tx('The Strata extension is available for Windows x64.', 'Rozšíření Strata je dostupné pro Windows x64.'))];
+    localForm ||= { ...st.options };
+    const status = el('p', { role: 'status' });
+    const run = async (op) => {
+      const initial = localStatus;
+      localStatus = { ...localStatus, phase: op };
+      draw();
+      const result = await ask('localAiAction', { op, options: localForm });
+      localStatus = result?.error ? { ...initial, phase: null } : result;
+      if (result?.plan) localPlan = result.plan;
+      if (result?.error) message = T.failed + result.error;
+      else if (result?.restartRequired) message = tx('The local model is running. Refresh the model list after the active chat finishes.', 'Lokální model běží. Po skončení aktivního chatu obnov seznam modelů.');
+      else message = '';
+      if (section === 'localai') draw();
+    };
+    const pending = { install: tx('Installing Strata…', 'Instaluji Stratu…'), plan: tx('Checking hardware…', 'Zkouším hardware…'),
+      start: tx('Preparing the model. The first download can take a while.', 'Připravuji model. První stahování může chvíli trvat.'), stop: tx('Stopping Strata…', 'Zastavuji Stratu…') };
+    status.textContent = pending[st.phase] || (st.running ? tx('Model running', 'Model běží') : st.installed ? tx('Strata installed', 'Strata je nainstalovaná') : tx('64 MB download', 'Stažení 64 MB'));
+    const action = (label, op, disabled = !!st.phase) => {
+      const b = button(label, () => run(op));
+      b.disabled = disabled;
+      return b;
+    };
+    const controls = el('div', { 'data-keyline': '' }, status);
+    if (!st.installed) {
+      controls.append(action(tx('Install extension', 'Nainstalovat rozšíření'), 'install'));
+      return [desc, row('Strata', tx('Background runtime', 'Služba na pozadí'), controls)];
+    }
+
+    const setting = (key, title, values) => {
+      const sel = el('select', { 'aria-label': title }, ...values.map(([value, name]) => el('option', { value }, name)));
+      sel.value = String(localForm[key]);
+      sel.disabled = !!st.phase || st.running;
+      sel.addEventListener('change', () => {
+        localForm[key] = sel.value;
+        if (key === 'family') localForm.build = st.builds[sel.value][0];
+        localPlan = null;
+        draw();
+      });
+      return row(title, '', sel);
+    };
+    const choices = values => values.map(v => [v, String(v)]);
+    if (st.running) controls.append(action(tx('Stop model', 'Zastavit model'), 'stop'));
+    else {
+      controls.append(action(tx('Check hardware and size', 'Ověřit hardware a velikost'), 'plan'));
+      if (localPlan && !localPlan.blocked) controls.append(action(tx('Download and start', 'Stáhnout a spustit'), 'start'));
+    }
+
+    return [desc, row('Strata', st.model || `Control ${st.version}`, controls),
+      ...(localPlan ? [el('p', { role: 'status' }, localPlan.estimated), ...localPlan.warnings.map(text => el('p', { 'data-warn': '' }, text))] : []),
+      setting('family', tx('Model family', 'Rodina modelu'), [['qwen4-35b-a3b', 'Qwen4-35B-A3B'], ['qwen36', 'Qwen3.6-35B-A3B']]),
+      setting('build', tx('Model build', 'Varianta modelu'), choices(st.builds[localForm.family])),
+      setting('context', tx('Context length', 'Délka kontextu'), [4096, 8192, 16384, 32768, 65536, 131072].map(n => [n, `${n / 1024}K`])),
+      setting('parallel', tx('Parallel requests', 'Souběžné požadavky'), choices([1, 2, 4, 8])),
+      setting('vision', tx('Image input', 'Vstup obrázků'), [['off', tx('Off', 'Vypnuto')], ['gpu', 'GPU'], ['cpu', 'CPU']]),
+      setting('kv', tx('Context cache format', 'Formát mezipaměti kontextu'), choices(['int8', 'q4_0'])),
+      setting('tune', tx('Hardware tuning', 'Ladění výkonu'), [['skip', tx('Default', 'Výchozí')], ['quick', tx('Quick', 'Rychlé')], ['thorough', tx('Thorough', 'Důkladné')]]),
+    ];
+  }
 
   const sections = {
     general: () => {
@@ -145,13 +341,23 @@ function page(T) {
       name.value = state.profile.custom;
       const saveName = async () => { await act('profileName', name.value); window.dispatchEvent(new Event('czek-profile')); };
       name.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveName(); });
-      return [row(T.profileName, T.profileNameD, el('div', { 'data-keyline': '' }, name, button(T.save, saveName))), row(T.language, T.languageD, lang), menuRow('menu.claudeLook'), menuRow('menu.classicLayout'),
-        menuRow('menu.zoomIn'), menuRow('menu.zoomOut'), menuRow('menu.zoomReset'), menuRow('menu.fullscreen'),
+      return [checkUpdateRow(), shortcuts('keys','models','agent'), row(T.profileName, T.profileNameD, el('div', { 'data-keyline': '' }, name, button(T.save, saveName))), row(T.language, T.languageD, lang),
+        row(tx('Zoom','Zvětšení'), '', el('div', {'data-shortcuts':''}, ...[['zoomOut','−'],['zoomReset','100%'],['zoomIn','+']].map(([key,label])=>{
+          const b=button(label,()=>act('menu','menu.'+key));
+          b.setAttribute('aria-label',state.menu['menu.'+key]?.label||label);return b;
+        }))), menuRow('menu.fullscreen'),
         row(T.ocSettings, T.ocSettingsD, button(T.open, () => { close(); document.querySelector('[data-component="sidebar-rail"] button[data-icon="settings-gear"]')?.click(); }))];
     },
-    keys: () => [el('h2', {}, T.providers), el('p', { 'data-lead': '' }, T.providersD), ...state.providers.map(providerRow),
-      el('h2', {}, T.tools), ...['menu.wizard', 'menu.keys', 'menu.models', 'menu.reload', 'menu.omni'].map(menuRow)],
-    agent: () => ['menu.caveman', 'menu.bypass', 'menu.presets', 'menu.teacherDefault', 'menu.race', 'menu.zen', 'menu.allSkills', 'menu.skills'].map(menuRow),
+    localai: localAiRows,
+    keys: connections,
+    models: () => [
+      el('p',{'data-lead':''},tx('Choose a model or tier beside the chat box. Manage the choices here.','Model nebo skupinu vybereš u zprávy. Tady upravíš nabídku.')),
+      el('div',{},...(state.modelTiers || []).map(t=>el('span',{'data-tier':''},t.name || t.id))),
+      detail(tx('Model library','Knihovna modelů'),tx('Available models and providers','Dostupné modely a poskytovatelé'),'models'),
+      detail(tx('Tier order','Pořadí v tierech'),tx('Choose which model runs first in each tier','Který model se použije v každé skupině jako první'),'tiers'),
+      ...['menu.zen','menu.race','menu.reload'].map(menuRow),
+      detail(tx('Routing','Směrování'),tx('OpenCode and proxy','OpenCode a proxy'),'opencode'),menuRow('menu.omni'),shortcuts('keys')],
+    agent: () => ['menu.caveman', 'menu.bypass', 'menu.presets', 'menu.teacherDefault', 'menu.allSkills', 'menu.skills'].map(menuRow),
     // Web AI (fáze 4): varování + hlavní přepínač + přepínače služeb se stavem z enginu. Výchozí stav VYPNUTO.
     webai: () => {
       const w = state.webai || {};
@@ -193,17 +399,18 @@ function page(T) {
       ...(state.projects.list.length ? state.projects.list.map((p) => row(p.name, p.dir + (p.status ? ' — ' + p.status : ''), button(T.backup, () => act('projectBackup', p.dir))))
         : [el('p', { 'data-lead': '' }, T.noProjects)]),
     ],
-    data: () => ['menu.monitor', 'menu.fullLog', 'menu.openLogs', 'menu.selfReport', 'menu.bench', 'menu.design', 'menu.shareStats', 'menu.publicTier'].map(menuRow),
-    about: () => [row(T.version, state.version), menuRow('menu.about'), menuRow('menu.reloadPage'), menuRow('menu.devtools'),
+    data: () => [detail(tx('Advanced','Pokročilé'),'','advanced'), detail(tx('Diagnostics','Diagnostika'),'','diag'), ...['menu.monitor', 'menu.fullLog', 'menu.openLogs', 'menu.selfReport', 'menu.bench', 'menu.design', 'menu.shareStats', 'menu.publicTier'].map(menuRow)],
+    about: () => [menuRow('menu.about'), menuRow('menu.reloadPage'), menuRow('menu.devtools'),
       row(T.quit, '', button(T.quit, () => ask('menu', 'menu.quit')))],
   };
 
   let polling = 0;
   function draw() {
     if (!root) return;
-    if (state?.sync.running && !polling) polling = setTimeout(async () => {
+    if (section === 'sync' && state?.sync.running && !polling) polling = setTimeout(async () => {
       const r = await ask('get');
       polling = 0;
+      if (!root || section !== "sync") return;
       if (r && !r.error) state = r;
       draw();
     }, 1500);
@@ -217,7 +424,11 @@ function page(T) {
     main.scrollTop = scroll;
   }
 
-  function close() { root?.remove(); root = null; }
+  function close() {
+    root?.remove(); root = null; filter = ''; savedOnly = false;
+    clearTimeout(polling); polling = 0;
+    document.querySelector('form [contenteditable=true]')?.focus();
+  }
 
   async function open(which) {
     section = sections[which] ? which : 'general';
@@ -228,7 +439,7 @@ function page(T) {
       const nav = el('nav', { 'data-nav': '' }, back, el('strong', {}, T.title));
       for (const id of Object.keys(sections)) {
         const b = el('button', { type: 'button', 'data-section': id }, T[id]);
-        b.addEventListener('click', () => { section = id; message = ''; draw(); root.querySelector('[data-main]').scrollTop = 0; });
+        b.addEventListener('click', () => { section = id; message = ''; if (id === 'localai' && !localStatus?.phase) localStatus = null; draw(); root.querySelector('[data-main]').scrollTop = 0; });
         nav.append(b);
       }
       root = el('div', { 'data-czek-settings': '', role: 'dialog', 'aria-label': T.title }, nav, el('main', { 'data-main': '' }));
@@ -248,7 +459,7 @@ function page(T) {
 }
 
 function settingsScript(lang) {
-  return `(${page.toString()})(${JSON.stringify(TEXT[lang] || TEXT.cs)});`;
+  return `(${page.toString()})(${JSON.stringify(TEXT[lang] || TEXT.en)});`;
 }
 
 const SETTINGS_CSS = `
@@ -284,6 +495,33 @@ body:has(> [data-czek-settings]) > [data-czek-br] { z-index: 201; }
 [data-czek-settings] [data-switch][aria-checked="true"] i { transform: translateX(16px); }
 [data-czek-settings] button:focus-visible, [data-czek-settings] input:focus-visible, [data-czek-settings] select:focus-visible { outline: 2px solid #d97757; outline-offset: 2px; }
 @media (max-width: 760px) { [data-czek-settings] [data-nav] { flex-basis: 170px; } [data-czek-settings] [data-row] { flex-wrap: wrap; } }
+
+[data-czek-settings] {--edge:color-mix(in srgb,currentColor 16%, transparent);--tint:color-mix(in srgb,#d97757 13%,transparent)}
+[data-czek-settings] [hidden]{display:none!important}
+[data-czek-settings] [data-nav]{background:color-mix(in srgb,currentColor 3%, transparent);padding:24px 16px;flex-basis:clamp(185px,24vw,260px);gap:5px}
+[data-czek-settings] [data-nav] strong {letter-spacing:-.03em;font-size:21px;margin:12px 0}
+[data-czek-settings] [data-nav] button{padding:10px 12px}
+[data-czek-settings] [data-nav] [data-section][data-active],[data-czek-settings] button[aria-pressed=true]{background:var(--tint);box-shadow:inset 3px 0 #d97757;color:var(--text-strong);font-weight:600}
+[data-czek-settings] [data-column]{max-width:820px;padding:48px clamp(16px,4vw,48px)}
+[data-czek-settings] h1 {font-size:28px;line-height:36px;letter-spacing:-.04em}
+[data-czek-settings] [data-row]{gap:12px;border:1px solid var(--edge);border-radius:12px;margin:8px 0;padding:16px;background:color-mix(in srgb,currentColor 2%,transparent)}
+[data-czek-settings] [data-shortcuts],[data-czek-settings] [data-filter]{display:flex;flex-wrap:wrap;gap:8px;margin:20px 0}
+[data-czek-settings] [data-filter] input{flex:1;min-width:120px}
+[data-czek-settings] [data-btn],[data-czek-settings] input,[data-czek-settings] select{height:36px;border-color:var(--edge);background:var(--background-base)}
+[data-czek-settings] [data-shortcuts] button{flex:auto;background:var(--tint);border-color:transparent;font-weight:600}
+[data-czek-settings] [data-shortcuts] button:hover{border-color:#d97757}
+[data-czek-settings] [data-provider]{flex-wrap:wrap}
+[data-czek-settings] [data-provider] [data-keyline]{flex:1 1 100%;flex-wrap:wrap}
+[data-czek-settings] [data-steps]{flex:1 1 100%;margin:0 0 6px;padding:10px 14px 10px 28px;border-radius:8px;background:color-mix(in srgb,currentColor 4%,transparent);color:var(--text-weak);font-size:12.5px;line-height:1.5}
+[data-czek-settings] [data-steps] li{margin:2px 0}
+[data-czek-settings] [data-gw-bar]{flex:1 1 100%;display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 6px;font-size:12.5px;color:var(--text-weak)}
+[data-czek-settings] [data-gw-state]{margin-right:auto}
+[data-czek-settings] [data-provider] [data-keyline] input{min-width:135px}
+[data-czek-settings] [data-provider] [data-text]{flex:1}
+[data-czek-settings] [data-row] [data-keyline]{max-width:100%}
+[data-czek-settings] [data-tier]{display:inline-block;padding:6px 12px;margin:0 6px 6px 0;border-radius:20px;background:var(--tint);color:var(--text-strong)}
+@media(max-width:850px){[data-czek-settings] [data-row]{flex-wrap:wrap}[data-czek-settings] [data-keyline]{flex-wrap:wrap}}
+@media(max-width:620px){[data-czek-settings]{flex-direction:column}[data-czek-settings] [data-nav]{flex:0 0 auto;overflow-x:auto;flex-direction:row;white-space:nowrap;padding:10px}[data-czek-settings] [data-nav] strong{display:none}[data-czek-settings] [data-column]{padding-top:16px}}
 @media (prefers-reduced-motion: reduce) { [data-czek-settings] [data-switch] i { transition: none; } }
 `;
 

@@ -37,6 +37,7 @@ m.addOmniRows([
   row('z-kilo/nemotron:free', 499, 1, 900), // poražený v závodě – ne selhání
   ...[1, 2, 3, 4].map((x) => row('gemini/gemini-3-flash', 429, x, 200, 'All credentials cooling down')),
   row('nvidia/kimi-k3.1-pro', 499, 2, 45000), // visel do limitu – selhání
+  { id: 'tk1', timestamp: ago(1), provider: 'p', model: 'claude-opus-5-6', requestedModel: 'z-venus/claude-opus-5-6', status: 200, duration: 2000, path: '/v1/chat/completions', tokens: { in: 1000, out: 250, cacheRead: 9000, cacheWrite: 500 } },
   row('huggingface/x', 402, 70), // starší než hodina – v tabulce ne
   { id: 'sync', timestamp: ago(1), model: 'model-sync', status: 200 }, // interní – ven
   { id: 'old', timestamp: ago(200), requestedModel: 'z-kilo/nemotron:free', status: 200 }, // > 2 h – zahozeno
@@ -85,6 +86,11 @@ const x = {
   calls, keyHealth: { at: now, items: [{ provider: 'ovh', ok: false }, { provider: 'zai', ok: true }] }, diskFree: 1.5 * 1024 ** 3,
 };
 const snap = m.snapshot(x, now);
+assert.strictEqual(snap.usage.tokensIn, 1000, 'reads r.tokens.in from OmniRoute');
+assert.strictEqual(snap.usage.tokensOut, 250, 'reads r.tokens.out from OmniRoute');
+assert.strictEqual(snap.usage.cacheRead, 9000, 'reads r.tokens.cacheRead from OmniRoute');
+assert.strictEqual(snap.usage.cacheWrite, 500, 'reads r.tokens.cacheWrite from OmniRoute');
+assert.strictEqual(snap.usage.cacheHitPct, 90, 'computes cacheHitPct');
 
 // modely
 const mod = (ref) => snap.models.find((y) => y.model === ref);
@@ -215,5 +221,24 @@ const aw = webaiWarn.alerts.find((a) => a.code === 'webaiAttention');
 assert.ok(aw, 'Web AI s problémovou službou vytvoří upozornění webaiAttention');
 assert.match(alertText(aw), /DeepSeek chat/, 'text upozornění jmenuje službu se zastaralými výběry');
 assert.match(alertText(aw), /Kimi/, 'text upozornění jmenuje i službu v limitu');
+
+// A concurrent append can split a line, even in the middle of a UTF-8 character.
+const guardPath = path.join(dir, 'guard.jsonl');
+const rowBytes = (msg) => Buffer.from(JSON.stringify({ t: ago(1), kind: 'continue', msg }) + '\n');
+const complete = rowBytes('prefix');
+const partial = rowBytes('p\u0159\u00edli\u0161');
+const cut = partial.indexOf(Buffer.from('\u0159')) + 1;
+const splitMonitor = new Monitor({ logDir: () => dir });
+fs.writeFileSync(guardPath, Buffer.concat([complete, partial.subarray(0, cut)]));
+splitMonitor.readGuard();
+splitMonitor.readGuard();
+assert.deepStrictEqual(splitMonitor.guard.map((e) => e.msg), ['prefix']);
+fs.appendFileSync(guardPath, Buffer.concat([partial.subarray(cut), Buffer.from('not json\n'), rowBytes('next')]));
+splitMonitor.readGuard();
+splitMonitor.readGuard();
+assert.deepStrictEqual(splitMonitor.guard.map((e) => e.msg), ['prefix', 'p\u0159\u00edli\u0161', 'next']);
+fs.writeFileSync(guardPath, rowBytes('rotated'));
+splitMonitor.readGuard();
+assert.deepStrictEqual(splitMonitor.guard.map((e) => e.msg), ['prefix', 'p\u0159\u00edli\u0161', 'next', 'rotated']);
 
 console.log(`monitor OK (${snap.models.length} modely se stavem a rychlostí, ${snap.alerts.length} upozornění ze 13 druhů, pauza z kontroly čela s řadou v tabulce i upozornění, pauza třídy openrouter :free z coolClass závodu v tabulce + alertu, relace, guard, změny pro log, Web AI součást off/ok/warn + alert)`);
