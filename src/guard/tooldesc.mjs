@@ -6,6 +6,8 @@
 // jen vynechají opakované příklady a verbose odstavce.
 // Pojistky: ZDARMA_TOOL_DESC=0 vypne (staré popisy); přepisuje se jen, když popis začíná doslova
 // známou větou OpenCode — když upgrade OpenCode popisy změní, marker nesedne a zůstanou originální.
+import { optionalField } from './search.mjs';
+
 const SHORT = {
   bash: {
     marker: 'Executes a given bash command in a persistent shell session',
@@ -47,11 +49,14 @@ Do NOT use it when: you want to read a specific known file (use Read/Glob — fa
   // IT 8: zbývající verbose popisy (naměřeno 11. 12. v dumpu prvního dotazu): edit 1 369, read 1 158,
   // clone_site 924, webfetch 750, grep 657, write 623, glob 517, skill 399 znaků. Stejná provozní sémantika,
   // jen bez opakování a verbose odstavců. clone_site je náš nástroj – marker je naše vlastní první věta.
+  // edit a write 25. 12. 2026: OpenCode v popisu tvrdí, že úprava bez předchozího Read selže. Od 1.19 to neplatí (edit.ts,
+  // write.ts nic takového nehlídají) a slabší modely kvůli té větě četly znovu soubor, který už viděly přes read_many:
+  // Gemini 3.5 Flash-Lite v jedné úloze pětkrát „read, edit, read, edit“ = pět kroků navíc.
   edit: {
     marker: 'Performs exact string replacements in files.',
     text: `Performs exact string replacements in files.
 
-- Read the file with \`Read\` first in the conversation — editing without reading it fails.
+- You must have seen the exact text earlier in this conversation; output of read, read_many, grep or cat all count. Never read a file again just because you are about to edit it.
 - When matching text from Read output, preserve exact indentation (tabs/spaces) as it appears AFTER the \`N: \` line-number prefix; never include the prefix in oldString/newString.
 - Prefer editing existing files; never write new files unless explicitly required. No emojis unless asked.
 - The edit FAILS when \`oldString\` is not found ("oldString not found in content"), or when it matches multiple times ("Found multiple matches for oldString") — then add surrounding lines to make the match unique, or use \`replaceAll\` (also for renaming a string across the file).`,
@@ -62,7 +67,7 @@ Do NOT use it when: you want to read a specific known file (use Read/Glob — fa
 
 - \`filePath\` must be absolute. By default returns up to 2000 lines from the start; \`offset\` = 1-indexed line to start from — call again with a larger offset for later sections.
 - Lines come back prefixed \`N: \` (file "foo\\n" → "1: foo\\n"); directories return one entry per line, subdirectories with a trailing \`/\`. Lines longer than 2000 characters are truncated.
-- Use Grep to find content in large files, Glob when unsure of the path. Call in parallel for multiple files. Avoid tiny repeated slices — read one larger window instead.
+- Use Grep to find content in large files, Glob when unsure of the path. Two or more files, ranges or searches: one \`read_many\` call. Avoid tiny repeated slices — read one larger window instead.
 - Can read image files and PDFs as attachments.`,
   },
   grep: {
@@ -80,7 +85,7 @@ Do NOT use it when: you want to read a specific known file (use Read/Glob — fa
     marker: 'Writes a file to the local filesystem.',
     text: `Writes a file to the local filesystem.
 
-- Overwrites the existing file if there is one at the path. If the file exists you MUST \`Read\` it first — writing without reading fails.
+- Overwrites the existing file if there is one at the path. Before you replace an existing file, you must have seen its content once (read, read_many or cat). Do not read it again if you already have.
 - Prefer editing existing files; never write new files unless explicitly required.
 - Never proactively create documentation (*.md) or README files — only when explicitly requested. No emojis unless asked.`,
   },
@@ -123,6 +128,9 @@ function stripSchema(output) {
 /** Hook tool.definition: odebere $schema ze schémat (inertní metadata) a zkrátí verbose popisy. */
 export function toolDescHook(input, output) {
   if (!output || typeof output !== 'object') return;
+  // náhradní schéma bez zod (search.mjs): OpenCode označí jako povinné všechno, i nepovinné parametry
+  const js = output.jsonSchema;
+  if (Array.isArray(js?.required) && js.properties && js.required.some((k) => js.properties[k]?.[optionalField])) output.jsonSchema = { ...js, required: js.required.filter((k) => !js.properties[k]?.[optionalField]) };
   if (process.env.ZDARMA_TOOL_SCHEMA !== '0') stripSchema(output);
   if (process.env.ZDARMA_TOOL_DESC === '0' || typeof output.description !== 'string') return;
   const s = SHORT[input?.toolID];
@@ -132,6 +140,13 @@ export function toolDescHook(input, output) {
     // Řádek s OS/shellem je v originálu dynamický („Be aware: OS: linux, Shell: bash") – zachovat ho.
     const osLine = output.description.match(/Be aware: OS: [^\n]+/);
     if (osLine) text += `\n\n${osLine[0]}`;
+  }
+  // glob/grep z czek-guard (search.mjs) začínají stejnou větou jako vestavěné – jejich vlastní pokyny nezahazovat
+  if (input.toolID === 'grep' || input.toolID === 'glob') {
+    for (const re of [/^- Filter files by pattern with the include parameter[^\n]*ONLY[^\n]*/m, /^- Dependency and build folders[^\n]*/m]) {
+      const line = output.description.match(re);
+      if (line) text += `\n${line[0]}`;
+    }
   }
   output.description = text;
 }

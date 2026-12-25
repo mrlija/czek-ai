@@ -78,7 +78,7 @@ const masterSwitch = '[...document.querySelectorAll("[data-czek-settings] [role=
     assert.strictEqual(saved().webai?.enabled, true, 'webai.enabled uložen jako true');
     const tOn = Date.now(); // monitor-now.json píší každých 15 s → čekat musím na snímek až PO zapnutí
     assert.ok(await ev(warnVisible), 'varování je i po zapnutí vidět');
-    assert.match(await ev('document.querySelector("[data-czek-settings] [data-warn][role=status]").textContent'), /zapnuto/, 'panel potvrdil zapnutí');
+    assert.match(await ev('document.querySelector("[data-czek-settings] [data-warn][role=status]").textContent'), /zapnut[oé]/, 'panel potvrdil zapnutí');
     console.log('hlavní přepínač se uložil, varování zůstává');
 
     // 3) zapnutí služby DeepSeek → uloží se per-service
@@ -113,8 +113,8 @@ const masterSwitch = '[...document.querySelectorAll("[data-czek-settings] [role=
     await ev('document.querySelector("[data-czek-settings] [data-webai-try=\\"deepseek\\"]").click()');
     await waitNode(() => (fake.stats.posts['/api/v0/chat/chat'] || 0) >= 1, 'falešný web obdržel dotaz ze zkoušky');
     assert.strictEqual(fake.stats.prompts['/api/v0/chat/chat'], 'odpověz slovem ok', 'zkouška poslala přesně testovací prompt');
-    await until('(() => { const m = document.querySelector("[data-czek-settings] [data-warn][role=status]"); return !!m && (m.textContent.includes("proběhla") || m.textContent.includes("selhala")); })()', 'zpráva ze zkoušky po Vyzkoušet', 120);
-    assert.match(await ev('document.querySelector("[data-czek-settings] [data-warn][role=status]").textContent'), /proběhla/, 'zkouška služby proběhla (stav ok)');
+    await until('(() => { const m = document.querySelector("[data-czek-settings] [data-warn][role=status]"); return !!m && /funguje|neodpověděl|chybí přihlášení|nepřišla|nenašla|limit|člověk/.test(m.textContent); })()', 'zpráva ze zkoušky po Vyzkoušet', 120);
+    assert.match(await ev('document.querySelector("[data-czek-settings] [data-warn][role=status]").textContent'), /DeepSeek chat funguje: odpověď přišla za/, 'zkouška služby proběhla (stav ok)');
     assert.match(await ev('document.querySelector("[data-czek-settings]").textContent'), /odpovídá/, 'sekce ukazuje stav služby „odpovídá“');
     assert.ok(loginShared, 'Skryté Web AI používá po zavření panelu stejnou přihlašovací cookie');
     console.log('Vyzkoušet: Web AI po zavření panelu použilo stejnou přihlašovací cookie');
@@ -141,12 +141,13 @@ const masterSwitch = '[...document.querySelectorAll("[data-czek-settings] [role=
     await ev(`${masterSwitch}.click()`);
     await until(`${masterSwitch}.getAttribute("aria-checked") === "false"`, 'hlavní přepínač vypnutý');
     assert.strictEqual(saved().webai?.enabled, false, 'webai.enabled uložen jako false');
-    assert.match(await ev('document.querySelector("[data-czek-settings] [data-warn][role=status]").textContent'), /vypnuto/, 'panel potvrdil vypnutí');
+    assert.match(await ev('document.querySelector("[data-czek-settings] [data-warn][role=status]").textContent'), /vypnut[oé]/, 'panel potvrdil vypnutí');
     console.log('vypnutí se uložilo – výchozí stav obnoven');
 
     await cdp.shot(CDP, OC, path.join(base, 'nastaveni-webai.png')).catch(() => {});
     await ev('document.querySelector("[data-czek-settings] [data-back]").click()');
     assert.ok(await ev('!document.querySelector("[data-czek-settings]")'), 'nastavení zavřené');
+    // že agent dostane nástroj web_ai sám po zavření nastavení, zkouší test/app-browser.js (potřebuje OmniRoute)
     console.log('app-webai OK');
   } finally {
     clearTimeout(deadline);

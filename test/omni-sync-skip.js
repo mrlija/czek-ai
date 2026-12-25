@@ -254,6 +254,53 @@ function engine(st, dataDir = 'x') {
   assert.ok(!groqOnly.some((c) => eDead.combos.has(c.name)), 'nejsou ani v seznamu combo appky');
   assert.ok(deadStore.some((c) => c.description === 'zdarma-tier'), 'tierlisty zůstávají');
 
+  // 11) za běhu se změní jen kontext modelů (pořadí stejné) → combo se přepíše; ruční kontext tierlistu se propíše
+  const ctxStore = [];
+  const cx = fakeOmni(ctxStore);
+  const eC = engine(cx);
+  const withCtx = (n) => models.map((m) => ({ ...m, context: n }));
+  await eC.sync({ registry, models: withCtx(40000), settings });
+  const tierName = ctxStore.find((c) => c.description === 'zdarma-tier' && c.context_length === 40000)?.name;
+  assert.ok(tierName, 'tier combo má kontext modelů');
+  await eC.sync({ registry, models: withCtx(64000), settings });
+  assert.equal(ctxStore.find((c) => c.name === tierName).context_length, 64000, 'změna kontextu se zapíše i v téže instanci');
+  const tierId = [...eC.combos].find(([, n]) => n === tierName)[0];
+  await eC.sync({ registry, models: withCtx(64000), settings: { tiers: { [tierId]: { context: 50000 } } } });
+  assert.equal(ctxStore.find((c) => c.name === tierName).context_length, 50000, 'ruční kontext tierlistu');
+
+  // 12) zápis modelu k poskytovateli jednou selže → při další synchronizaci se zkusí znovu
+  const eM = engine(fakeOmni([]));
+  let fail = true;
+  const posted = [];
+  eM.api = async (method, p, body) => { if (method === 'GET') return { models: [] }; if (fail) throw new Error('500'); posted.push(body.modelId); return {}; };
+  await eM.syncProviderModels('node-x', models.slice(0, 2));
+  fail = false;
+  await eM.syncProviderModels('node-x', models.slice(0, 2));
+  assert.equal(posted.length, 2, 'nepovedené modely se zapíšou napodruhé');
+
+  // 13) nová instance OmniRoute dostane už stažené odsunutí z veřejného tierlistu při první synchronizaci
+  const { PublicTier } = require('../src/publicTier');
+  const bad = models[0].key;
+  const pt = new PublicTier({ dataDir: () => os.tmpdir() + '/zd-neexistuje', version: '0', settings: () => ({}), saveSettings: () => {}, getOmni: () => null,
+    fetch: async () => ({ ok: true, json: async () => ({ models: [{ model: bad, installs: 9, ok: 0, fail: 90, last_ok: null }] }) }) });
+  delete process.env.ZDARMA_HIDDEN; delete process.env.ZDARMA_NO_PUBLIC_TIER;
+  await pt.pull();
+  const eP = engine(fakeOmni([]));
+  await eP.sync({ registry, models, settings });
+  assert.ok(eP.crowd?.has(bad), 'odsunutí platí hned po startu instance');
+
+  // 14) katalog OmniRoute občas nepřijde do 3,5 s → platí ten z minula, i po restartu. Dřív se bralo, že OmniRoute umí všechno,
+  //     a každé zpoždění smazalo nebo založilo desítky combo (24. 12. 2026 celý den dokola)
+  const kDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-katalog-')), kStore = [], half = models.filter((m, i) => m.provider === 'groq' && i % 2 === 0), waits = [];
+  const kat = () => { const st = fakeOmni(kStore), api = st.api; st.late = false; st.api = (m, p, b, ms) => { if (p !== '/v1/models') return api(m, p, b, ms); waits.push(ms); if (st.late) return Promise.reject(new Error('timeout')); return Promise.resolve({ data: half.map((x) => ({ id: 'groq/' + x.id })) }); }; return st; };
+  const k1 = kat(), eK = engine(k1, kDir); await eK.sync({ registry, models, settings });
+  const groqIn = () => new Set(kStore.flatMap((c) => c.models.map((m) => m.model)).filter((x) => x.startsWith('groq/'))).size, had = groqIn();
+  assert.equal(had, half.length, 'v combo jen modely, které OmniRoute zná'); k1.comboWrites.length = 0; k1.late = true;
+  await eK.sync({ registry, models, settings }); assert.deepEqual(k1.comboWrites, [], 'opožděný katalog nic nepřepíše');
+  const k2 = kat(); k2.late = true; await engine(k2, kDir).sync({ registry, models, settings }); assert.deepEqual(k2.comboWrites, [], 'ani po restartu appky'); assert.equal(groqIn(), had);
+  assert.deepEqual(waits, [15000, 3500, 3500], 'napoprvé se na katalog počká déle');
+  assert.ok(new Set(kStore.flatMap((c) => c.models.map((m) => m.model)).filter((x) => x.startsWith('cerebras/'))).size > 0, 'poskytovatel, kterého katalog ještě nezná, zůstává'); fs.rmSync(kDir, { recursive: true, force: true });
+
   audit.pass = true;
   audit.nums = {
     imported: first.imported, fallbackPosts: firstB.posts, maxInflight: firstB.maxInflight, rebalanceChanged: r3.changed,

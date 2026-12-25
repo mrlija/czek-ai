@@ -1,6 +1,6 @@
 // Kontrola hotového webu (src/guard/webcheck.mjs) ve skutečném skrytém Chromu/Edge: co nahlásit a co ne + kola přes plugin.
 import assert from 'node:assert/strict'; import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
-import { webCheck, changedWebFiles, pagesOf, WEB_PREFIX, MAX_ROUNDS } from '../src/guard/webcheck.mjs'; import { findBrowser } from '../src/guard/cdp.mjs'; import { CzekGuard } from '../src/guard/index.mjs';
+import { webCheck, changedWebFiles, pagesOf, webText, WEB_PREFIX, MAX_ROUNDS } from '../src/guard/webcheck.mjs'; import { findBrowser } from '../src/guard/cdp.mjs'; import { CzekGuard } from '../src/guard/index.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'czek-wc-')); let n = 0;
 const site = (files) => { const d = path.join(root, 's' + n++); for (const [f, t] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.writeFileSync(path.join(d, f), t); } return d; };
 const H = '<!doctype html><html lang="cs"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>t</title>';
@@ -25,11 +25,23 @@ try {
   assert.doesNotMatch(result.pages[0].problems.join('\n'), /375 px wide phone|Opened directly from disk|app.js HTTP/);
   fs.utimesSync(path.join(framework, 'dist/index.html'), new Date(5000), new Date(5000));
   assert.equal(await webCheck(framework, Date.now() - 15000), null);
+  // vypršení času uprostřed klikání: dosud zjištěné chyby se nezahodí
+  const slow = site({ 'index.html': H + '<h1>P</h1><button onclick="const t=Date.now();while(Date.now()-t<30000){}">Klik</button><script>nic.foo()</script>' });
+  const part = await webCheck(slow, 0, { timeoutMs: 6000 });
+  assert.match(part.pages[0].problems.join('\n'), /nic is not defined/); assert.equal(part.pages[0].incomplete, true);
+  assert.match(webText(part.pages, 1), /ran out of time and is not complete/);
   const good = site({ 'index.html': H + '<nav><a href="#b">B</a></nav><main><h2 id="b">Nadpis</h2><button id="x">Klik</button><button id="c">=</button><div id="d"><button>Delegované</button></div><form onsubmit="event.preventDefault();this.append(\'Děkujeme\')"><input required type="email"><input type="date"><button>Odeslat</button></form><button disabled>Vypnuté</button></main><script>x.onclick=()=>x.textContent="ok";c.addEventListener("click",()=>{});d.addEventListener("click",()=>{})</script>' });
   const bad = site({ 'index.html': '<!doctype html><meta charset="utf-8"><title>t</title><a href="#nic">x</a><div style="position:fixed;inset:0;top:200px"></div><div style="height:250px"></div><button onclick="x()">Vstoupit</button><p>Ruční příprava, měnící se龘 chuť</p><b style="background:#ddd0cc;color:#fff">Rezervovat</b><script src="chybi.js"></script><script>nic.foo()</script>' });
   const mod = { 'index.html': H + '<h1>M</h1><button id="s">Start</button><button>Nic</button><script type="module" src="./a.js"></script>', 'a.js': 'document.getElementById("s").onclick=()=>document.body.append("hra")' };
   const game = site({ 'index.html': H + '<body style="margin:0;background:#000"><canvas id="c" width="800" height="600"></canvas><div id="o"><button onclick="o.remove()">Začít</button></div><script>const x=c.getContext("2d");(function f(){x.fillStyle="#000";x.fillRect(0,0,800,600);requestAnimationFrame(f)})();addEventListener("keydown",()=>{hrac.x++})</script>' });
   const dead = site({ 'index.html': H + '<h1>R</h1><form id="r"><input required><select required><option value="">?</option><option>2</option></select><button>Rezervovat</button></form><script>r.addEventListener("submit",e=>e.preventDefault())</script>' });
+  // useknutý atribut a zbytky kódu ve stránce (web kavárny 25. 12. 2026); ukázka kódu a běžný text se nehlásí
+  const cut = site({ 'index.html': H + `<h1>R</h1><form id="f" onsubmit="event.preventDefault(); let name = this.elements['name'].value; this.parentElement.innerHTML = '<div class=\\"done\\">Děkujeme, ' + name + '! Ozveme se.</div>';"><input name="name" required><button>Poslat</button></form><p>Cena: NaN Kč</p><p>Ahoj \${user.name}</p>` });
+  const over = (first) => site({ 'index.html': H + `<style>.o{position:relative;height:500px}.o img{position:absolute;inset:0;width:100%;height:100%}.o div{position:relative}</style><div class="o">${first ? '<img src="a.svg" alt=""><div><h1>Kavárna v srdci města</h1></div>' : '<div><h1>Kavárna v srdci města</h1></div><img src="a.svg" alt="">'}</div>`, 'a.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500"><rect width="800" height="500" fill="#864"/></svg>' });
+  { const [u, v] = (await Promise.all([webCheck(over(false), 0), webCheck(over(true), 0)])).map((r) => r.pages[0].problems.join('\n')); assert.match(u, /main heading "Kavárna v srdci města" is hidden behind <img src="a.svg">/); assert.doesNotMatch(v, /hidden behind/); }
+  const clean = site({ 'index.html': H + `<h1>Kurz JavaScriptu</h1><p>Hodnota undefined znamená, že proměnná ještě nemá přiřazenou žádnou hodnotu, a NaN není číslo.</p><pre>'a' + name + 'b' \${x}</pre><p>Použij <code>[object Object]</code>. Otevřeno 8 + 2 hodiny, „káva“ + 'dort' za 99 Kč.</p><button onclick="this.after('ok')">Klik</button><button onclick="return false" hidden>x</button>` });
+  { const [c, z] = (await Promise.all([webCheck(cut, 0), webCheck(clean, 0)])).map((r) => r.pages[0].problems.join('\n'));
+    assert.match(c, /onsubmit attribute of <form id="f"> is cut off after .*class=/); assert.match(c, /Pieces of code are visible/); assert.match(c, /' \+ name \+ '/); assert.match(c, /NaN Kč/); assert.match(c, /user\.name/); assert.doesNotMatch(z, /code|cut off/i, z); }
   const rel = site({ 'index.html': H + '<h1>R</h1><form><input name="a" required><button>Poslat</button></form><form action="https://example.com/x"><input><button>Ven</button></form>' });
   for (const [d, re] of [[dead, /"Rezervovat" does nothing visible/], [rel, /"Poslat" only reloads/]]) { const t = (await webCheck(d, 0)).pages[0].problems.join('\n'); assert.match(t, re); assert.doesNotMatch(t, /Ven/); }
   const [g, b, m, s, k] = (await Promise.all([webCheck(good, 0), webCheck(bad, 0), webCheck(site(mod), 0), webCheck(site(mod), 0, { userText: 'udělej to jako localhost' }), webCheck(game, 0)])).map((r) => r.pages[0].problems.join('\n'));

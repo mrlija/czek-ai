@@ -4,8 +4,10 @@
 // (uživatel vidí a může klikat sám); jinak je ve skrytém okně (ověřeno 9. 12.: odpojený view nekreslí → bez
 // screenshotu). Agent ji ovládá nástroji browser/browser_js (src/guard/browser.mjs) přes race proxy
 // POST /czek/browser/<akce> → call(). Jádro akcí: src/browserCdp.js.
+const path = require('path');
 const { app, BrowserWindow, WebContentsView, session, ipcMain, clipboard } = require('electron');
 const { BrowserSession } = require('./browserCdp');
+const { resolveApp, htmlDragAllowed, tauriDir, RunningApp, AppPage, listPages } = require('./browserApp');
 
 const PARTITION = 'persist:czek-browser';
 const IDLE_MS = 30 * 60 * 1000;
@@ -43,6 +45,7 @@ function initBrowser(o) {
   let panel = { open: false, rect: null };
   let queue = Promise.resolve();
   let idleTimer = null; let handoff = null; let lastShowAt = 0;
+  let desk = null; // okno desktopové appky: { run, sess, port, key, dir }; když je, akce bez url jdou do něj
 
   const ses = () => {
     const s = session.fromPartition(PARTITION);
@@ -198,15 +201,84 @@ function initBrowser(o) {
   async function doHandoff(body) {
     const reason = String(body.reason || 'Please finish the step on the page (verification, cookie consent or login), then click “Done, continue”.').slice(0, 300);
     const s = await ensure();
-    if (!showPanel()) return { text: 'Handoff is not possible: no visible czek-ai window (hidden/test mode). Report the blocker to the user instead.' };
+    if (!showPanel()) return { failed: true, text: 'Handoff is not possible: no visible czek-ai window (hidden/test mode). Report the blocker to the user instead.' };
     if (handoff) handoff.done('replaced');
     const outcome = await new Promise((res) => { const t = setTimeout(() => res('timeout'), HANDOFF_MS); handoff = { reason, done: (x) => { clearTimeout(t); res(x); } }; pushState(); });
     handoff = null; pushState();
-    if (outcome === 'timeout') return { text: 'The user did not finish within 15 minutes. Stop using the browser for this site and report the blocker.' };
-    if (outcome !== 'done') return { text: `Handoff ended (${outcome}).` };
+    if (outcome === 'timeout') return { failed: true, text: 'The user did not finish within 15 minutes. Stop using the browser for this site and report the blocker.' };
+    if (outcome !== 'done') return { failed: true, text: `Handoff ended (${outcome}).` };
     const prot = await s.protection();
     const snap = await s.snapshot({}).catch((e) => ({ text: 'snapshot failed: ' + e.message }));
     return { text: `The user says the step is done. Now on ${s.wc.getURL()}${prot.blocked ? ` – STILL BLOCKED (${prot.blocked}); report it` : ''}.\n${snap.text}` };
+  }
+
+  // ------------------------------------------------ desktopová appka (src/browserApp.js)
+  const APP_IDLE_MS = 10 * 60e3; let appTimer = null; let appGone = ''; // zavřeno pro nečinnost → říct to při další akci
+  const touchApp = () => { clearTimeout(appTimer); if (desk) { appTimer = setTimeout(() => { const n = closeApp(); if (n) appGone = n; }, APP_IDLE_MS); appTimer.unref?.(); } };
+  function closeApp() { clearTimeout(appTimer); appGone = ''; if (!desk) return ''; const n = desk.run.spec.name; const d = desk; desk = null; try { d.sess?.wc.close(); } catch {} d.run.kill(); log('[prohlížeč] appka zavřena', n); return n; }
+  app.on('will-quit', closeApp);
+
+  async function attachApp(filter) {
+    const { run, dir } = desk;
+    let pages = [];
+    for (let i = 0; i < 40 && !pages.length; i++) { pages = await listPages(desk.port.port).catch(() => []); if (!pages.length || pages.every((p) => p.url === 'about:blank') && i < 20) { if (i < 39) pages = []; await new Promise((r) => setTimeout(r, 250)); } }
+    if (!pages.length) throw new Error('the app runs but shows no window with a page');
+    const f = String(filter || '').toLowerCase();
+    const t = f ? pages.find((p) => (p.title + ' ' + p.url).toLowerCase().includes(f)) : pages.find((p) => p.url !== 'about:blank') || pages[0];
+    if (!t) throw new Error(`no window matches "${filter}". Windows: ${pages.map((p) => `"${p.title}" ${p.url}`).join(' | ')}`);
+    try { desk.sess?.wc.close(); } catch {}
+    const wc = new AppPage(t); await wc.connect();
+    const s = new BrowserSession({ wc, log }); await s.attach();
+    await s.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {}); // uživatel mezitím píše jinde
+    await s.send('Runtime.enable').catch(() => {}); await s.send('Log.enable').catch(() => {});
+    s.html5DragNote = () => {
+      const td = run.spec.tauri || (run.spec.engine === 'webview2' && dir && [dir, path.dirname(run.spec.file), path.resolve(run.spec.file, '../../../..')].map(tauriDir).find(Boolean));
+      return td && !htmlDragAllowed(td) ? ' WARNING: this does NOT work for the user. Tauri on Windows replaces the WebView2 drop handler, so HTML5 drag and drop never fires with a real mouse unless the window in tauri.conf.json has "dragDropEnabled": false. Set that, or (better for reordering) use pointer events.' : '';
+    };
+    desk.sess = s;
+    return { s, others: pages.filter((p) => p !== t) };
+  }
+
+  async function openApp(body) {
+    const spec = resolveApp(body.app, body.dir);
+    // kept: nic se nezavřelo, dřív otevřená appka běží dál (plugin ji musí před buildem umět uvolnit)
+    if (spec.error) return { failed: true, kept: true, text: 'browser open failed: ' + spec.error };
+    const key = spec.kind + ':' + (spec.kind === 'exe' ? spec.file : spec.cwd).toLowerCase();
+    const again = desk && desk.key === key && !desk.run.exit;
+    // znovu spustit i tutéž appku: mezitím mohl vzniknout nový build. Jen `tauri dev` se obnovuje sám; url = přepnout okno.
+    if (!again || !(spec.kind === 'dev' && spec.engine === 'webview2') && !body.url) { closeApp(); desk = { run: new RunningApp(spec, { log, hidden: !!process.env.ZDARMA_HIDDEN }), key, dir: body.dir, port: null, sess: null }; }
+    const t0 = Date.now(); const { run } = desk;
+    if (!desk.port) {
+      const p = await run.port();
+      if (p.failed) {
+        const out = run.tail();
+        if (p.failed === 'still compiling') return { failed: true, text: `${spec.name} is still compiling after ${Math.round((Date.now() - t0) / 1000)} s (the first development build takes a few minutes, later ones seconds). It keeps going: call the same browser open again.\noutput:\n${out}` };
+        closeApp();
+        return { failed: true, text: `browser open failed: ${spec.name}: ${p.failed}.${out ? `\noutput:\n${out}` : ''}` };
+      }
+      desk.port = p;
+    }
+    const { s, others } = await attachApp(body.url);
+    log('[prohlížeč] napojeno na appku', spec.name, spec.engine, spec.kind, Date.now() - t0 + ' ms');
+    const live = spec.kind !== 'dev' ? 'This is the built .exe: after a change rebuild it and open it again. For quick checks pass the project folder instead (no release build needed).'
+      : spec.engine === 'webview2' ? 'Development mode: changes in the HTML/CSS/JS show up by themselves within a second and Rust changes recompile and restart the window. Do not make a release build to check a change; build once at the end.'
+        : 'Started from the source: after a change call the same browser open again (it restarts the app).';
+    touchApp();
+    const r = await s.openApp({ dir: body.dir, name: spec.name, head: `Opened the desktop app ${spec.name} (${spec.engine === 'electron' ? 'Electron, own temporary user data, so it starts as if for the first time' : 'WebView2, own temporary localStorage and cookies, so it starts as if for the first time; files that its Rust or native code writes are the real ones of the user'}), window "${s.wc.getTitle()}", ${Date.now() - t0} ms.\n${live}` });
+    if (others.length) r.text += `\nother windows: ${others.slice(0, 6).map((p) => `"${p.title}" ${p.url.slice(0, 80)}`).join(' | ')} (switch: browser open app=… url="part of title or address")`;
+    return r;
+  }
+
+  /** Relace okna appky; po restartu (změna v Rustu, reload Electronu) se napojí znovu. */
+  async function appSession() {
+    if (!desk.sess.wc.isDestroyed()) return { s: desk.sess, note: '' };
+    const p = await desk.run.port({ not: desk.port.id, ms: 120000 });
+    if (p.failed) { const out = desk.run.tail(); const n = desk.run.exit ? closeApp() : desk.run.spec.name; throw new Error(`the window of ${n} is gone (${p.failed}). Fix the cause and open it again.${out ? '\noutput:\n' + out : ''}`); }
+    desk.port = p;
+    const { s } = await attachApp();
+    s.app = true; s.setDir(desk.dir, 'http://app-' + desk.run.spec.name.replace(/[^\w.-]+/g, '-'));
+    await s.settle(4000, 500);
+    return { s, note: 'The app restarted after your change; this is the new window, old refs are gone.\n' };
   }
 
   const BR = {
@@ -223,7 +295,18 @@ function initBrowser(o) {
   function call(action, body = {}) {
     if (action === 'render_check') return require('./htmlAudit').audit(body.html);
     const run = async () => {
+      // volající mezitím vypršel (fronta stála, např. na handoffu): klik nebo psaní se nesmí provést dodatečně.
+      // app_release se provede i pozdě, jinak by .exe zůstal běžet a držel soubor.
+      if (body.deadline && Date.now() > body.deadline && action !== 'app_release') return { failed: true, text: `${action} not run: the browser was busy and the caller stopped waiting.` };
       bump();
+      if (action === 'app_release') { if (desk?.run.spec.kind === 'exe') closeApp(); return { text: '' }; } // před buildem: běžící .exe by zamklo soubor
+      if (action === 'open' && body.app != null) return openApp(body);
+      if (action === 'open' && body.url) closeApp();
+      if (desk && action === 'close') return { text: `Desktop app ${closeApp()} closed.` };
+      if (appGone && !desk && BR[action] && action !== 'open') { const n = appGone; appGone = ''; return { failed: true, text: `The desktop app ${n} was closed after 10 minutes without use. Open it again with browser open app=….` }; }
+      // appka se ještě sestavuje nebo okno neotevřela: akce nesmí spadnout na webovou stránku pod ní
+      if (desk && !desk.sess && BR[action] && action !== 'open') return { failed: true, text: `${action} NOT done: the desktop app ${desk.run.spec.name} has no open window yet (still compiling?). Call the same browser open app=… again.` };
+      if (desk?.sess && BR[action]) { touchApp(); const { s, note } = await appSession(); const r = await BR[action](s, body); return note ? { ...r, text: note + r.text } : r; }
       if (action === 'close') { destroy(); return { text: 'Browser closed (cookies and logins stay in its profile; browser reset clears them).' }; }
       if (action === 'reset') { destroy(); await ses().clearStorageData(); await ses().clearCache(); return { text: 'Browser reset: cookies, storage and cache cleared.' }; }
       if (action === 'handoff') return doHandoff(body);
@@ -232,7 +315,7 @@ function initBrowser(o) {
       if (!fn) throw new Error('unknown action ' + action);
       const s = await ensure();
       if (body.dir && !s.dir && action !== 'open') s.setDir(body.dir, s.wc.getURL());
-      if (!['open'].includes(action) && /^about:blank/.test(s.wc.getURL()) && !['resume', 'paused'].includes(action)) return { text: 'No page is open. Start with browser open url="https://…".' };
+      if (!['open'].includes(action) && /^about:blank/.test(s.wc.getURL()) && !['resume', 'paused'].includes(action)) return { failed: true, text: 'No page is open. Start with browser open url="https://…".' };
       return fn(s, body);
     };
     const p = queue.then(run, run);
@@ -240,7 +323,7 @@ function initBrowser(o) {
     return p;
   }
 
-  return { call, destroy, showPanel, state, ensure, get session() { return sess; } };
+  return { call, destroy, closeApp, showPanel, state, ensure, get session() { return sess; } };
 }
 
 module.exports = { initBrowser, chromeUA, isGoogleLogin, PARTITION };

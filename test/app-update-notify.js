@@ -6,6 +6,7 @@
 // 3) restart: známá novější verze → kontrola hned (ne až za 6 h), karta znovu; zápis „karta v okně“ jen jednou za verzi.
 //   OPENCODE_BIN=<opencode> node test/app-update-notify.js
 'use strict';
+if (process.env.APP_EXE === 'none') delete process.env.APP_EXE; // „none“ = ze zdrojáků, jako u ostatních testů
 const assert = require('assert');
 const fs = require('fs'); const os = require('os'); const path = require('path'); const http = require('http'); const crypto = require('crypto'); const net = require('net');
 const { spawn, execFileSync } = require('child_process');
@@ -47,17 +48,18 @@ async function runApp(kind, until, delay = '1500') {
   delete env.OPENCODE_CONFIG_DIR; delete env.CZEK_NO_AUTO_UPDATE;
   // detached: vlastní procesní skupina, ať kill(-pid) na Linuxu zabije celý strom (main + zygote/GPU + opencode);
   // bez toho sirotící opencode zdědil sokety mainu a držel je i po zabití (stejný pattern jako app-vault, IT 12)
-  const app = spawn(require('electron'), require('./electron-args').srcArgs(['.', '--password-store=basic', `--remote-debugging-port=${CDP}`]), { cwd: root, env, stdio: 'ignore', detached: process.platform === 'linux' });
+  const args = ['--password-store=basic', `--remote-debugging-port=${CDP}`]; // APP_EXE = sestavená appka místo zdrojáků
+  const app = spawn(process.env.APP_EXE || require('electron'), process.env.APP_EXE ? args : require('./electron-args').srcArgs(['.', ...args]), { cwd: root, env, stdio: 'ignore', detached: process.platform === 'linux' });
   try { return await until(); } finally {
     try { execFileSync('taskkill', ['/pid', String(app.pid), '/T', '/F'], { stdio: 'ignore' }); }
     catch { try { if (process.platform === 'linux') process.kill(-app.pid, 'SIGKILL'); else app.kill('SIGKILL'); } catch {} }
     await wait(2500);
   }
 }
-// poloha až po vstupní animaci karty (jinak bottom 8 místo 16 – měřeno uprostřed translateY)
+// poloha až po vstupní animaci karty (jinak posun o 8 px – měřeno uprostřed translateY)
 const CARD = `(() => { const c = document.querySelector('[data-czek-upgrade]'); if (!c) return null; if (c.getAnimations().some((a) => a.playState === 'running')) return { title: '' }; const r = c.getBoundingClientRect(); const cs = getComputedStyle(c);
   return { title: c.querySelector('.cu-title')?.textContent, sub: c.querySelector('.cu-sub')?.textContent, items: [...c.querySelectorAll('li')].map((l) => l.textContent),
-    go: c.querySelector('.cu-go')?.textContent, later: c.querySelector('.cu-later')?.textContent, pos: cs.position, right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom), w: Math.round(r.width) }; })()`;
+    go: c.querySelector('.cu-go')?.textContent, later: c.querySelector('.cu-later')?.textContent, pos: cs.position, right: Math.round(innerWidth - r.right), top: Math.round(r.top), w: Math.round(r.width) }; })()`;
 const card = async (re) => { let t = null; for (let i = 0; i < 150; i++) { t = await ev(CARD); if (t && re.test(t.title || '')) return t; await wait(1000); } return t; };
 
 (async () => {
@@ -91,7 +93,7 @@ const card = async (re) => { let t = null; for (let i = 0; i < 150; i++) { t = a
       assert.match(c.sub, /^Vyšla nová verze · teď běží [\d.]+$/);
       assert.deepStrictEqual(c.items, ['Rychlejší start', 'Karta s novou verzí'], 'hlavní body z poznámek (bez podbodů a oddílu Stažení)');
       assert.deepStrictEqual([c.go, c.later], ['Stáhnout', 'Teď ne']);
-      assert.deepStrictEqual([c.pos, c.right, c.bottom, c.w], ['fixed', 16, 16, 320], 'vpravo dole, 320 px');
+      assert.deepStrictEqual([c.pos, c.right, c.top, c.w], ['fixed', 16, 52, 320], 'vpravo nahoře pod lištou, 320 px (dole zakrývala Odeslat)');
       if (process.env.SHOT) { await wait(400); await cdp.shot(CDP, P, process.env.SHOT).catch((e) => console.log('snímek nevyšel:', e.message)); console.log('snímek:', process.env.SHOT); }
       await ev(`document.querySelector('[data-czek-upgrade] .cu-later').click(); 1`);
       await wait(65000); // kontrola v okně běží každou minutu → karta se nesmí vrátit
@@ -101,7 +103,7 @@ const card = async (re) => { let t = null; for (let i = 0; i < 150; i++) { t = a
     assert.match(readLog(), /jen upozornit, stránka https:\/\/github\.com\/LukasVitek67\/czek-ai-alpha\/releases\/tag\/v9\.9\.9-alpha/);
     assert.doesNotMatch(readLog(), /oznámení/, 'žádné oznámení Windows');
     assert.strictEqual(settings().updateAvail.version, '9.9.9');
-    console.log('ok 1: přenosná exe – karta vpravo dole, body z poznámek, Stáhnout; Teď ne ji schová');
+    console.log('ok 1: přenosná exe – karta vpravo nahoře, body z poznámek, Stáhnout; Teď ne ji schová');
 
     // 2)+3) nainstalovaná (setup.exe) – jen Windows: na Linuxu je druh sestavení „linux“ a appka jen upozorní (scénář 1),
     // instalátor nestahuje (src/releaseUpdate.js ASSET) → dřív tu test na Linuxu padal na „karta (setup): null“.

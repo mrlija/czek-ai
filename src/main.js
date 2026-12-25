@@ -13,6 +13,8 @@ const path = require('path');
 const { ModelRegistry, Agent } = require('./agent');
 const { PROVIDERS, scoreModel, chatUrlOf } = require('./providers');
 const { streamChat } = require('./llm');
+const { keyKind, keyVerdict } = require('./keyTest');
+const { ocGet, opened: ocOpened } = require('./ocGet');
 const horde = require('./horde');
 const { createProxy, listen } = require('./proxy');
 const opencode = require('./opencode');
@@ -77,7 +79,6 @@ let fullLog = null;
 // Okno OpenCode má vlastní relaci: úprava načítání (protocol.handle) se tak týká jen jeho, ne ostatních oken.
 const OC_PARTITION = 'persist:opencode';
 const tiers = require('./tiers');
-const { WIN, MAC, nodeIn, prefixDevBins } = require('./platform');
 const { Usage } = require('./usage');
 const skills = require('./skills');
 const { OmniRoute, find: findOmni, findNode, setLocal: setOmniLocal, isTestRow } = require('./omniroute');
@@ -98,7 +99,7 @@ const LIVE_FILE = () => path.join(DIAG_DIR(), 'live.jsonl');
 const FULL_FILE = () => path.join(DIAG_DIR(), 'full.jsonl');
 const liveWrite = (r) => (liveW ||= diag.jsonlWriter(LIVE_FILE(), 20 * 1024 * 1024))(r);
 const fullWrite = (r) => (fullW ||= diag.jsonlWriter(FULL_FILE(), 60 * 1024 * 1024))(r);
-const { findOpencode, findGitBash, findSystemGit, toolIncluded, setLocalDir: setOcLocalDir, setLocalGitDir } = require('./opencodeServer');
+const { findOpencode, findGitBash, setLocalDir: setOcLocalDir, setLocalGitDir } = require('./opencodeServer');
 const { installOpencode, installNode, installGit, installOmniroute, prepareClassCache, findClassCache, setClassCache, cpSyncBroken, classTar, NODE: PORTABLE_NODE } = require('./installer');
 
 const VERSION = require('../package.json').version;
@@ -120,6 +121,13 @@ if (process.env.ZDARMA_HIDDEN) {
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
   app.commandLine.appendSwitch('disable-renderer-backgrounding');
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+  // Skrytá appka (testy) nesmí nic otevřít na obrazovce ani přepsat schránku: jen zapíše, co by udělala. Dialog se tváří jako zrušený.
+  const would = (what, ret) => (...a) => { const x = a.find((v) => typeof v === 'string') ?? a.map((v) => v?.title || v?.message).find(Boolean) ?? ''; logLine('[test] místo ' + what + ':', x); return ret; };
+  for (const k of ['openExternal', 'openPath']) shell[k] = would(k, Promise.resolve(''));
+  shell.showItemInFolder = would('showItemInFolder');
+  for (const k of ['showOpenDialog', 'showSaveDialog']) dialog[k] = would(k, Promise.resolve({ canceled: true, filePaths: [] }));
+  dialog.showMessageBox = would('showMessageBox', Promise.resolve({ response: 0 })); dialog.showErrorBox = would('showErrorBox');
+  const clip = require('electron').clipboard; let held = ''; clip.writeText = (t) => { held = String(t); logLine('[test] místo schránky:', `${held.length} znaků`); }; clip.readText = () => held;
 }
 
 const DATA = () => app.getPath('userData');
@@ -232,8 +240,6 @@ function watchRendererCdp(w, name) {
   });
   w.once('closed', () => { try { d.detach(); } catch {} });
 }
-process.on('uncaughtException', (e) => logLine('[main] uncaughtException', e.stack || String(e)));
-process.on('unhandledRejection', (e) => logLine('[main] unhandledRejection', e?.stack || String(e)));
 const SETTINGS_FILE = () => path.join(DATA(), 'settings.json');
 const SESS_DIR = () => path.join(DATA(), 'sessions');
 
@@ -279,7 +285,6 @@ let legacyKeyCache;
 function legacyMasterKey() {
   if (legacyKeyCache !== undefined) return legacyKeyCache;
   legacyKeyCache = null;
-  if (!WIN) return null; // starý klíč byl v DPAPI Windows; macOS/Linux ho nikdy neměly
   try {
     const lsFile = path.join(app.getPath('appData'), 'Zdarma', 'Local State');
     if (!fs.existsSync(lsFile)) return null;
@@ -368,7 +373,7 @@ function loadSettings() {
   // Vždy používat moderní czek-ai rozložení s chaty vlevo (původní přepínač uživatele odřízl od nastavení).
   s.ocClassicLayout = true;
   if (s.ocLook === 'opencode') delete s.ocLook;
-  settings = s;
+  settings = require('./providers').renameChosen(s);
   I18N.setLang(s.lang);
   if (recovered) { try { saveSettings(); } catch {} }
 }
@@ -564,7 +569,7 @@ function withVersion(t) {
   return t.includes('czek-ai') ? t.replace('czek-ai', 'czek-ai ' + APP_VER) : t + ' · czek-ai ' + APP_VER;
 }
 // vlastní okna appky (nastavení, skills, monitor) bez horní lišty; barva tlačítek podle světlého/tmavého režimu
-const appFrameColor = () => (nativeTheme.shouldUseDarkColors ? 'rgb(27, 27, 26)' : 'rgb(247, 246, 243)');
+const appFrameColor = () => (nativeTheme.shouldUseDarkColors ? 'rgb(30, 31, 33)' : 'rgb(255, 255, 255)');
 const appFrame = () => frame.frameOptions(appFrameColor(), frame.STRIP);
 function appFrameWindow(w) {
   if (!frame.on()) return;
@@ -606,7 +611,6 @@ async function startRace() {
     // každé hotové volání celé do úplného záznamu (dotaz, odpověď, časy, závod)
     onCall: (rec) => { chatModels.record(rec); if (callLog) callLog.record(rec); },
     vision: (images, prompt) => visionDescribe(images, prompt),
-    look: (req) => require('./look-darwin').captureWindow(req),
     brainstorm: settings.brainstorm === false ? null : { api: brainstormApi, web: brainWeb },
     rea: settings.rea === false ? null : reaManager(),
     browser: settings.browser === false ? null : browserControl(),
@@ -631,7 +635,6 @@ async function startRace() {
     panel.env(process.env); // soubor s původem chatů a ID počítače pro czek-guard
     process.env.CZEK_ROUTE_URL = raceUrl + '/czek/free-route/';
     process.env.CZEK_VISION_URL = raceUrl + '/czek/vision'; // nástroj look v czek-guard (proces OpenCode dědí prostředí)
-    process.env.CZEK_LOOK_URL = raceUrl + '/czek/look';
     if (settings.brainstorm !== false) process.env.CZEK_BRAINSTORM_URL = raceUrl + '/czek/brainstorm'; // nástroj brainstorm
     if (settings.rea !== false) process.env.CZEK_REA_URL = raceUrl + '/czek/rea'; // příkaz rea (src/rea.js)
     if (settings.browser !== false) process.env.CZEK_BROWSER_URL = raceUrl + '/czek/browser'; // nástroje browser/browser_js (src/browserMain.js)
@@ -651,11 +654,28 @@ function savedOmniKey() {
   try { return JSON.parse(fs.readFileSync(path.join(DATA(), 'omniroute', 'zdarma-opencode.key'), 'utf8')).key || null; } catch { return null; }
 }
 
+// „Začít hned“ v úvodním okně (25. 12. 2026): na novém počítači se OmniRoute instaluje 3–10 min a poprvé nabíhá ~80 s. Kdo
+// nechce čekat, píše hned: odpovídají volné modely přes záložní proxy, OmniRoute se dodělá na pozadí a OpenCode na něj přejde sám.
+let earlyOpened = false, earlyGo = () => {};
+const earlyStart = new Promise((resolve) => { earlyGo = () => { if (!earlyOpened && splashState.early) { earlyOpened = true; logLine('[start] Začít hned: okno se otevírá, OmniRoute se dodělá na pozadí'); resolve(true); } }; });
+ipcMain.on('splash:early', () => earlyGo());
+
+/** Po „Začít hned“ je OmniRoute připravený → přepnout, až agent nepracuje a v poli není nic rozepsaného. */
+async function switchToOmni() {
+  const draft = () => (ocWin && !ocWin.isDestroyed() ? ocWin.webContents.executeJavaScript(`!!(document.querySelector('[data-component="prompt-input"]')?.innerText || '').trim()`).catch(() => false) : false);
+  while (!quitting && omni?.ready && (openingOpencode || await ocWorking() || await draft())) await new Promise((r) => setTimeout(r, Number(process.env.CZEK_RESTART_POLL_MS) || 4000));
+  if (quitting || !omni?.ready) return;
+  await waitOmniCatalog();
+  await syncOpencodeConfig({ fresh: true });
+  if (ocServer.child) await restartOpencode();
+  logLine('[start] OpenCode přešel na OmniRoute');
+}
+
 async function startOmniOrWarm() {
   if (omni?.ready || omniWarming) return;
   const key = savedOmniKey();
-  // plugin OmniRoute použije uložený seznam modelů jen pro stejnou adresu a klíč jako minule → jiný port (obsazený) = čekat
-  if (settings.fastStart !== false && key && findOmni() && opencode.omniPluginCacheExists() && await startRace() === settings.warmUrl) {
+  // plugin OmniRoute použije uložený seznam modelů jen pro stejnou adresu a klíč jako minule → jiný port (obsazený) nebo cizí otisk = čekat
+  if (settings.fastStart !== false && key && findOmni() && settings.warmUrl && opencode.omniPluginCacheExists(settings.warmUrl, key) && await startRace() === settings.warmUrl) {
     const st = await startProxy({ fallbackPort: true });
     if (st.running || proxy.portBusy) {
       omniWarming = true;
@@ -703,6 +723,7 @@ async function startOmni() {
       // otevřít okno OpenCode. ProbeHeads musí zůstat za sync (jinak „tierlisty ještě nejsou složeny“).
       omniSync()
         .then(() => runRebalance())
+        .then(() => { if (omniWarming) { omniWarming = false; watchInstances('omni-ready').catch(() => {}); } })
         .then(() => omni.probeHeads())
         .then(() => omni.syncCooldowns())
         .then(() => runRebalance())
@@ -754,7 +775,7 @@ async function openOmniDashboard() {
     width: 1320, height: 880, minWidth: 720, minHeight: 500,
     title: 'OmniRoute · czek-ai',
     show: !process.env.ZDARMA_HIDDEN,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#131313' : '#fafafa',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1f21' : '#ffffff',
     icon: path.join(__dirname, 'renderer', 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
@@ -786,6 +807,8 @@ function omniCrashed(eng) {
   clearInterval(omniProbeTimer);
   omniRebalanceTimer = omniProbeTimer = null;
   omni = null;
+  omniWarming = true; // do restartu odpovídá záložní proxy (startRace: warm), jinak by závod vracel 502
+  if (!proxy.server && !quitting) startProxy({ fallbackPort: true }).catch((e) => logLine('[proxy] záloha za OmniRoute:', e.message));
   const now = Date.now();
   while (omniCrashes.length && now - omniCrashes[0] > 10 * 60e3) omniCrashes.shift();
   omniCrashes.push(now);
@@ -933,7 +956,7 @@ function createWindow(view = 'settings') {
     width: 1180, height: 840, minWidth: 720, minHeight: 500,
     title: 'czek-ai · Předvolba a klíče pro OpenCode',
     show: !process.env.ZDARMA_HIDDEN,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1b1a' : '#f7f6f3',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1f21' : '#ffffff',
     ...appFrame(),
     icon: path.join(__dirname, 'renderer', 'icon.png'),
     autoHideMenuBar: true,
@@ -1052,6 +1075,7 @@ async function startProxy(o = {}) {
         try {
           proxy.port = await listen(server, 0);
           proxy.server = server;
+          writeEndpoint();
           proxy.error = '';
           proxy.note = h?.name === 'zdarma-proxy'
             ? I18N.t('main.portOld', { port, v: h.version, p: proxy.port })
@@ -1067,6 +1091,23 @@ async function startProxy(o = {}) {
 // ---------------------------------------------------------------- okno OpenCode
 
 const ocServer = new OpencodeServer();
+// Složka, která by po otevření spustila cizí kód (pluginy, MCP…), počká na souhlas uživatele (src/folderTrust.js).
+const { FolderTrust } = require('./folderTrust');
+const folderTrust = new FolderTrust({ get: () => settings.trustedFolders, set: (v) => { settings.trustedFolders = v; saveSettings(); }, log: (m) => logLine(m),
+  ask: (p) => { if (ocWin && !ocWin.isDestroyed()) ocWin.webContents.send('oc:trust', p); } });
+ocServer.allowDir = (d) => folderTrust.ready(d);
+/** Složka, které se dotaz okna týká (parametr nebo hlavička), jinak null. */
+function requestDir(req) {
+  const u = new URL(req.url), d = u.searchParams.get('directory') || u.searchParams.get('location[directory]') || req.headers.get('x-opencode-directory');
+  if (!d) return null;
+  let p = d; try { if (/%[0-9a-f]{2}/i.test(d)) p = decodeURIComponent(d); } catch {}
+  return path.isAbsolute(p) && path.dirname(p) !== p ? p : null;
+}
+/** První složka, kterou jde otevřít bez otázky: naposledy otevřené projekty, jinak Dokumenty. */
+async function trustedDir() {
+  for (const d of await ocProjects()) if (isDir(d) && path.dirname(d) !== d && folderTrust.ready(d)) return d;
+  return app.getPath('documents');
+}
 const { createLocalStrata, KEY_ENV: STRATA_KEY_ENV } = require('./localStrata');
 const localStrata = createLocalStrata(DATA);
 const chatProviders = require('./chatProviders');
@@ -1112,7 +1153,7 @@ let ocHealthySince = 0; // kdy stránka naposledy poprvé objevila obsah v kuse 
 const OC_TEXT_PROBE_JS = `(() => {
   const b = document.body;
   if (!b) return 0;
-  const OWN = 'script,style,noscript,[data-czek-blank],[data-czek-video],[data-czek-upgrade],[data-czek-teacher],[data-czek-br],[data-czek-br-btn],[data-czek-hdr],[data-czek-menu-btn],[data-czek-status],[data-zdarma-active],[data-czek-fc],[data-czek-fc-btn],[data-czek-brainstorm],dialog[data-czek-cpe]';
+  const OWN = 'script,style,noscript,[data-czek-blank],[data-czek-video],[data-czek-upgrade],[data-czek-teacher],[data-czek-br],[data-czek-br-btn],[data-czek-hdr],[data-czek-wait],[data-czek-menu-btn],[data-czek-status],[data-zdarma-active],[data-czek-fc],[data-czek-fc-btn],[data-czek-brainstorm],dialog[data-czek-cpe]';
   const vis = (e) => (typeof e.checkVisibility === 'function' ? e.checkVisibility({ checkVisibilityCSS: true }) : !!e.getClientRects().length);
   const pb = document.querySelector('[data-component="prompt-input"], [aria-label="Prompt"], form [contenteditable="true"]');
   if (pb && vis(pb)) return 1;
@@ -1142,7 +1183,7 @@ async function crashRenderer() { // IT 36: recreate zmrazeného rendereru – cr
 }
 async function ocServerAlive(ms = 15000) { // pomalý start projektu (velká složka) odpovídá i 6 s – restart by jen uškodil
   if (!ocServer.url) return false;
-  try { const r = await fetch(ocServer.url.replace(/\/$/, '') + '/path', { headers: ocServer.authHeaders(), signal: AbortSignal.timeout(ms) }); return r.ok; } catch { return false; }
+  try { const r = await ocGet(ocServer.url.replace(/\/$/, '') + '/path', ms); return r.ok; } catch { return false; }
 }
 function opencodeActivity() {
   return {
@@ -1230,14 +1271,14 @@ async function recoverBlankNow(why, opts) {
     if (frozen) {
       // IT 36: renderer mohl zmrafnout znovu – bez crashe loadURL necommitne; root, ne /server/ URL (IT 35).
       await crashRenderer();
-      await loadOpencodePage(ocWin).catch(() => {});
+      await ocWin.loadURL(ocServer.url).catch(() => {});
     } else {
       // zachovat rozepsanou URL (test v ní čeká na výběr modelu); port se po restartu drží (opencodeServer.restart)
       let cur = null;
       try { cur = new URL(ocWin.webContents.getURL()); } catch {}
       const base = String(ocServer.url || '').replace(/\/$/, '');
       const keepPath = cur && /^https?:$/.test(cur.protocol) && cur.pathname && cur.pathname !== '/' && cur.origin === base;
-      await loadOpencodePage(ocWin, keepPath ? base + cur.pathname + cur.search : undefined).catch(() => {});
+      await ocWin.loadURL(keepPath ? base + cur.pathname + cur.search : ocServer.url).catch(() => {});
     }
   }
   ocLastFix = { action: 'restart', at: Date.now() };
@@ -1247,7 +1288,7 @@ async function recoverBlankNow(why, opts) {
 ipcMain.handle('oc:blank', async (e, d) => {
   if (!fromOcOrBridge(e)) return null;
   const how = d?.action === 'restart' ? 'restart' : d?.action === 'reload' ? 'reload' : 'auto';
-  if (how === 'restart') { blankFixes.push(Date.now()); logLine('[opencode] uživatel: restart OpenCode z prázdného okna'); await ocServer.restart(); if (ocWin && !ocWin.isDestroyed()) await loadOpencodePage(ocWin).catch(() => {}); return { ok: true, action: 'restart' }; }
+  if (how === 'restart') { blankFixes.push(Date.now()); logLine('[opencode] uživatel: restart OpenCode z prázdného okna'); await ocServer.restart(); if (ocWin && !ocWin.isDestroyed()) await ocWin.loadURL(ocServer.url).catch(() => {}); return { ok: true, action: 'restart' }; }
   if (how === 'reload') { logLine('[opencode] uživatel: znovu načíst prázdné okno'); if (ocWin && !ocWin.isDestroyed()) { ocWin.webContents.reload(); ocLastFix = { action: 'reload', at: Date.now() }; } return { ok: true, action: 'reload' }; }
   return recoverBlank(`prázdná stránka ${Math.round(Number(d?.seconds) || 0)} s`);
 });
@@ -1322,6 +1363,7 @@ setInterval(async () => {
   ocWatchBusy = true;
   const resetProbeState = () => { ocBlankSince = 0; ocLoadSince = 0; ocNoReplySince = 0; ocHealthySince = 0; ocFrozenStreak = 0; };
   try {
+    if (!settings) return; // appka teprve startuje (čeká třeba na ukončení staré verze), nastavení ještě nejsou
     if (quitting || settings.ocAutoRecover === false || !ocWin || ocWin.isDestroyed()) {
       ocWatchLog('guard', quitting ? 'app končí' : (settings.ocAutoRecover === false ? 'ocAutoRecover=false' : (!ocWin ? 'bez okna' : 'okno zničeno')));
       resetProbeState();
@@ -1506,12 +1548,12 @@ function sysInfo() {
   const pathOf = (k) => { try { return app.getPath(k); } catch { return null; } };
   sysInfoCache = {
     os: `${osName} (${os.release()}, ${os.arch()})`,
-    shell: process.platform === 'darwin' ? '/bin/bash' : findGitBash(),
+    shell: findGitBash(),
     user: os.userInfo().username,
     home: os.homedir(),
     desktop: pathOf('desktop'), documents: pathOf('documents'), downloads: pathOf('downloads'),
     locale: (app.getPreferredSystemLanguages?.() || [])[0] || app.getLocale(),
-    tools: ['node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'git', 'cargo', 'rustc', 'python', 'py', 'go', 'java', 'dotnet', 'gcc'].filter((n) => toolIncluded(n, has)),
+    tools: ['node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'git', 'cargo', 'rustc', 'python', 'py', 'go', 'java', 'dotnet', 'gcc'].filter(has),
   };
   return sysInfoCache;
 }
@@ -1540,12 +1582,24 @@ async function syncOpencodeConfig(so = {}) {
   else delete process.env[STRATA_KEY_ENV];
   const localProvider = local?.config;
   const connectedProviders = chatProviders.configure(settings);
+  // stejné s OmniRoute i bez něj (dřív záložní režim postup práce, caveman a výběr skills ztratil)
+  const common = {
+    todo: settings.ocTodo === true,
+    dcp: settings.dcp === true,
+    reviewer: settings.ocReviewer !== false, // kontroloví subagenti reviewer a reviewer-alt (výchozí zapnuto)
+    caveman: settings.caveman !== false, // skill caveman trvale zapnutý (vypíná se v menu)
+    cavemanSkill: path.join(SKILLS_BUNDLE(), 'caveman', 'SKILL.md'),
+    methodSkill: path.join(SKILLS_BUNDLE(), 'czek-method', 'SKILL.md'), // postup práce + směrovač skills, trvale
+    sysInfo: settings.sysContext !== false ? sysInfo() : null,
+    skillsAllow: leanSkills(),
+    skillsDeny: manualOnlySkills(),
+  };
   const warmKey = !omni?.ready && omniWarming && settings.router !== 'zdarma' ? savedOmniKey() : null;
   if (omni?.ready || warmKey) {
     const apiKey = warmKey || omni.apiKey || await omni.ensureKey().catch(() => null);
     if (apiKey) {
       if (raceUrl && settings.warmUrl !== raceUrl) { settings.warmUrl = raceUrl; saveSettings(); }
-      return opencode.writeConfig(proxy.port || settings.proxyPort, [], {
+      const written = opencode.writeConfig(proxy.port || settings.proxyPort, [], {
         cwd: ocCwd(),
         localProvider, connectedProviders,
         // ZDARMA_TEST_PLUGIN_URL jen pro test/app-models.js: plugin jde přes proxy testu, který řídí,
@@ -1560,20 +1614,16 @@ async function syncOpencodeConfig(so = {}) {
         fullAuto: settings.ocFullAuto === true,
         routed: settings.ocDirectProviders === true ? [] : routedOcProviders(),
         freshModels: !!so.fresh, // změna klíčů/modelů → smazat diskovou cache katalogu pluginu
-        todo: settings.ocTodo === true,
-        reviewer: settings.ocReviewer !== false, // kontroloví subagenti reviewer a reviewer-alt (výchozí zapnuto)
-        caveman: settings.caveman !== false, // skill caveman trvale zapnutý (vypíná se v menu)
+        ...common,
         presets: settings.presets !== false, // presety chatu: agenti + plán a skills přes czek-guard (vypíná se v menu)
         extrasState: extrasState(), // kombinace presetů po relacích
         teacher: settings.teacher !== false, teacherState: teacherState(), // pravidla učitele: příkazy kitu + stav po relacích
         customPresets: settings.customPresets, // vlastní presety uživatele (editor ve výběru presetu)
         framer: settings.framer === true, // Framer MCP (přihlášení Framer účtem v panelu šablon)
-        cavemanSkill: path.join(SKILLS_BUNDLE(), 'caveman', 'SKILL.md'),
-        methodSkill: path.join(SKILLS_BUNDLE(), 'czek-method', 'SKILL.md'), // postup práce + směrovač skills, trvale
-        sysInfo: settings.sysContext !== false ? sysInfo() : null,
-        skillsAllow: leanSkills(),
-        skillsDeny: manualOnlySkills(),
       });
+      const missed = opencode.installOmniPlugin.missed;
+      if (missed?.length) { logLine('[opencode] plugin OmniRoute má jiný kód, chybí úpravy:', missed.join(', ')); opencode.installOmniPlugin.missed = []; }
+      return written;
     }
   }
   let models = [];
@@ -1584,15 +1634,13 @@ async function syncOpencodeConfig(so = {}) {
     tiers: tiers.overview(models, settings, registry),
     onlyTiers: settings.ocOnlyTiers !== false,
     ocProviders: settings.ocProviders !== false, // dialog „Připojit poskytovatele“ v OpenCode viditelný
-    reviewer: settings.ocReviewer !== false, // kontroloví subagenti reviewer a reviewer-alt (výchozí zapnuto)
+    ...common,
     migrateDefault: !settings.ocDefaultMaxDone, // jednou: dřívější výchozí High → Max
     fullAuto: settings.ocFullAuto === true,
     presets: settings.presets !== false,
     teacher: settings.teacher !== false, teacherState: teacherState(), extrasState: extrasState(),
     customPresets: settings.customPresets,
     framer: settings.framer === true,
-    sysInfo: settings.sysContext !== false ? sysInfo() : null,
-    skillsDeny: manualOnlySkills(),
     settings,
     registry,
   });
@@ -1601,33 +1649,76 @@ async function syncOpencodeConfig(so = {}) {
 }
 
 const ocOrigin = () => (ocServer.url ? new URL(ocServer.url).origin : 'http://127.0.0.1:0');
+const DOCS = () => process.env.ZDARMA_DOCS || app.getPath('documents'); // ZDARMA_DOCS jen pro testy
 const ocCwd = () => {
   const c = settings.lastCwd;
   if (c && fs.existsSync(c)) return c;
-  const docs = path.join(app.getPath('documents'), 'Claude code');
-  return fs.existsSync(docs) ? docs : app.getPath('documents');
+  const docs = path.join(DOCS(), 'Claude code');
+  if (fs.existsSync(docs)) return docs;
+  // Nový uživatel: vlastní složka, ne celé Dokumenty (agent by soubory rozházel mezi osobní věci a procházel by je všechny)
+  const own = path.join(DOCS(), 'czek-ai');
+  try { fs.mkdirSync(own, { recursive: true }); return own; } catch { return DOCS(); }
 };
 
 // A background registry refresh must never navigate away from an active document.
-async function refreshOpencodeModels(manual = false) {
-  registry.invalidate();
-  await syncOpencodeConfig({ fresh: true });
+// fresh: false = změnilo se jen nastavení, ne modely → uložený seznam modelů zůstane (jinak další start čeká až 30 s na nový).
+// now: true = uživatel si o obnovu řekl tlačítkem, nečeká se na zavření nastavení
+async function refreshOpencodeModels(manual = false, { fresh = true, now = false } = {}) {
+  if (fresh) registry.invalidate();
+  await syncOpencodeConfig({ fresh });
   if (!manual || !ocServer.child) return false;
+  if (panelOpen && !now) { if (!heldRestart) logLine('[opencode] nastavení je otevřené → restart až po jeho zavření'); heldRestart = true; return false; }
+  if (await ocWorking()) { restartWhenIdle(); return false; }
+  clearTimeout(restartTimer); restartTimer = null;
+  await restartOpencode();
+  return true;
+}
+
+// Restart znovu načte celé okno, a tím zavře i nastavení. Dřív to udělalo každé přepnutí zvlášť (25. 12. 2026); teď se změny
+// nasbírají a okno se obnoví jednou, až uživatel nastavení zavře.
+let panelOpen = false, heldRestart = false, reopenPanel = null;
+function setPanelOpen(on) {
+  panelOpen = on;
+  if (on || !heldRestart) return;
+  heldRestart = false;
+  (async () => { if (!ocServer.child || quitting) return; if (await ocWorking()) restartWhenIdle(); else await restartOpencode(); })().catch((e) => logLine('[opencode] restart po zavření nastavení selhal', e.message));
+}
+const ocWorking = async () => it61AgentBusy(opencodeActivity()) || await ocServer.busy().catch(() => true);
+// Změna nastavení uprostřed práce agenta (nebo když server neodpoví do 3 s) se dřív zahodila a okno hlásilo „Modely
+// nejsou dostupné“ (app-presets 25. 12.: uložený preset se do výběru nedostal). Teď se použije, až agent dopracuje.
+let restartTimer = null;
+function restartWhenIdle(ms = Number(process.env.CZEK_RESTART_POLL_MS) || 4000) {
+  if (restartTimer) return;
+  logLine('[opencode] agent pracuje → nové nastavení se použije, až skončí');
+  const again = () => { restartTimer = setTimeout(tick, ms); };
+  const tick = async () => {
+    if (quitting || !ocServer.child) { restartTimer = null; return; }
+    const mine = restartTimer;
+    if (await ocWorking()) { if (restartTimer === mine) again(); return; }
+    if (restartTimer !== mine) return; // mezitím restartovala novější změna
+    restartTimer = null;
+    logLine('[opencode] agent skončil → restart s novým nastavením');
+    await restartOpencode().catch((e) => logLine('[opencode] odložený restart selhal', e.message));
+  };
+  again();
+}
+
+async function restartOpencode() {
   const w = ocWin;
-  if (it61AgentBusy(opencodeActivity()) || await ocServer.busy().catch(() => true)) {
-    if (w && !w.isDestroyed()) w.webContents.send('czek:catalog-stale');
-    return false;
-  }
   const old = w && !w.isDestroyed() ? new URL(w.webContents.getURL()) : null;
-  await ocServer.restart();
+  heldRestart = false; // tenhle restart použije i dřívější změny
+  const up = ocServer.restart();
+  require('./ocFetch').hold(up);
+  await up;
   if (old && w === ocWin && !w.isDestroyed()) {
     const next = new URL(ocServer.url);
     next.pathname = old.pathname;
     next.search = old.search;
     next.hash = old.hash;
-    await loadOpencodePage(w, next.href);
+    // restart při otevřeném nastavení (Obnovit seznam modelů): po načtení ho otevřít na stejné stránce
+    if (panelOpen) reopenPanel = await w.webContents.executeJavaScript('window.__czekSettingsPage?.() || null').catch(() => null);
+    await w.loadURL(next.href);
   }
-  return true;
 }
 
 const bypassPermissionNotices = () => settings.ocAutoAllow === true || settings.ocFullAuto === true;
@@ -1664,7 +1755,7 @@ function opencodeMenu() {
         { label: I18N.t('menu.keys'), accelerator: 'Ctrl+,', click: () => openProfileSection('keys') },
         { label: I18N.t('menu.models'), accelerator: 'Ctrl+Shift+M', click: () => openProfileSection('models') },
         { label: I18N.t('menu.omni'), accelerator: 'Ctrl+Shift+O', click: () => openOmniDashboard() },
-        { label: I18N.t('menu.reload'), click: () => refreshOpencodeModels(true).catch((e) => dialog.showErrorBox('czek-ai', e.message)) },
+        { label: I18N.t('menu.reload'), click: () => refreshOpencodeModels(true, { now: true }).catch((e) => dialog.showErrorBox('czek-ai', e.message)) },
         { label: I18N.t('menu.skills'), accelerator: 'Ctrl+Shift+K', click: () => openSkillsWindow() },
         { type: 'separator' },
         {
@@ -1692,22 +1783,22 @@ function opencodeMenu() {
         },
         {
           label: I18N.t('menu.caveman'), type: 'checkbox', checked: settings.caveman !== false,
-          click: (item) => { settings.caveman = item.checked; saveSettings(); logLine('[opencode] caveman', item.checked ? 'zapnutý' : 'vypnutý'); refreshOpencodeModels().catch(() => {}); },
+          click: (item) => { settings.caveman = item.checked; saveSettings(); logLine('[opencode] caveman', item.checked ? 'zapnutý' : 'vypnutý'); refreshOpencodeModels(true, { fresh: false }).catch(() => {}); },
         },
         {
           // agenti presetů jsou v konfiguraci OpenCode → zápis + restart serveru, až nic neběží (jako caveman)
           label: I18N.t('menu.presets'), type: 'checkbox', checked: settings.presets !== false,
-          click: (item) => { settings.presets = item.checked; saveSettings(); logLine('[opencode] presety chatu', item.checked ? 'zapnuté' : 'vypnuté'); refreshOpencodeModels().catch(() => {}); },
+          click: (item) => { settings.presets = item.checked; saveSettings(); logLine('[opencode] presety chatu', item.checked ? 'zapnuté' : 'vypnuté'); refreshOpencodeModels(true, { fresh: false }).catch(() => {}); },
         },
         {
           // přepínač u promptu (po relacích); tady jen výchozí stav pro nové chaty – živě přes teacher.json
-          label: I18N.t('menu.teacherDefault'), type: 'checkbox', checked: settings.teacherDefault === true,
+          label: I18N.t('menu.teacherDefault'), visible: opencode.teacherAvailable(), type: 'checkbox', checked: settings.teacherDefault === true,
           click: (item) => { settings.teacherDefault = item.checked; saveTeacher(); logLine('[učitel] výchozí stav pro nové chaty', item.checked ? 'zapnuto' : 'vypnuto'); },
         },
         {
           // vestavěný poskytovatel OpenCode Zen (free modely jen pro skutečné OpenCode) → zápis konfigurace + restart
           label: I18N.t('menu.zen'), type: 'checkbox', checked: settings.ocBuiltinFree !== false,
-          click: (item) => { settings.ocBuiltinFree = item.checked; saveSettings(); logLine('[opencode] free modely Zen', item.checked ? 'zapnuté' : 'vypnuté'); refreshOpencodeModels().catch(() => {}); },
+          click: (item) => { settings.ocBuiltinFree = item.checked; saveSettings(); logLine('[opencode] free modely Zen', item.checked ? 'zapnuté' : 'vypnuté'); refreshOpencodeModels(true).catch(() => {}); },
         },
         {
           // živě: proxy čte raceN() u každého dotazu
@@ -1720,7 +1811,7 @@ function opencodeMenu() {
         },
         {
           label: I18N.t('menu.allSkills'), type: 'checkbox', checked: settings.ocAllSkills === true,
-          click: (item) => { settings.ocAllSkills = item.checked; saveSettings(); logLine('[opencode] všechny skills v promptu', item.checked ? 'ano' : 'ne (jen přibalené)'); refreshOpencodeModels().catch(() => {}); },
+          click: (item) => { settings.ocAllSkills = item.checked; saveSettings(); logLine('[opencode] všechny skills v promptu', item.checked ? 'ano' : 'ne (jen přibalené)'); refreshOpencodeModels(true, { fresh: false }).catch(() => {}); },
         },
         { label: I18N.t('menu.about'), click: () => openZdarma('about') },
         { type: 'separator' },
@@ -1804,7 +1895,7 @@ function startFullLog() {
   // záznamy volání OmniRoute: který model, stav, doba, chyba (= proč selhal / proč záloha)
   clearInterval(omniCallTimer);
   omniCallTimer = setInterval(async () => {
-    if (!fullLog || !omni?.ready) return;
+    if (!fullLog || !omni?.ready || omni.stat) return;
     try {
       const rows = await omni.api('GET', '/api/usage/call-logs?limit=200');
       monitor.addOmniRows(rows); omniRowsAt = Date.now();
@@ -1893,9 +1984,17 @@ async function watchInstances(why = 'timer') {
         logLine(`[opencode] hlídač (${why}): ${dir}${dir === current ? ' [otevřená]' : ''} → ${state}${r.healed ? ', instance znovu načtena' : ''}`);
         watchLast.set(dir, key);
       }
-      if (r.ok && r.healed && dir === current && canHeal()) {
-        logLine('[opencode] catalog recovered without navigation');
-        // The catalog has recovered. Keep the current chat and editor mounted.
+    }
+    const anyHealed = results.some((r) => r.ok && r.healed);
+    if (anyHealed || (why === 'ui' && results.some((r) => r.ok))) {
+      // Na Windows OpenCode 1.19.5 po `server.instance.disposed` obnoví v TanStack Query klíč `C:\…`, zatímco UI
+      // čte `C:/…` a zůstalo by jen s výchozími free modely OpenCode (25. 12. 2026). SSE událost přenačte oba klíče na místě.
+      const pushed = require('./ocFetch').refreshProviders();
+      logLine(`[opencode] catalog recovered without navigation (sse=${pushed})`);
+      const curRes = results[dirs.indexOf(current)];
+      if (!pushed && curRes?.ok && curRes?.healed && canHeal()) {
+        const typed = await window.webContents.executeJavaScript(`[...document.querySelectorAll('[data-component="prompt-input"], [aria-label="Prompt"], form [contenteditable="true"]')].some((e) => e.textContent.trim())`).catch(() => true);
+        if (!typed && canHeal()) window.webContents.reload();
       }
     }
     // Zahození instance nepomohlo 3× po sobě = chyba není v instanci (15. 11.: plugin OmniRoute se nenačetl a server
@@ -1911,27 +2010,21 @@ async function watchInstances(why = 'timer') {
       // probe-survive IT 68) a pak okno místo blokace zneklidnil. ocServer.busy() tu žádost nezachytí –
       // session.status je při čekání na uživatele 'idle' (IT 61/62), proto signál pendingAsks.
       if (recent.length < 2 && omni?.ready && canHeal() && !(await ocServer.busy().catch(() => true)) && canHeal()) {
+        const typed = await window.webContents.executeJavaScript(`[...document.querySelectorAll('[data-component="prompt-input"], [aria-label="Prompt"], form [contenteditable="true"]')].some((e) => e.textContent.trim())`).catch(() => true);
+        const step = ocWatch.rescue({ fails: watchFails, past: recent, now, ready: true, typed });
         watchFails = 0;
         watchRestarts.splice(0, watchRestarts.length, ...recent, now);
-        logLine('[opencode] catalog unavailable. Manual refresh offered');
-        ocWin?.webContents.send('czek:catalog-stale');
+        if (step === 'restart' && canHeal()) {
+          logLine('[opencode] modely chybí i po obnovení složky → restart OpenCode');
+          await restartOpencode().catch((e) => logLine('[opencode] restart kvůli modelům selhal', e.message));
+        } else {
+          logLine('[opencode] catalog unavailable. Manual refresh offered');
+          ocWin?.webContents.send('czek:catalog-stale');
+        }
       }
     }
   } finally { watchBusy = false; }
   return bad;
-}
-
-async function loadOpencodePage(win = ocWin, targetUrl) {
-  if (!win || win.isDestroyed() || !ocServer.url) return;
-  const url = targetUrl || ocServer.url;
-  const cookie = await ocServer.sessionCookie();
-  if (cookie) {
-    await win.webContents.session.cookies.set({
-      url: ocServer.url, name: cookie.name, value: cookie.value, path: '/', httpOnly: true, sameSite: 'lax',
-      expirationDate: Math.floor(Date.now() / 1000) + 30 * 24 * 3600,
-    }).catch(() => {});
-  }
-  await win.loadURL(url);
 }
 
 let openingOpencode;
@@ -1942,7 +2035,8 @@ function openOpencodeWindow() {
 
 async function createOpencodeWindow() {
   if (ocWin && !ocWin.isDestroyed()) { if (ocWin.isMinimized()) ocWin.restore(); ocWin.focus(); return; }
-  if (settings.router !== 'zdarma') await startOmniOrWarm();
+  if (earlyOpened && !omni?.ready) await startRace(); // prohlížeč, look a další nástroje agenta běží přes závod, i když OmniRoute ještě není
+  else if (settings.router !== 'zdarma') await startOmniOrWarm();
   if (!omni?.ready && !proxy.server && !proxy.portBusy) {
     // Záložní cesta jen když OmniRoute není k dispozici.
     const st = await startProxy({ fallbackPort: true });
@@ -1955,9 +2049,13 @@ async function createOpencodeWindow() {
   // ZDARMA_OC_PORT jen pro testy (ať se nepřipojí k OpenCode, které má uživatel zrovna otevřené)
   // IT 52: 2. start (warm cache) — plugin warm-startuje katalog z diskové cache, čekat na /v1/models není
   // třeba; waitOmniCatalog tu zdržoval okno ~3 s. 1. start (bez cache) čeká jako dřív.
-  if (omni?.ready && !opencode.omniPluginCacheExists()) await waitOmniCatalog();
+  // seznam od jiné adresy nebo klíče plugin zahodí → neplatí jako uložený, jinak by se okno otevřelo bez tierů
+  if (omni?.ready && !opencode.omniPluginCacheExists(raceUrl || omni.url, omni.apiKey || savedOmniKey())) await waitOmniCatalog();
   else if (omni?.ready) logLine('[omniroute] waitOmniCatalog vynechán — plugin má diskovou cache katalogu');
-  const url = await ocServer.start(Number(process.env.ZDARMA_OC_PORT) || 4096, ocCwd());
+  const firstTrust = settings.trustedFolders === undefined; if (firstTrust) folderTrust.seed([settings.lastCwd, ...(settings.recentCwds || [])].filter((d) => d && isDir(d)));
+  // server startuje ve složce, kterou hned načte → nepovolená počká na odpověď v okně
+  const url = await ocServer.start(Number(process.env.ZDARMA_OC_PORT) || 4096, folderTrust.ready(ocCwd()) ? ocCwd() : app.getPath('documents'));
+  if (firstTrust) folderTrust.seed((await ocProjects()).filter((d) => isDir(d) && path.dirname(d) !== d));
   // IT 55 (root cause A z IT 54): pre-warm bootstrapu adresáře. Server je po „listening" ~1–2,6 s nečinný –
   // první ?directory= request ze SPA (až po otevření okna) spustí „creating instance" + bootstrap (~3,9 s),
   // který blokuje dodání dokumentu (TTFB 2,8–3,9 s). Fire-and-forget request teď bootstrap spustit nechá, ať se
@@ -1966,9 +2064,9 @@ async function createOpencodeWindow() {
   {
     const dir = ocCwd();
     const winRoot = /^[A-Za-z]:[\\/]?$/;
-    if (dir && dir !== '/' && !winRoot.test(dir)) {
+    if (dir && dir !== '/' && !winRoot.test(dir) && folderTrust.ready(dir)) {
       logLine(`[boot] pre-warm bootstrapu ${dir}`);
-      fetch(`http://127.0.0.1:${ocServer.port}/session/status?directory=${encodeURIComponent(dir)}`, { signal: AbortSignal.timeout(20000) }).catch(() => {});
+      ocGet(`http://127.0.0.1:${ocServer.port}/session/status?directory=${encodeURIComponent(dir)}`, 120000).catch(() => {});
     }
   }
   splashSet('server', 'done');
@@ -1982,8 +2080,8 @@ async function createOpencodeWindow() {
     width: 1400, height: 920, minWidth: 720, minHeight: 500,
     title: 'czek-ai',
     show: !process.env.ZDARMA_HIDDEN && !withSplash,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#131313' : '#fafafa',
-    ...frame.frameOptions(nativeTheme.shouldUseDarkColors ? 'rgb(31, 30, 29)' : 'rgb(245, 244, 237)'),
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1f21' : '#ffffff',
+    ...frame.frameOptions(nativeTheme.shouldUseDarkColors ? 'rgb(23, 24, 26)' : 'rgb(243, 244, 245)'),
     icon: path.join(__dirname, 'renderer', 'icon.png'),
     // Cizí obsah (web OpenCode): sandbox, bez Node; preload nabízí jen výběr složky.
     webPreferences: { partition: OC_PARTITION, preload: path.join(__dirname, 'ocPreload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required' },
@@ -1991,6 +2089,15 @@ async function createOpencodeWindow() {
   ocWin.setMenu(opencodeMenu());
   watchWindow(ocWin, 'opencode');
   watchRendererCdp(ocWin, 'opencode');
+  require('./ocFetch').dropOnLeave(ocWin.webContents);
+  require('./ocFetch').whenBroken(async (url) => {
+    const port = ocServer.port; if (!port || quitting) return;
+    if (await require('./opencodeServer').serverStatus(port) !== 499) { // server je v pořádku, rozbitá je jen složka
+      const dir = new URL(url).searchParams.get('directory'), part = new URL(url).pathname; if (!dir) return;
+      const r = await require('./ocWatch').repair(ocServer.url.replace(/\/$/, ''), dir, () => !quitting && ocServer.port === port); if (r) require('./ocFetch').refreshProviders(); logLine(`[opencode] ${part} vrací 499 (zapamatované přerušení) v ${dir} → ${r ? 'složka znovu načtena' : 'složku se nepodařilo obnovit'}`); return;
+    }
+    logLine('[opencode] server vrací na všechno 499 (zapamatoval si přerušené načtení nastavení) → výměna'); await restartOpencode().catch((e) => logLine('[opencode] výměna serveru selhala', e.message));
+  });
   if (process.env.ZDARMA_HIDDEN) { ocWin.setSkipTaskbar(true); ocWin.setPosition(-4000, -4000); ocWin.showInactive(); }
   const external = (u) => { if (/^https?:/.test(u)) shell.openExternal(u); };
   ocWin.webContents.setWindowOpenHandler(({ url: u }) => { if (u.startsWith(ocOrigin())) return { action: 'allow' }; external(u); return { action: 'deny' }; });
@@ -2018,33 +2125,36 @@ async function createOpencodeWindow() {
   // Hlídání instancí: složka bez modelů („No model results“) → instance znovu načtená (viz ocWatch.js)
   // Kontrola každých 30 s, když je vše v pořádku; když nějaká instance nemá modely, každých 5 s (měřeno
   // test/app-models.js INDUCE=startup: s 30 s intervalem a 10 s čekáním trvalo zotavení 56 s).
-  let watchTimer = null;
+  let watchTimer = null, badRuns = 0;
   const watchLoop = async (delay) => {
     clearTimeout(watchTimer);
     watchTimer = setTimeout(async () => {
       const bad = await watchInstances().catch(() => true);
-      if (ocWin && !ocWin.isDestroyed()) watchLoop(bad ? 5000 : 30000);
+      badRuns = bad ? badRuns + 1 : 0;
+      if (ocWin && !ocWin.isDestroyed()) watchLoop(ocWatch.nextCheck(badRuns));
     }, delay);
   };
   watchLoop(5000);
-  ocWin.webContents.on('did-navigate-in-page', () => watchLoop(2000));
+  ocWin.webContents.on('did-navigate', () => setPanelOpen(false)); // nová stránka = nastavení už otevřené není
+  ocWin.webContents.on('did-navigate-in-page', (_e, url) => { watchLoop(2000); const d = pageDir(url); if (d) folderTrust.retry(d); warmDir(url); });
+  ocWin.on('focus', () => { if (ocWin && !ocWin.isDestroyed()) warmDir(ocWin.webContents.getURL()); });
   const opened = ocWin;
   opened.on('closed', () => { if (ocWin === opened) ocWin = null; clearInterval(titleTimer); clearTimeout(watchTimer); });
-  // vzhled jako Claude Code (src/ocLook.js) je výchozí; menu Zobrazení → Vzhled jako Claude Code ho vypne
+  // vzhled czek-ai (src/ocLook.js) je výchozí; menu Zobrazení → Vzhled czek-ai ho vypne
   ocWin.webContents.on('dom-ready', () => { ocWin?.webContents.insertCSS(ocPatch.OC_CSS + (settings.ocTodo === true ? '' : ocPatch.TODO_HIDE_CSS) + (settings.ocLook === 'opencode' ? require('./ocSettings').SETTINGS_CSS : LOOK_CSS) + (frame.on() ? frame.OC_FRAME_CSS : '')).catch(() => {}); });
   // se vzhledem Claude není horní lišta okna: její nabídky jsou pod „Profil“ v levém panelu (zkratky platí dál)
   ocWin.webContents.on('dom-ready', () => { ocWin?.setMenuBarVisibility(settings.ocLook === 'opencode'); });
   // bez horní lišty okna není ani řádek nabídek: s původním vzhledem OpenCode je pod tlačítkem Menu v hlavičce
   ocWin.webContents.on('dom-ready', () => { if (frame.on() && ocWin) ocWin.__czekStatus = ''; if (frame.on()) ocWin?.webContents.send('oc:frame-on', { menu: settings.ocLook === 'opencode' }); });
   // nastavení přes celé okno (src/ocSettings.js, hlavní proces src/panelMain.js)
-  ocWin.webContents.on('dom-ready', () => { ocWin?.webContents.executeJavaScript(settingsScript(I18N.lang)).catch((e) => logLine(`[vzhled] nastavení: ${e.message}`)); });
+  ocWin.webContents.on('dom-ready', () => { const page = reopenPanel; reopenPanel = null; ocWin?.webContents.executeJavaScript(settingsScript(I18N.lang) + (page ? `window.__czekOpenSettings(${JSON.stringify(page)});` : '')).catch((e) => logLine(`[vzhled] nastavení: ${e.message}`)); });
   // levý panel s chaty ze všech složek a šířka pravého panelu (src/ocChats.js), součást stejného vzhledu
   ocWin.webContents.on('dom-ready', () => { if (settings.ocLook !== 'opencode') ocWin?.webContents.executeJavaScript(chatsScript(I18N.lang)).catch((e) => logLine(`[vzhled] panel chatů: ${e.message}`)); });
   // Při úplně prvním spuštění OpenCode jednorázově přepne nové instalace na nové rozvržení (a přepíše
   // volbu z ocPreload.js). Další načtení už to nedělá, takže stačí jednou znovu načíst.
   try {
     try {
-      await loadOpencodePage(opened, url);
+      await opened.loadURL(url);
     } catch (err) {
       if (opened.isDestroyed() || quitting) return;
       if (err.code !== 'ERR_FAILED' && err.errno !== -2) throw err;
@@ -2062,6 +2172,7 @@ async function createOpencodeWindow() {
   } finally {
     if (bootT0 && !bootLogged) { bootLogged = true; logLine(`[boot] okno OpenCode načteno za ${Date.now() - bootT0} ms od startu appky`); }
     if (!opened.isDestroyed() && withSplash && !process.env.ZDARMA_HIDDEN) opened.show();
+    if (!opened.isDestroyed()) warmDir(opened.webContents.getURL());
     splashSet('window', 'done');
     closeSplash();
   }
@@ -2078,6 +2189,30 @@ let skillsWin = null;
 // Skills stažené na pozadí (skills/remote.json, src/remoteSkills.js – taste-skill ~36 MB se do instalátoru nevejde)
 const REMOTE_SKILLS = () => path.join(DATA(), 'skills-remote');
 const remoteSkillExtras = () => { try { const rs = require('./remoteSkills'); return rs.extras(REMOTE_SKILLS(), rs.manifest(SKILLS_BUNDLE())); } catch { return []; } };
+// První zpráva v chatu čekala 3–4 s na věci, které OpenCode načítá až při ní (vnitřní služby složky, skilly). Změřeno
+// 24. 12. 2026: dotaz modelu odešel za 3,9 s, po zahřátí za 0,3 s. Služby OpenCode po hodině nečinnosti zahodí → zahřát znovu.
+// Až po načtení okna: skládání služeb server na chvíli zaměstná a okno by na něj čekalo.
+const warmDirs = new Map(); // složka → kdy naposledy
+/** Složka v adrese stránky OpenCode (/<base64 složky>/session…), jinak null. */
+function pageDir(href) {
+  try { const seg = new URL(href).pathname.split('/')[1] || ''; if (/^[\w-]{4,}$/.test(seg)) { const d = Buffer.from(seg.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'); return path.isAbsolute(d) ? d : null; } } catch {}
+  return null;
+}
+function warmDir(href) {
+  if (!ocServer.port || quitting) return;
+  let dir = pageDir(href);
+  if (!dir || !path.isAbsolute(dir) || path.dirname(dir) === dir || !fs.existsSync(dir)) dir = ocCwd();
+  if (!dir || path.dirname(dir) === dir || !folderTrust.ready(dir)) return;
+  const key = ocServer.port + '|' + (ocServer.child?.pid || '') + '|' + dir;
+  if (Date.now() - (warmDirs.get(key) || 0) < 55 * 60e3) return;
+  warmDirs.set(key, Date.now());
+  const t0 = Date.now(), q = `directory=${encodeURIComponent(dir)}`;
+  const get = (p) => ocGet(`http://127.0.0.1:${ocServer.port}${p}${q}`, 120000);
+  // nejdřív seznam modelů: čeká na něj okno a po startu si OpenCode i OmniRoute berou procesor navzájem
+  setTimeout(() => get('/config/providers?').then(() => get('/skill?')).then(() => get('/file?path=.&'))
+    .then(() => logLine(`[boot] složka připravená na první zprávu za ${Date.now() - t0} ms`), () => warmDirs.delete(key)), 400);
+}
+
 async function ensureRemoteSkills() {
   if (settings.remoteSkills === false || process.env.ZDARMA_SKIP_NET || (process.env.ZDARMA_USER_DATA && !process.env.CZEK_REMOTE_SKILLS)) return null;
   const rs = require('./remoteSkills');
@@ -2121,7 +2256,7 @@ function openSkillsWindow() {
   skillsWin = new BrowserWindow({
     width: 980, height: 820, minWidth: 560, minHeight: 420, title: I18N.t('win.skills'),
     show: !process.env.ZDARMA_HIDDEN, autoHideMenuBar: true,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1b1a' : '#f7f6f3',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1f21' : '#ffffff',
     ...appFrame(),
     icon: path.join(__dirname, 'renderer', 'icon.png'),
     webPreferences: { preload: path.join(__dirname, 'skillsPreload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
@@ -2168,7 +2303,7 @@ function lastCustomQuotaErrors() {
 async function monitorSnapshot() {
   if (monitorBusy) return monitorBusy;
   monitorBusy = (async () => {
-    if (omni?.ready && Date.now() - omniRowsAt > 8000) {
+    if (omni?.ready && !omni.stat && Date.now() - omniRowsAt > 8000) {
       omniRowsAt = Date.now();
       try { monitor.addOmniRows(await omni.api('GET', '/api/usage/call-logs?limit=300')); } catch {}
     }
@@ -2227,7 +2362,7 @@ function openMonitorWindow() {
   monitorWin = new BrowserWindow({
     width: 1280, height: 900, minWidth: 720, minHeight: 480, title: I18N.t('win.monitor'),
     show: !process.env.ZDARMA_HIDDEN, autoHideMenuBar: true,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1b1a' : '#f7f6f3',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1f21' : '#ffffff',
     ...appFrame(),
     icon: path.join(__dirname, 'renderer', 'icon.png'),
     webPreferences: { preload: path.join(__dirname, 'monitorPreload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
@@ -2271,6 +2406,7 @@ function installOcPatch() {
   if (ocPatchInstalled) return;
   ocPatchInstalled = true;
   const ses = session.fromPartition(OC_PARTITION); // jen okno OpenCode, ostatní okna se nedotkne
+  ses.setPermissionCheckHandler((_wc, perm) => perm !== 'notifications'); // konec práce hlásí appka sama (doneNotice)
   // Mini přehrávač: YouTube odmítá vložené video, když stránka rodiče je místní adresa (http://127.0.0.1) –
   // chyba 153 / „This video is unavailable“ (ověřeno 14. 11. i v běžném Chromiu; na https stránce hraje).
   // Jen u požadavků na domény YouTube se místní referrer nahradí https adresou přehrávače.
@@ -2281,7 +2417,9 @@ function installOcPatch() {
     cb({ requestHeaders: h });
   });
   ses.protocol.handle('http', async (req) => {
-    const res = await ses.fetch(req, { bypassCustomProtocolHandlers: true });
+    const dir = req.url.startsWith(ocOrigin()) ? requestDir(req) : null;
+    if (dir && !(await folderTrust.check(dir))) return new Response(JSON.stringify({ name: 'UnknownError', data: { message: I18N.t('oc.trustDenied') } }), { status: 403, headers: { 'content-type': 'application/json' } });
+    const res = await require('./ocFetch').ocFetch(ses, req);
     // mini přehrávač nad promptem (ocPreload.initVideoDock): rámeček YouTube; plátno (FigCraft v panelu): server plátna
     const csp = res.headers.get('content-security-policy');
     if (csp && req.url.startsWith(ocOrigin()) && !/frame-src/i.test(csp)) {
@@ -2312,7 +2450,7 @@ const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { retu
 async function ocProjects() {
   if (!ocServer.url) return [];
   try {
-    const list = await (await fetch(ocServer.url + 'project', { headers: ocServer.authHeaders(), signal: AbortSignal.timeout(2000) })).json();
+    const list = await (await ocGet(ocServer.url + 'project', 2000)).json();
     return (Array.isArray(list) ? list : []).sort((a, b) => (b.time?.updated || 0) - (a.time?.updated || 0)).map((p) => p.worktree).filter(Boolean);
   } catch { return []; }
 }
@@ -2368,6 +2506,7 @@ ipcMain.on('oc:prefs', (e) => {
   e.returnValue = fromOcOrBridge(e)
     ? {
       classicLayout: true,
+      autoRe: require('./guard/task-kind.cjs').internal.source, // zprávy, které agentovi posílá czek-guard (initAutoMessages)
       bypassPermissionNotices: bypassPermissionNotices(),
       videoDock: settings.videoDock !== false,
       lang: I18N.lang,
@@ -2376,7 +2515,8 @@ ipcMain.on('oc:prefs', (e) => {
 
 
       presets: settings.presets !== false ? uiPresets() : [],
-      teacher: settings.teacher !== false,
+      startDir: e.sender === ocWin?.webContents && folderTrust.ready(ocCwd()) ? ocCwd() : '', // okno bez projektu → rovnou nový chat tady
+      teacher: settings.teacher !== false && opencode.teacherAvailable(), // veřejná verze soubory učitele nemá → přepínač se neukáže
     }
     : {};
 });
@@ -2507,7 +2647,7 @@ ipcMain.handle('presets:save', async (e, p) => {
   settings.customPresets = list;
   saveSettings();
   logLine('[presety] vlastní preset uložen', id, `(${rec.skills.length} skills, plán ${rec.plan.length} znaků)`);
-  refreshOpencodeModels(true).catch((err) => logLine('[presety] obnova konfigurace selhala', err.message));
+  refreshOpencodeModels(true, { fresh: false }).catch((err) => logLine('[presety] obnova konfigurace selhala', err.message));
   return { ok: true, id };
 });
 ipcMain.handle('presets:delete', async (e, id) => {
@@ -2517,7 +2657,7 @@ ipcMain.handle('presets:delete', async (e, id) => {
   settings.customPresets = list;
   saveSettings();
   logLine('[presety] vlastní preset smazán', id);
-  refreshOpencodeModels().catch(() => {});
+  refreshOpencodeModels(true, { fresh: false }).catch(() => {});
   return { ok: true };
 });
 // Jeden dotaz na model stejnou cestou jako agent (OmniRoute → závod → combo tieru Max, jinak záložní proxy czek-ai).
@@ -2645,11 +2785,11 @@ const devArgs = () => process.argv.slice(1).filter((a) => a !== '--dev-updated')
 // Nainstalovaná verze (czek-ai-X.Y.Z-setup.exe): nové vydání z GitHubu stáhne na pozadí (src/releaseUpdate.js),
 // lišta pak nabídne restart do něj. Kontrola 30 s po startu a pak každých 6 h; CZEK_NO_AUTO_UPDATE=1 vypne.
 const releaseUpdate = require('./releaseUpdate');
-// Přenosná exe, Linux a macOS (uživatel 6. 12.: „chci aby appka sama kontrolovala aktualizace, a pripadne aby na uzivatele
-// vyskocila notifikace na update“) se jen podívají a upozorní: lišta + karta s odkazem na stránku vydání.
-// CZEK_UPDATE_KIND=setup|portable|linux|mac vynutí druh (testy ze zdrojáků), CZEK_UPDATE_API = jiná adresa API (testy).
+// Přenosná exe a Linux (uživatel 6. 12.: „chci aby appka sama kontrolovala aktualizace, a pripadne aby na uzivatele
+// vyskocila notifikace na update“) se jen podívají a upozorní: lišta + oznámení s odkazem na stránku vydání.
+// CZEK_UPDATE_KIND=setup|portable|linux vynutí druh (testy ze zdrojáků), CZEK_UPDATE_API = jiná adresa API (testy).
 const UPDATE_KIND = process.env.CZEK_NO_AUTO_UPDATE ? null : process.env.CZEK_UPDATE_KIND
-  || (!app.isPackaged ? null : process.platform === 'win32' ? (process.env.PORTABLE_EXECUTABLE_FILE ? 'portable' : 'setup') : process.platform === 'linux' ? 'linux' : process.platform === 'darwin' ? 'mac' : null);
+  || (!app.isPackaged ? null : process.platform === 'win32' ? (process.env.PORTABLE_EXECUTABLE_FILE ? 'portable' : 'setup') : process.platform === 'linux' ? 'linux' : null);
 const INSTALLED = UPDATE_KIND === 'setup';
 // Oznámení Windows patří k zástupci ze Start menu (instalátor mu dá AUMID = appId). Bez toho by po tiché instalaci
 // (appku spustí instalátor, ne zástupce) oznámení nemusela jít zobrazit.
@@ -2659,7 +2799,7 @@ let relAvail = null;   // { version, page } – novější vydání ke stažení
 let releaseCheckInFlight;
 function releaseCheck(manual = false) {
   const kind = UPDATE_KIND || (manual && !process.env.CZEK_NO_AUTO_UPDATE && !app.isPackaged
-    ? (process.platform === 'win32' ? 'setup' : process.platform === 'linux' ? 'linux' : process.platform === 'darwin' ? 'mac' : null) : null);
+    ? (process.platform === 'win32' ? 'setup' : process.platform === 'linux' ? 'linux' : null) : null);
   if (!kind) return Promise.resolve({ status: 'unavailable' });
   if (!releaseCheckInFlight) {
     releaseCheckInFlight = runReleaseCheck(kind).finally(() => { releaseCheckInFlight = null; });
@@ -2676,15 +2816,10 @@ async function runReleaseCheck(kind) {
       if (settings.updateAvail) { delete settings.updateAvail; saveSettings(); }
       return { status: 'current' };
     }
-    const macZip = kind === 'mac' && /\.zip$/i.test(rel.name || '');
-    if (!INSTALLED && !macZip) {
+    if (!INSTALLED) {
       if (relAvail?.version !== rel.version) logLine('[update] nové vydání', rel.version, '(běží', VERSION + ') → jen upozornit, stránka', rel.page);
       relAvail = { version: rel.version, page: rel.page, highlights: rel.highlights || [] };
       rememberUpdate(rel);
-      return { status: 'available', version: rel.version, page: rel.page };
-    }
-    if (macZip && !rel.sha256) {
-      logLine('[update] macOS zip bez SHA-256, nestahuji');
       return { status: 'available', version: rel.version, page: rel.page };
     }
     if (relPending?.version === rel.version) return { status: 'ready', version: rel.version };
@@ -2717,9 +2852,8 @@ if (UPDATE_KIND) app.whenReady().then(() => {
 });
 ipcMain.handle('app:update', () => {
   if (DEV_DIR) return devPending ? { dev: true, current: devPending.head, version: devPending.up, subject: devPending.subject.slice(0, 80) } : null;
-  if (INSTALLED || (UPDATE_KIND === 'mac' && relPending)) return relPending ? { release: true, current: VERSION, version: relPending.version, highlights: relPending.highlights } : null;
-  // Výměna .exe na ploše je jen Windows portable. macOS a Linux jedou přes stránku vydání.
-  const nb = WIN && (!app.isPackaged || process.env.PORTABLE_EXECUTABLE_FILE) ? upgrade.newerBuild(DESKTOP_DIR(), VERSION) : null;
+  if (INSTALLED) return relPending ? { release: true, current: VERSION, version: relPending.version, highlights: relPending.highlights } : null;
+  const nb = (!app.isPackaged || process.env.PORTABLE_EXECUTABLE_FILE) ? upgrade.newerBuild(DESKTOP_DIR(), VERSION) : null;
   if (nb) return { current: VERSION, version: nb.version };
   return relAvail ? { release: true, manual: true, current: VERSION, version: relAvail.version, highlights: relAvail.highlights } : null;
 });
@@ -2739,26 +2873,6 @@ ipcMain.handle('app:upgrade', (e) => {
     require('child_process').spawn(relPending.file, releaseUpdate.installArgs(), { detached: true, stdio: 'ignore', windowsHide: true }).unref();
     setTimeout(() => app.quit(), 300);
     return true;
-  }
-  if (UPDATE_KIND === 'mac') {
-    const zip = relPending && /\.zip$/i.test(relPending.file || '') && fs.existsSync(relPending.file) ? relPending.file : null;
-    if (zip) {
-      const bundle = devUpdate.macBundleFromExec(process.execPath);
-      if (!bundle) { logLine('[update] macOS: zip je stažený, ale proces neběží z .app', process.execPath); return false; }
-      const log = path.join(app.getPath('userData'), 'logs', 'mac-update.log');
-      try { fs.mkdirSync(path.dirname(log), { recursive: true }); } catch {}
-      devUpdate.spawnMacAppUpdate({ pid: process.pid, zip, bundle, log });
-      logLine('[update] výměna .app', relPending.version, zip, '→', bundle);
-      setTimeout(() => app.quit(), 300);
-      return true;
-    }
-    if (relAvail?.page) { shell.openExternal(relAvail.page); logLine('[update] otevřena stránka vydání', relAvail.version); return 'opened'; }
-    return false;
-  }
-  if (!WIN) {
-    // Linux pořád otevře stránku vydání. Výměna .app na macOS je větev výš a nepoužívá cmd.exe.
-    if (relAvail?.page) { shell.openExternal(relAvail.page); logLine('[update] otevřena stránka vydání', relAvail.version); return 'opened'; }
-    return false;
   }
   const nb = upgrade.newerBuild(DESKTOP_DIR(), VERSION);
   if (!nb && relAvail) { shell.openExternal(relAvail.page); logLine('[update] otevřena stránka vydání', relAvail.version); return 'opened'; }
@@ -2800,7 +2914,7 @@ ipcMain.handle('oc:pickFolder', (e, opts) => {
     const w = new BrowserWindow({
       parent: ocWin, modal: true, width: 620, height: 560, minWidth: 420, minHeight: 360,
       title: opts?.title || I18N.t('picker.title'), show: false, autoHideMenuBar: true,
-      backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1b1a' : '#f7f6f3',
+      backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1f21' : '#ffffff',
       ...appFrame(),
       icon: path.join(__dirname, 'renderer', 'icon.png'),
       webPreferences: { preload: path.join(__dirname, 'pickerPreload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
@@ -2912,6 +3026,7 @@ ipcMain.handle('settings:set', (_e, patch) => {
     settings.preferFamilies = p.preferFamilies.map((s) => String(s).trim()).filter((s) => s && s.length <= 60).slice(0, 20);
   }
   if ('wizardDone' in p) settings.wizardDone = !!p.wizardDone;
+  if (p.wizardSkip) { settings.wizardSkips = (settings.wizardSkips || 0) + 1; earlyGo(); } // „Teď ne, chci psát“ (i během instalace OmniRoute)
   if ('benchSkipped' in p) settings.benchSkipped = !!p.benchSkipped; // nabídka benchmarku po průvodci: Přeskočit
   if ('ocOnlyTiers' in p) settings.ocOnlyTiers = !!p.ocOnlyTiers;
   if ('ocProviders' in p) settings.ocProviders = !!p.ocProviders;
@@ -2927,8 +3042,8 @@ ipcMain.handle('settings:set', (_e, patch) => {
   if ('ocFullAuto' in p && !!p.ocFullAuto !== !!settings.ocFullAuto) {
     settings.ocFullAuto = p.ocFullAuto === true;
     logLine('[full-auto]', settings.ocFullAuto ? 'ZAPNUTO' : 'vypnuto');
-    // OpenCode čte konfiguraci jen při startu → zapsat a restartovat jeho server, až nebude nic rozpracované
-    setTimeout(() => refreshOpencodeModels().catch((e) => logLine('[full-auto] zápis selhal', e.message)), 0);
+    // OpenCode čte konfiguraci jen při startu → zapsat a restartovat jeho server (pracuje-li agent, až skončí)
+    setTimeout(() => refreshOpencodeModels(true, { fresh: false }).catch((e) => logLine('[full-auto] zápis selhal', e.message)), 0);
   }
   if ('ocAutoAllow' in p || 'ocFullAuto' in p) syncBypassPermissionNotices();
   if ('router' in p) {
@@ -2995,6 +3110,7 @@ ipcMain.handle('tiers:get', async (_e, force) => {
 // z vlastní proxy czek-ai, přes kterou ale od napojení pluginu OmniRoute nic nejde („Nothing has gone through
 // czek-ai“, 14. 11.).
 let totalsCache = { key: '', at: 0, val: null };
+const { QUOTA_RE } = require('./usageView');
 let omniTodayCache = { at: 0, val: null };
 async function omniToday() {
   if (!omni?.ready) return null;
@@ -3012,6 +3128,8 @@ async function omniToday() {
       const m = per.get(key) || { key, providerName: registry.provider(prov)?.p?.name || prov, calls: 0, ok: 0, errors: 0, tokens: 0, ms: 0, lastError: '' };
       const st = Number(r.status) || 0;
       m.calls++; calls++;
+      const when = Date.parse(r.timestamp) || 0;
+      if (st >= 200 && st < 300) { m.okAt = Math.max(m.okAt || 0, when); } else if (QUOTA_RE.test(String(r.error || ''))) m.quotaAt = Math.max(m.quotaAt || 0, when);
       if (st >= 200 && st < 300) { m.ok++; ok++; } else { m.errors++; errors++; if (!m.lastError) m.lastError = `${st} ${String(r.error || '').slice(0, 140)}`; }
       m.tokens += (Number(r.tokens?.in ?? r.tokensIn ?? r.tokens_in) || 0) + (Number(r.tokens?.out ?? r.tokensOut ?? r.tokens_out) || 0);
       m.ms += Number(r.duration) || 0;
@@ -3021,6 +3139,16 @@ async function omniToday() {
   } catch (e) { omniTodayCache.val = { error: e.message }; }
   return omniTodayCache.val;
 }
+ipcMain.handle('oc:trust', async (e, dir, ok) => {
+  if (!ocWin || ocWin.isDestroyed() || e.sender !== ocWin.webContents) return null;
+  if (typeof dir !== 'string') return folderTrust.pending();
+  if (!folderTrust.answer(dir, ok === true)) return folderTrust.pending();
+  if (ok !== true) { // odmítnutá složka → jiná, ať okno nezůstane na chybách
+    const to = await trustedDir();
+    if (ocWin && !ocWin.isDestroyed()) ocWin.loadURL(ocOrigin() + '/' + Buffer.from(to).toString('base64url') + '/session').catch(() => {});
+  }
+  return folderTrust.pending();
+});
 ipcMain.handle('oc:limits', async (e, dir, sessionId) => {
   if (!fromOcOrBridge(e)) return null;
   const key = `${dir}|${sessionId}`;
@@ -3034,7 +3162,8 @@ let omniLastAt = 0;
 let omniFailSeen = new Set(); // id řádků se selháním, které už přepočet spustily
 let omniFailRebalanceAt = 0;
 function pollOmniLast() {
-  if (!omni?.ready || Date.now() - omniLastAt < 3000) return;
+  // omni.stat = právě se zapisují skupiny: každý další dotaz by zápis brzdil (24. 12. 2026: 23 dotazů a 222 s práce navíc v jednom kole)
+  if (!omni?.ready || omni.stat || Date.now() - omniLastAt < 3000) return;
   omniLastAt = Date.now();
   omni.api('GET', '/api/usage/call-logs?limit=12').then((rows) => {
     // 499 do 30 s = dotaz zrušil klient: poražení v závodě modelů (src/race.js), uživatel přerušil – ne selhání modelu
@@ -3076,15 +3205,18 @@ function activeInfo(sid) {
   const names = Object.fromEntries(tiers.tierDefs(settings).map((d) => [d.id, d.name]));
   if (sid !== undefined) {
     const view = chatModels.read(sid, monitor.sessions.get(sid), raceProxy?.active() || [], a);
-    return { ...view, tierNames: names, now: Date.now(), fullAuto: settings.ocFullAuto === true, bypass: !!(settings.ocAutoAllow || settings.ocFullAuto) };
+    const setup = earlyOpened && omniInstall.running ? I18N.t('oc.setupRun', { pct: omniInstall.pct || 1 }) : '';
+    return { ...view, setup, tierNames: names, now: Date.now(), fullAuto: settings.ocFullAuto === true, bypass: !!(settings.ocAutoAllow || settings.ocFullAuto) };
   }
   const cur = a ? [...a.current.values()].sort((x, y) => y.since - x.since) : [];
   return { current: cur, last: withReason(omniLast || a?.last || null, (k, p) => I18N.t(k, p)), tierNames: names, now: Date.now(), fullAuto: settings.ocFullAuto === true };
 }
 const freellmGateway = require('./freellmGateway');
 const panel = require('./panelMain').createPanel({
+  nativeTheme,
   settings: () => settings, saveSettings, I18N, openPage: openZdarma, modelTiers: () => tiers.tierDefs(settings).map(({id,name})=>({id,name})), menu: opencodeMenu, win: () => ocWin, origin: () => ocOrigin(),
-  dataDir: () => DATA(), checkUpdate: () => releaseCheck(true),
+  dataDir: () => DATA(), checkUpdate: () => releaseCheck(true), panelOpen: setPanelOpen, restartHeld: () => heldRestart,
+  testKey: (id) => testProvider(id), badKeys: () => ({ at: keyHealth.at, ids: keyHealth.items.filter((i) => !i.ok && keyKind(i) === 'bad').map((i) => i.provider) }),
   pendingUpdate: () => (relPending ? { version: relPending.version, ready: true } : relAvail ? { version: relAvail.version, page: relAvail.page, ready: false } : null),
   applyUpdate: () => {
     if (INSTALLED) {
@@ -3098,11 +3230,17 @@ const panel = require('./panelMain').createPanel({
     return { ok: false };
   },
   localAiStatus: localStrata.status,
+  usage: async () => require('./usageView').usageView(await omniToday(), await monitorSnapshot().catch(() => null), (id) => registry.provider(id)?.p?.name || id),
+  accounts: require('./ocAccounts').ocAccounts({
+    ocUrl: () => ocServer.url, log: logLine,
+    openUrl: (u) => (process.env.ZDARMA_HIDDEN ? null : shell.openExternal(u)), // testy: žádná okna
+    onChange: (e) => { if (!e.error) refreshOpencodeModels(true).catch((err) => logLine('[účty] obnova modelů', err.message)); }, // nové modely do nabídky (restart až v klidu)
+  }),
   freellmStatus: () => freellmGateway.status({ userData: app.getPath('userData'), appPath: app.getAppPath(), offline: !!process.env.ZDARMA_SKIP_NET }),
   freellmStart: () => freellmGateway.start({ userData: app.getPath('userData'), appPath: app.getAppPath(), log: (m) => logLine(m) }),
   freellmStop: () => freellmGateway.stop((m) => logLine(m)),
   async refreshChatProviders() {
-    const ok = await refreshOpencodeModels(true);
+    const ok = await refreshOpencodeModels(true, { now: true });
     return ok || !ocServer.child;
   },
   async localAiAction(op, input) {
@@ -3112,7 +3250,7 @@ const panel = require('./panelMain').createPanel({
     const before = op === 'start' ? await localStrata.provider() : null;
     const result = await localStrata.operation(op, input);
     if (op === 'start' && JSON.stringify(before) !== JSON.stringify(await localStrata.provider())) {
-      const updated = await refreshOpencodeModels(true);
+      const updated = await refreshOpencodeModels(true, { now: true });
       return { ...result, restartRequired: !updated && !!ocServer.child };
     }
     return result;
@@ -3131,16 +3269,44 @@ const panel = require('./panelMain').createPanel({
     return ctl.showPanel();
   },
   webaiChanged: (w) => {
+    const had = !!process.env.CZEK_WEBAIL_URL;
     if (w?.enabled && raceUrl) process.env.CZEK_WEBAIL_URL = raceUrl + '/czek/webai';
     else if (!w?.enabled) delete process.env.CZEK_WEBAIL_URL;
-    logLine('[webai] ' + (w?.enabled ? 'zapnuto v Nastavení' : 'vypnuto v Nastavení') + (w?.enabled ? ' – nástroj web_ai v okně OpenCode po jeho restartu; trasa /czek/webai běží ihned' : ' – žádný provoz ven'));
+    logLine('[webai] ' + (w?.enabled ? 'zapnuto v Nastavení' : 'vypnuto v Nastavení') + (w?.enabled ? ' – nástroj web_ai dostane agent po zavření nastavení; trasa /czek/webai běží ihned' : ' – žádný provoz ven'));
+    if (had !== !!process.env.CZEK_WEBAIL_URL) refreshOpencodeModels(true, { fresh: false }).catch((e) => logLine('[webai] restart okna selhal', e.message)); // server si adresu bere při startu
   },
   langChanged: () => {
-    if (ocWin && !ocWin.isDestroyed()) { ocWin.setMenu(opencodeMenu()); ocWin.webContents.reload(); }
+    if (ocWin && !ocWin.isDestroyed()) { ocWin.setMenu(opencodeMenu()); if (panelOpen) reopenPanel = 'general'; ocWin.webContents.reload(); } // nastavení zůstane otevřené, už v novém jazyce
     setTimeout(() => refreshOpencodeModels().catch(() => {}), 0);
   },
 });
 ipcMain.handle('oc:panel', (e, op, arg) => (ocWin && !ocWin.isDestroyed() && e.sender === ocWin.webContents ? panel.handle(op, arg) : { error: 'forbidden' }));
+// Co z chatu vzešlo (src/result.js): aplikace, stránka nebo dokument → řádek nad polem promptu. Otevřít jde jen to,
+// co odsud okno dostalo.
+const resultPaths = new Map(); // cesta → druh
+ipcMain.handle('oc:result', async (e, sid, dir) => {
+  if (!fromOcOrBridge(e) || !/^ses_\w+$/.test(String(sid || '')) || !dir || !ocServer.url) return { list: [], tests: null };
+  try {
+    const r = await ocGet(`${ocServer.url.replace(/\/$/, '')}/session/${sid}/message?limit=120&directory=${encodeURIComponent(dir)}`, 20000);
+    if (!r.ok) return null;
+    const msgs = await r.json(), list = await require('./result').results(msgs, dir), tests = await require('./result').testState(msgs).catch(() => null);
+    for (const x of list) { resultPaths.delete(x.path); resultPaths.set(x.path, x.kind); }
+    while (resultPaths.size > 200) resultPaths.delete(resultPaths.keys().next().value);
+    return { list, tests };
+  } catch (err) { logLine('[result]', err.message); return null; } // OpenCode ještě startuje → okno se zeptá znovu
+});
+ipcMain.handle('oc:resultAct', async (e, op, p) => {
+  const kind = fromOcOrBridge(e) ? resultPaths.get(p) : null;
+  if (!kind) return { ok: false };
+  if (op === 'copy') { require('electron').clipboard.writeText(p); return { ok: true }; }
+  if (kind !== 'url' && !fs.existsSync(p)) return { ok: false, gone: true };
+  logLine('[result]', op, p);
+  if (process.env.ZDARMA_HIDDEN) return { ok: true, hidden: true }; // testy: žádná okna
+  if (op === 'folder' && kind !== 'url') { shell.showItemInFolder(p); return { ok: true }; }
+  if (kind === 'url') { await shell.openExternal(p); return { ok: true }; }
+  const err = await shell.openPath(p);
+  return err ? { ok: false, error: err } : { ok: true };
+});
 ipcMain.handle('oc:active', (e, sid) => (fromOcOrBridge(e) ? activeInfo(sid) : null));
 ipcMain.handle('proxy:opencode', async () => {
   try {
@@ -3300,6 +3466,8 @@ function keysFilePath() {
   if (process.env.ZDARMA_USER_DATA) return ''; // testy nikdy nesahají na skutečné repo
   if (keysFilePath.searched) return '';
   keysFilePath.searched = true;
+  if (Date.now() - (Number(settings.keysSearchedAt) || 0) < 86400e3) return ''; // bez repa prohledávání disku při každém startu (0,2–0,6 s) nic nenajde
+  settings.keysSearchedAt = Date.now();
   const f = keysync.findRepoFile();
   if (f) { settings.keysFile = f; logLine('[klíče] soubor v repu nalezen', f); }
   return f || '';
@@ -3420,9 +3588,17 @@ ipcMain.handle('wizard:smoke', async () => {
       via = 'proxy';
     }
     const r = await fetch(url, { method: 'POST', headers, signal: AbortSignal.timeout(90000),
-      body: JSON.stringify({ model, stream: false, max_tokens: 64, messages: [{ role: 'user', content: I18N.t('main.testPrompt') }] }) });
+      // Přes OmniRoute jako krok agenta (proud + nástroj), jinak dotaz neprojde závodem. 64 tokenů nestačilo: přemýšlivý model
+      // je spotřeboval na úvahu a průvodce hlásil „nefunguje“ (24. 12. 2026: gpt-oss-120b prázdno při 64, „Ano“ při 1024).
+      body: JSON.stringify({ model, stream: via === 'omniroute', max_tokens: 2048, messages: [{ role: 'user', content: I18N.t('main.testPrompt') }],
+        ...(via === 'omniroute' ? { reasoning_effort: 'low', tools: [{ type: 'function', function: { name: 'noop', description: 'Unused. Do not call it, answer with text.', parameters: { type: 'object', properties: {} } } }] } : {}) }) });
     const raw = await r.text();
     let j = null; try { j = JSON.parse(raw); } catch {}
+    if (!j && /^data:/m.test(raw)) { // proud → jedna odpověď
+      let content = '';
+      for (const line of raw.split('\n')) { if (!line.startsWith('data:')) continue; try { const c = JSON.parse(line.slice(5)); j = { model: c.model || j?.model, error: c.error || j?.error }; const d = c.choices?.[0]?.delta?.content; if (typeof d === 'string') content += d; } catch {} }
+      if (j) j.choices = [{ message: { content } }];
+    }
     if (!r.ok) return { ok: false, via, status: r.status, error: String(j?.error?.message || raw).slice(0, 400) };
     const content = j?.choices?.[0]?.message?.content;
     const reply = typeof content === 'string' ? content.trim() : '';
@@ -3435,14 +3611,20 @@ ipcMain.handle('wizard:smoke', async () => {
   }
 });
 
-ipcMain.handle('provider:test', async (_e, id, modelId) => {
+// zkouška klíče: průvodce, okno Poskytovatelé i Nastavení (src/keyTest.js řekne výsledek lidsky)
+async function testProvider(id, modelId) {
+  const r = await tryProvider(id, modelId);
+  return { ...r, verdict: keyVerdict(r, (k, p) => I18N.t(k, p)) };
+}
+ipcMain.handle('provider:test', (_e, id, modelId) => testProvider(id, modelId));
+async function tryProvider(id, modelId) {
   const prov = registry.provider(id);
   if (!prov) return { ok: false, error: I18N.t('main.unknownProvider') };
   try {
     let mid = modelId;
     if (!mid) {
       const list = await prov.p.listModels(prov.key);
-      if (!list.length) return { ok: false, error: I18N.t('main.noFree') };
+      if (!list.length) return { ok: false, none: true, error: I18N.t('main.noFree') };
       mid = (list.find((m) => m.tools) || list[0]).id;
     }
     const t0 = Date.now();
@@ -3490,7 +3672,7 @@ ipcMain.handle('provider:test', async (_e, id, modelId) => {
   } catch (e) {
     return { ok: false, error: e.message };
   }
-});
+}
 
 ipcMain.handle('sessions:list', () => listSessions());
 ipcMain.handle('sessions:get', (_e, id) => { try { return loadSession(id); } catch { return null; } });
@@ -3533,6 +3715,29 @@ const autoAllow = (base, ev) => { if (settings.ocAutoAllow === true) autoAllowLi
 
 // Živé události OpenCode (/global/event) → živý záznam: kroky agenta, nástroje s výsledkem a chybou, stav relace.
 let ocEvAbort = null;
+// Konec práce, chyba nebo otázka agenta, když uživatel dělá něco jiného (src/doneNotice.js). Nahrazuje upozornění
+// OpenCode, které přišlo při každém „idle“, i když czek-guard hned pokračoval; to je v okně vypnuté (installOcPatch).
+const { DoneNotice } = require('./doneNotice');
+const notices = new Set(); // bez odkazu by oznámení uklidil garbage collector i s obsluhou kliknutí
+const doneNotice = new DoneNotice({
+  away: () => !!ocWin && !ocWin.isDestroyed() && !ocWin.isFocused(),
+  info: async (id, dir) => { const s = await (await ocGet(`${ocServer.url}session/${id}${dir ? '?directory=' + encodeURIComponent(dir) : ''}`, 4000)).json(); return { title: s.title, child: !!s.parentID }; },
+  show: async ({ kind, session: id, directory, title }) => {
+    logLine('[upozornění]', kind, id);
+    // přepínače upozornění zůstávají v nastavení OpenCode
+    const on = await ocWin.webContents.executeJavaScript(`(() => { try { const n = JSON.parse(localStorage.getItem('settings.v3') || '{}').notifications || {}; return [n.agent !== false, n.permissions !== false]; } catch { return [true, true]; } })()`).catch(() => [true, true]);
+    if (!on[kind === 'ask' ? 1 : 0] || process.env.ZDARMA_HIDDEN || !Notification.isSupported()) return;
+    const n = new Notification({ title: kind === 'ask' ? I18N.t('notice.ask') : kind === 'error' ? I18N.t('notice.error') : I18N.t('notice.done'), body: title });
+    notices.add(n); const drop = () => notices.delete(n); n.on('close', drop);
+    n.on('click', () => {
+      drop(); if (!ocWin || ocWin.isDestroyed()) return;
+      if (ocWin.isMinimized()) ocWin.restore(); ocWin.show(); ocWin.focus();
+      const href = `/${Buffer.from(directory || ocCwd()).toString('base64url')}/session/${id}`;
+      ocWin.webContents.executeJavaScript(`if (!location.pathname.endsWith(${JSON.stringify('/session/' + id)})) { const a = document.createElement('a'); a.href = ${JSON.stringify(href)}; document.body.append(a); a.click(); a.remove(); }`).catch(() => {});
+    });
+    n.show();
+  },
+});
 function startOcEvents() {
   if (ocEvAbort) return;
   const ctrl = new AbortController();
@@ -3558,7 +3763,7 @@ function startOcEvents() {
         }, 250);
       }
       try {
-        const r = await fetch(base.replace(/\/?$/, '/') + 'global/event', { signal: cur.signal, headers: { accept: 'text/event-stream', ...ocServer.authHeaders() } });
+        const r = await fetch(base.replace(/\/?$/, '/') + 'global/event', { signal: cur.signal, headers: { accept: 'text/event-stream' } });
         streamed = true;
         const dec = new TextDecoder();
         let buf = '';
@@ -3572,7 +3777,7 @@ function startOcEvents() {
             const ev = buf.slice(0, i);
             buf = buf.slice(i + 2);
             const line = ev.split('\n').find((l) => l.startsWith('data:'));
-            if (line) { if (/"step-finish"/.test(line)) sawModelActivity = true; try { const obj = JSON.parse(line.slice(5)); const pl = obj && obj.payload; ocPendingAsks = it62ApplyAskEvent(ocPendingAsks, pl); if (pl && pl.type === 'session.status') { const st = pl.properties && pl.properties.status; if (st && st.type && st.type !== 'idle') ocLastBusyEvAt = Date.now(); } autoAllow(base, obj); summarize(obj); monitor.onOcEvent(obj); if (fullLog) fullLog.ocEvent(obj); } catch {} }
+            if (line) { if (/"step-finish"/.test(line)) sawModelActivity = true; try { const obj = JSON.parse(line.slice(5)); const pl = obj && obj.payload; if (obj?.directory && obj.directory !== 'global') ocOpened.add(obj.directory); ocPendingAsks = it62ApplyAskEvent(ocPendingAsks, pl); if (pl && pl.type === 'session.status') { const st = pl.properties && pl.properties.status; if (st && st.type && st.type !== 'idle') ocLastBusyEvAt = Date.now(); if (st?.type === 'idle' && ocWin && !ocWin.isDestroyed()) ocWin.webContents.send('oc:idle', pl.properties.sessionID); } autoAllow(base, obj); summarize(obj); monitor.onOcEvent(obj); doneNotice.onEvent(obj); if (fullLog) fullLog.ocEvent(obj); } catch {} }
           }
         }
       } catch {}
@@ -3588,7 +3793,7 @@ function startOcEvents() {
         let rebuilt = null;
         try {
           const dirQ = '?directory=' + encodeURIComponent(ocCwd());
-          const gj = async (p) => (await fetch(base.replace(/\/?$/, '/') + p + dirQ, { signal: AbortSignal.timeout(4000) })).json();
+          const gj = async (p) => (await ocGet(base.replace(/\/?$/, '/') + p + dirQ, 4000)).json();
           rebuilt = it68RebuildPendingAsks(await gj('question'), await gj('permission'));
         } catch {}
         if (rebuilt) {
@@ -3621,7 +3826,7 @@ async function diagData(sessionId) {
   const stats = diag.modelStats(records);
   let models = { models: [], status: {} };
   try { models = await registry.list(); } catch {}
-  const provStatus = Object.entries(models.status || {}).map(([id, s]) => ({ id, name: registry.provider(id)?.p?.name || id, state: s.state, count: s.count || 0, error: s.error || '' }));
+  const provStatus = Object.entries(models.status || {}).map(([id, s]) => ({ id, name: provName(id), state: s.state, count: s.count || 0, error: s.state === 'offline' ? I18N.t('diag.down') : s.error || '' }));
   let omniAttempts = [];
   if (omni?.ready) {
     try {
@@ -3658,6 +3863,7 @@ async function diagData(sessionId) {
     findings: diag.findings({ stats, detail, sessionsList: ses.list, sizes, health }),
   };
 }
+const provName = (id) => { const p = registry.provider(id)?.p; return (I18N.lang === 'en' && p?.nameEn) || p?.name || id; };
 ipcMain.handle('diag:data', (_e, sessionId) => diagData(sessionId));
 ipcMain.handle('diag:export', async () => {
   const d = await diagData();
@@ -3745,7 +3951,7 @@ const SPLASH_STEPS = ['setup', 'opencode', 'git', 'omni', 'server', 'window'];
 const splashState = { started: Date.now(), steps: Object.fromEntries(SPLASH_STEPS.map((id) => [id, { state: 'wait', detail: '', progress: null }])) };
 
 const splashLabels = () => ({
-  setup: I18N.t('splash.setup'), opencode: I18N.t('splash.opencode'), git: I18N.t(MAC ? 'splash.gitMac' : 'splash.git'), omni: I18N.t('splash.omni'),
+  setup: I18N.t('splash.setup'), opencode: I18N.t('splash.opencode'), git: I18N.t('splash.git'), omni: I18N.t('splash.omni'),
   server: I18N.t('splash.server'), window: I18N.t('splash.window'),
 });
 function splashPush() {
@@ -3757,9 +3963,12 @@ function splashPush() {
     started: splashState.started,
     title: I18N.t('splash.title') + '…',
     hint: splashState.hint || I18N.t('splash.hint'),
+    early: splashState.early && !earlyOpened ? { button: I18N.t('splash.early'), text: I18N.t('splash.earlyText') } : null,
     steps: SPLASH_STEPS.map((id) => ({ id, label: labels[id], ...splashState.steps[id] })),
   });
 }
+/** Nabídne „Začít hned“ (až je připravený OpenCode i Git). */
+function offerEarly() { if (!splashOpen() || !findOpencode()) return; splashState.early = true; splashPush(); }
 function splashSet(id, state, detail = '', progress = null) {
   Object.assign(splashState.steps[id], { state, detail, progress });
   splashPush();
@@ -3771,7 +3980,7 @@ function showSplash() {
   splash = new BrowserWindow({
     width: 440, height: 380, frame: false, resizable: false, maximizable: false, fullscreenable: false,
     show: false, center: true, title: 'czek-ai', skipTaskbar: hidden,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1b1a' : '#f7f6f3',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1f21' : '#ffffff',
     icon: path.join(__dirname, 'renderer', 'icon.png'),
     webPreferences: { preload: path.join(__dirname, 'splashPreload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
@@ -3815,7 +4024,7 @@ function setLocalToolDirs() {
   try {
     const want = JSON.parse(fs.readFileSync(path.join(OMNI_LOCAL_DIR(), 'czek-install.json'), 'utf8')).node;
     const nd = !process.env.ZDARMA_IGNORE_SYSTEM_NODE && findNode();
-    if (nd && nodeMajor(nd.version) !== nodeMajor(want) && fs.existsSync(nodeIn(NODE_LOCAL_DIR()))) {
+    if (nd && nodeMajor(nd.version) !== nodeMajor(want) && fs.existsSync(path.join(NODE_LOCAL_DIR(), 'node.exe'))) {
       logLine('[install] OmniRoute je pro Node', want, ', systémový je', nd.version, '→ přenosný');
       process.env.ZDARMA_IGNORE_SYSTEM_NODE = '1';
     }
@@ -3823,12 +4032,7 @@ function setLocalToolDirs() {
 }
 const nodeMajor = (v) => Number(String(v || '').replace(/^v/, '').split('.')[0]) || 0;
 // Složka exe: u přenosné verze ta, kde leží czek-ai.exe (ne rozbalená kopie v %TEMP%).
-// Na macOS je process.execPath uvnitř czek-ai.app/Contents/MacOS → složka pro třídu je vedle .app.
-const CLASS_DIR = () => {
-  const exe = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
-  const dir = MAC ? path.resolve(path.dirname(exe), '..', '..', '..') : path.dirname(exe);
-  return path.join(dir, 'czek-ai-cache');
-};
+const CLASS_DIR = () => path.join(path.dirname(process.env.PORTABLE_EXECUTABLE_FILE || process.execPath), 'czek-ai-cache');
 // Nainstalovaná verze: instalátor zapsal svou složku (build/installer.nsh, UTF-16LE) → czek-ai-cache vedle setup.exe.
 function setupClassDir() {
   try {
@@ -3914,16 +4118,9 @@ async function retryOffline(step, fn) {
   }
 }
 
-/** Git Bash chybí → přenosný Git for Windows (nástroj bash v OpenCode jinak běží v PowerShellu).
- *  macOS Git nestahuje: najde systémový a když chybí, napíše do úvodního okna xcode-select / Homebrew a OpenCode nespustí. */
+/** Git Bash chybí → přenosný Git for Windows (nástroj bash v OpenCode jinak běží v PowerShellu). */
 let gitInstallPromise = null;
 async function ensureGit() {
-  if (process.platform === 'darwin') {
-    if (findSystemGit()) { splashSet('git', 'done'); return true; }
-    logLine('[install] Git na macOS nenalezen');
-    splashSet('git', 'error', I18N.t('splash.gitMacMissing'));
-    return false;
-  }
   if (process.platform !== 'win32') return true;
   if (findGitBash()) { splashSet('git', 'done'); return true; }
   if (gitInstallPromise) return gitInstallPromise;
@@ -3942,8 +4139,7 @@ async function ensureGit() {
 }
 
 // OmniRoute chybí → na pozadí: (přenosný Node.js, když systémový chybí nebo je starý) + npm install do dat czek-ai.
-// Trvá 3–10 min, proto se na něj nečeká: OpenCode se otevře hned se záložním směrováním czek-ai a po
-// instalaci se přepne na OmniRoute, až agent nic nedělá (refreshOpencodeModels čeká na nečinnost).
+// Trvá 3–10 min; úvodní okno na ni počká a ukazuje průběh, OpenCode se pak otevře rovnou s OmniRoute.
 const omniInstall = { running: false, started: 0, phase: '', error: '', abort: null };
 /**
  * Průběh npm install do úvodního okna (installer.installOmniroute; váhy podle změřených časů 14. 11.):
@@ -3954,7 +4150,6 @@ function omniSplashProgress(p) {
   const min = Math.floor(p.elapsed / 60000);
   const fr = (a, b) => Math.min(1, b > 0 ? a / b : 0);
   omniInstall.phase = `npm ${p.meta}/${p.metaTotal} ${p.tgz}/${p.total} ${mb(p.written)}/${mb(p.size)} MB ${p.scriptsDone}/${p.scriptsTotal}`;
-  if (!splashOpen()) return;
   const pct = 5 + 15 * fr(p.meta, p.metaTotal) + 10 * fr(p.tgz, p.total) + 65 * fr(p.written, p.size) + 3 * fr(p.scriptsDone, p.scriptsTotal);
   let txt;
   if (p.scripts.length) txt = I18N.t('splash.omniScripts', { list: p.scripts.join(', '), min });
@@ -3962,6 +4157,7 @@ function omniSplashProgress(p) {
   else if (p.tgz < p.total) txt = I18N.t('splash.omniPkgs', { done: p.tgz, total: p.total, min });
   else if (p.written < p.size * 0.99) txt = I18N.t('splash.omniExtract', { done: mb(p.written), total: mb(p.size), min });
   else txt = I18N.t('splash.omniFinish', { min });
+  omniInstall.pct = Math.min(98, Math.round(pct));
   splashSet('omni', 'run', txt, Math.min(98, pct));
 }
 async function installOmniBackground() {
@@ -4002,7 +4198,7 @@ async function installOmniBackground() {
     if (!o?.ready) splashSet('omni', 'skip', omniState.error || I18N.t('main.omniMissing'));
     if (o?.ready) {
       splashSet('omni', 'done');
-      await refreshOpencodeModels().catch((e) => logLine('[install] přepnutí na OmniRoute', e.message));
+      await (earlyOpened ? switchToOmni() : refreshOpencodeModels()).catch((e) => logLine('[install] přepnutí na OmniRoute', e.message));
     }
   } catch (e) {
     omniInstall.error = e.message;
@@ -4103,6 +4299,7 @@ app.on('second-instance', (_e, argv) => {
   setTimeout(() => {
     if (argv.includes('--classic')) { openZdarma('chat'); return; }
     if (ocWin && !ocWin.isDestroyed()) { if (ocWin.isMinimized()) ocWin.restore(); ocWin.focus(); return; }
+    if (splashOpen()) { splash.focus(); return; } // start ještě běží a okno otevře sám, až bude OmniRoute a plátno
     openMain();
   }, 0);
 });
@@ -4110,7 +4307,7 @@ app.on('second-instance', (_e, argv) => {
 app.on('will-quit', () => { try { webBridge?.close(); } catch {} try { designCanvas?.close(); } catch {} try { freellmGateway.stop((m) => logLine(m)); } catch {} omniInstall.abort?.abort(); ocEvAbort?.abort(); ocServer.stop(); stopOmni(); });
 // Proč Zdarma skončila: 8. 11. 0.12.11 po 50 s zmizela a log neřekl nic (zavřené okno? pád?).
 let quitting = false;
-app.on('before-quit', () => { quitting = true; usageTracker?.flush(); logLine('[app] ukončení (before-quit)'); });
+app.on('before-quit', () => { quitting = true; try { folderTrust.adopt(); } catch {} usageTracker?.flush(); logLine('[app] ukončení (before-quit)'); });
 app.on('render-process-gone', (_e, wc, d) => logLine('[app] renderer skončil', d?.reason, d?.exitCode, wc?.getURL?.() || ''));
 app.on('child-process-gone', (_e, d) => logLine('[app] podproces skončil', d?.type, d?.reason, d?.exitCode, d?.name || ''));
 process.on('uncaughtException', (e) => { try { logLine('[app] nezachycená chyba', e?.stack || String(e)); } catch {} });
@@ -4124,14 +4321,14 @@ app.whenReady().then(async () => {
       const logs = path.join(app.getPath('userData'), 'logs');
       try { fs.mkdirSync(logs, { recursive: true }); } catch {}
       const r = await devUpdate.startup(DEV_DIR, { log: logLine,
-        helper: { pid: process.pid, exe: process.execPath, args: devArgs(), log: path.join(logs, 'dev-update.log') } });
+        helper: process.platform === 'win32' ? { pid: process.pid, exe: process.execPath, args: devArgs(), log: path.join(logs, 'dev-update.log') } : null });
       if (r === 'relaunch') { app.relaunch({ args: [...devArgs(), '--dev-updated'] }); app.exit(0); return; }
       if (r === 'helper' || r === 'busy') { app.exit(0); return; }
     }
     logLine('[dev] verze ze zdrojáků', (await devUpdate.git(DEV_DIR, ['rev-parse', '--short', 'HEAD'])).out, DEV_DIR);
   }
   loadSettings();
-  prefixDevBins(process.env);
+  if (settings.colorScheme) nativeTheme.themeSource = settings.colorScheme;
   if (INSTALLED && process.platform === 'win32') {
     try {
       const lnk = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'czek-ai.lnk');
@@ -4208,14 +4405,10 @@ app.whenReady().then(async () => {
   if (CLASSIC) { createWindow('chat'); startOmni(); startProxy({ fallbackPort: true }); return; }
   splashSet('setup', 'done');
   // OpenCode a Git Bash (stažení, když chybí) a OmniRoute (~60 s) najednou – jinak by se čekalo postupně
-  const macNoGit = process.platform === 'darwin' && !findSystemGit();
   const toolsReady = Promise.all([ensureOpencode(), ensureGit()]);
   // agent-browser na pozadí (prohlížeč pro agenta: kontrola webu na mobilu/desktopu, klikání, chyby v konzoli)
-  // Bez Gitu na macOS agent nenaběhne, prohlížeč ani vzdálené skills se nespouštějí.
-  if (!macNoGit) {
-    toolsReady.then(() => ensureAgentBrowser()).catch(() => {});
-    toolsReady.then(() => ensureRemoteSkills()).catch((e) => logLine('[skills] stažení selhalo', e.message));
-  }
+  toolsReady.then(() => ensureAgentBrowser()).catch(() => {});
+  toolsReady.then(() => ensureRemoteSkills()).catch((e) => logLine('[skills] stažení selhalo', e.message));
   let omniReady = null;
   if (settings.router === 'zdarma') splashSet('omni', 'skip', I18N.t('splash.omniOff'));
   else if (!findOmni()) {
@@ -4224,18 +4417,19 @@ app.whenReady().then(async () => {
     splashState.hint = I18N.t('splash.omniHint');
     splashSet('omni', 'run', I18N.t('splash.omniInstall'), 0);
     omniReady = installOmniBackground();
+    toolsReady.then(() => offerEarly());
   } else {
     splashSet('omni', 'run', I18N.t('splash.omniWait'));
-    await startOmniOrWarm(); // OmniRoute s nástěnkou a auto/coding běží přímo pro OpenCode
-    if (omni?.ready || omniWarming) splashSet('omni', 'done');
+    const up = startOmniOrWarm(); // OmniRoute s nástěnkou a auto/coding běží přímo pro OpenCode
+    const offer = setTimeout(() => toolsReady.then(() => offerEarly()), 6000); // běžný start je do té doby hotový
+    await Promise.race([up, earlyStart]);
+    clearTimeout(offer);
+    if (earlyOpened) up.then(() => (omni?.ready ? switchToOmni() : null)).catch((e) => logLine('[start] přepnutí na OmniRoute', e.message));
+    if (omni?.ready || omniWarming || earlyOpened) splashSet('omni', 'done');
     else splashSet('omni', 'skip', omniState.error || I18N.t('main.omniMissing'));
   }
   if (!proxy.server) startProxy({ fallbackPort: true }); // záložní směrování (než je OmniRoute) a diagnostika
   await toolsReady;
-  if (process.platform === 'darwin' && !findSystemGit()) {
-    logLine('[install] Git na macOS chybí → agent se nespustí');
-    return;
-  }
   // Nováček bez jediného klíče z průvodce: průvodce klíči se otevře sám (bez klíčů ve škole free modely hned
   // narazí na limit na IP, docs/SCORECARD.md „Bez registrace“). Testy (ZDARMA_HIDDEN) jen se ZDARMA_WIZARD=1.
   let wizardOpened = false;
@@ -4248,7 +4442,7 @@ app.whenReady().then(async () => {
   // Čistý PC: instalace OmniRoute trvá ~7 min (Windows, PLUG=1 app-splash 22. 11.: 407 s). Průvodce se otevře
   // hned vedle úvodního okna, ať student mezitím založí účty a vloží klíče (ověření klíče OmniRoute nepotřebuje).
   if (omniReady) openWizardIfNeeded('(během instalace OmniRoute)');
-  await omniReady; // instalace OmniRoute (jen když chyběl); po ní OpenCode rovnou s OmniRoute
+  await (omniReady && Promise.race([omniReady, earlyStart])); // instalace OmniRoute (jen když chyběl); po ní OpenCode rovnou s OmniRoute, nebo hned po „Začít hned“
   await startDesign(); // před OpenCode: CZEK_DESIGN_URL pro nástroj design v guardu
   await openMain();
   openWizardIfNeeded('');
@@ -4279,6 +4473,7 @@ app.whenReady().then(async () => {
       } catch (e) { logLine('[cleanup] chyba', e.message); }
     }, 30000);
   }
+  setTimeout(() => { require('./cleanup').cleanBrowserProfiles().then((r) => { if (r.removed.length) logLine('[cleanup] smazány staré profily skrytého prohlížeče:', r.removed.length); }, () => {}); }, 60000).unref?.();
   // Diagnostika: otevřít okna tak, jak to dělá menu okna OpenCode (jen se ZDARMA_DEBUG_OPEN).
   if (process.env.ZDARMA_DEBUG_OPEN) {
     setTimeout(() => { logLine('[debug] open', process.env.ZDARMA_DEBUG_OPEN); if (/skills/.test(process.env.ZDARMA_DEBUG_OPEN)) openSkillsWindow(); if (/settings/.test(process.env.ZDARMA_DEBUG_OPEN)) openZdarma('settings');

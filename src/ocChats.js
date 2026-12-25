@@ -7,8 +7,8 @@
 // chatsScript() vkládá main.js do stránky (executeJavaScript), CHATS_CSS je součást LOOK_CSS v ocLook.js.
 
 const TEXT = {
-  cs: { search: 'Hledat', newChat: 'Nový chat', chats: 'Chaty', folders: 'Složky', today: 'Dnes', yesterday: 'Včera', week: 'Posledních 5 dní', older: 'Starší', showMore: 'Zobrazit více', showLess: 'Skrýt starší', empty: 'Zatím žádné chaty', settings: 'Nastavení', help: 'Pomoc', profile: 'Profil', more: 'Zobrazit všechno', less: 'Skrýt podrobnosti', running: 'pracuje', resize: 'Tažením změníš šířku, dvojklik vrátí výchozí' },
-  en: { search: 'Search', newChat: 'New chat', chats: 'Chats', folders: 'Folders', today: 'Today', yesterday: 'Yesterday', week: 'Last 5 days', older: 'Older', showMore: 'Show more', showLess: 'Show less', empty: 'No chats yet', settings: 'Settings', help: 'Help', profile: 'Profile', more: 'Show everything', less: 'Hide details', running: 'working', resize: 'Drag to resize, double-click to reset' },
+  cs: { search: 'Hledat', newChat: 'Nový chat', chats: 'Chaty', folders: 'Složky', today: 'Dnes', yesterday: 'Včera', week: 'Posledních 5 dní', older: 'Starší', showMore: 'Zobrazit více', showLess: 'Skrýt starší', empty: 'Zatím žádné chaty', loading: 'Načítám chaty…', settings: 'Nastavení', help: 'Pomoc', profile: 'Profil', more: 'Zobrazit všechno', less: 'Skrýt podrobnosti', running: 'pracuje', resize: 'Tažením změníš šířku, dvojklik vrátí výchozí' },
+  en: { search: 'Search', newChat: 'New chat', chats: 'Chats', folders: 'Folders', today: 'Today', yesterday: 'Yesterday', week: 'Last 5 days', older: 'Older', showMore: 'Show more', showLess: 'Show less', empty: 'No chats yet', loading: 'Loading chats…', settings: 'Settings', help: 'Help', profile: 'Profile', more: 'Show everything', less: 'Hide details', running: 'working', resize: 'Drag to resize, double-click to reset' },
 };
 
 // Běží ve stránce (serializuje se přes toString), nesmí používat nic z okolí.
@@ -30,7 +30,11 @@ function page(T) {
     return e;
   };
   let view = localStorage.getItem(VIEW) === 'folders' ? 'folders' : 'chats';
+  // seznam z minula hned, čerstvý přijde za chvíli; dokud nedorazí, „žádné chaty“ netvrdit (server při startu i vteřiny mlčí)
+  const CACHE = 'czek-chats-cache';
+  let known = false;
   let chats = [];
+  try { const c = JSON.parse(localStorage.getItem(CACHE) || '[]'); if (Array.isArray(c)) chats = c.filter((x) => x && x.id && x.time); } catch {}
   let busy = {};
   let busyDir = '';
   let busyUntil = 0;
@@ -64,7 +68,13 @@ function page(T) {
       const r = await fetch('/experimental/session?roots=true&limit=200', options);
       const sessions = r.ok ? await r.json() : null;
       if (!isCurrent()) return;
-      if (Array.isArray(sessions)) chats = sessions.filter((s) => !s.parentID && !(s.time && s.time.archived)).sort((a, b) => b.time.updated - a.time.updated);
+      if (Array.isArray(sessions)) {
+        chats = sessions.filter((s) => !s.parentID && !(s.time && s.time.archived)).sort((a, b) => b.time.updated - a.time.updated)
+          // než chat dostane jméno, jmenuje se v OpenCode „New session - 2026-12-25T22:42:09.123Z“
+          .map((s) => (/^New session - \d{4}-\d\d-\d\dT/.test(s.title) ? { ...s, title: T.newChat } : s));
+        known = true;
+        try { localStorage.setItem(CACHE, JSON.stringify(chats.slice(0, 80).map(({ id, title, directory, time }) => ({ id, title, directory, time })))); } catch {}
+      }
       if (dir) {
         const st = await fetch('/session/status?directory=' + encodeURIComponent(dir), options);
         const snapshot = st.ok ? await st.json() : null;
@@ -174,9 +184,9 @@ function page(T) {
       items[next]?.focus({ preventScroll: true });
     });
     const root = el('div', { 'data-czek-chats': '' },
+      el('a', { 'data-czek-new': '', 'data-czek-only-chats': '' }, el('i', { 'aria-hidden': 'true' }), el('span', {}, T.newChat), el('small', {})),
       search,
       tabs,
-      el('a', { 'data-czek-new': '', 'data-czek-only-chats': '' }, el('i', { 'aria-hidden': 'true' }), el('span', {}, T.newChat), el('small', {})),
       el('div', { 'data-czek-list': '', 'data-czek-only-chats': '' }),
       el('div', { 'data-czek-foot': '', 'data-czek-only-chats': '' }, menu, profile, context));
     nav.append(root);
@@ -328,7 +338,9 @@ function page(T) {
     const daysAgo = (n) => { const d = new Date(day); return d.setDate(d.getDate() - n); };
     const yesterday = daysAgo(1);
     const fiveDays = daysAgo(4); // today + 4 previous days = last 5 calendar days
-    const key = JSON.stringify([view, cur, day, showOlder, chats.map((c) => [c.id, c.directory, c.title, c.time.updated])]);
+    // čas chatu se při práci agenta mění pořád; překreslit jen když se změní skupina nebo pořadí (jinak by se zavírala otevřená nabídka chatu)
+    const groupOf = (t) => (t >= day ? T.today : t >= yesterday ? T.yesterday : t >= fiveDays ? T.week : T.older);
+    const key = JSON.stringify([view, cur, day, showOlder, chats.map((c) => [c.id, c.directory, c.title, groupOf(c.time.updated)])]);
     if (root.czekKey === key) {
       for (const [id, entry] of root.czekBusyLinks) paintBusy(entry, id, cur.dir);
       return;
@@ -375,7 +387,7 @@ function page(T) {
       const t = c.time.updated;
       const isOld = t < fiveDays;
       if (isOld && !showOlder && c.id !== cur.id) { hiddenOlder.push(c); continue; }
-      const g = t >= day ? T.today : t >= yesterday ? T.yesterday : t >= fiveDays ? T.week : T.older;
+      const g = groupOf(t);
       if (g !== group) { group = g; nodes.push(el('h3', {}, g)); }
       nodes.push(makeRow(c));
     }
@@ -385,7 +397,7 @@ function page(T) {
       toggle.addEventListener('click', () => { showOlder = !showOlder; root.czekKey = ''; fill(root); });
       nodes.push(toggle);
     }
-    list.replaceChildren(...(nodes.length ? nodes : [el('p', {}, T.empty)]));
+    list.replaceChildren(...(nodes.length ? nodes : [el('p', {}, known ? T.empty : T.loading)]));
     list.scrollTop = scroll;
     if (focusId) (nextFocus || add).focus({ preventScroll: true });
   };
@@ -454,6 +466,14 @@ function page(T) {
     }
   }
 
+  // šířka otevřeného panelu pro hlavičku: nad panelem má jeho tón (ocLook.js), takže panel sahá až nahoru
+  function navWidth() {
+    const nav = document.querySelector('[data-component="sidebar-nav-desktop"][data-czek-open]');
+    const w = `${nav ? Math.round(nav.getBoundingClientRect().width) : 0}px`;
+    const root = document.documentElement;
+    if (root.style.getPropertyValue('--czek-nav-w') !== w) root.style.setProperty('--czek-nav-w', w);
+  }
+
   function tick() {
     slimContext();
     document.querySelectorAll('[data-component="sidebar-nav-desktop"], [data-component="sidebar-nav-mobile"]').forEach((nav) => {
@@ -464,8 +484,10 @@ function page(T) {
       if (!closed && nav.getBoundingClientRect().width > 150) {
         if (nav.getAttribute('data-czek-open') !== view) nav.setAttribute('data-czek-open', view);
       } else nav.removeAttribute('data-czek-open');
+      if (!nav.czekWidth) { nav.czekWidth = new ResizeObserver(navWidth); nav.czekWidth.observe(nav); }
       fill(root);
     });
+    navWidth();
     moveContext();
     const side = document.getElementById('review-panel');
     if (side && !side.querySelector(':scope > [data-czek-grip]')) grip(side);
@@ -488,14 +510,14 @@ const CHATS_CSS = `
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 6px 10px 10px;
+  padding: 8px 10px 10px;
   background: var(--v2-background-bg-deep);
   color: var(--text-base);
   font-size: 13px;
 }
 [data-czek-open="folders"] > [data-czek-chats] { bottom: auto; }
 [data-czek-open="folders"] [data-czek-only-chats] { display: none !important; }
-[data-czek-open="folders"] > :not([data-czek-chats]) { box-sizing: border-box; padding-top: 80px; }
+[data-czek-open="folders"] > :not([data-czek-chats]) { box-sizing: border-box; padding-top: 82px; }
 [data-czek-chats] button { font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; }
 [data-czek-chats] a { color: inherit; text-decoration: none; }
 [data-czek-chats] [data-czek-search] {
@@ -505,43 +527,43 @@ const CHATS_CSS = `
   justify-content: space-between;
   height: 32px;
   padding: 0 10px;
-  border: 1px solid var(--v2-border-border-base);
-  border-radius: 8px;
+  border-radius: 6px;
   color: var(--text-weak);
 }
-[data-czek-search]:hover { background: var(--surface-base-hover) !important; }
+[data-czek-search]:hover { background: var(--surface-base-hover) !important; color: var(--text-strong) !important; }
 [data-czek-search] kbd { font: inherit; font-size: 12px; color: var(--text-weaker); }
-[data-czek-tabs] { display: flex; flex-shrink: 0; gap: 2px; }
-[data-czek-chats] [data-czek-tabs] button { padding: 3px 10px; border-radius: 6px; font-size: 12px; color: var(--text-weak); }
+/* přepínač je nadpis seznamu, ne další krabice */
+[data-czek-tabs] { display: flex; flex-shrink: 0; gap: 16px; padding: 8px 10px 0; }
+[data-czek-chats] [data-czek-tabs] button { padding: 2px 0; font-size: 13px; color: var(--text-weak); }
 [data-czek-chats] [data-czek-tabs] button:hover { color: var(--text-strong); }
-[data-czek-chats] [data-czek-tabs] button[aria-pressed="true"] { background: var(--surface-base-active); color: var(--text-strong); }
-[data-czek-new] { display: flex; flex-shrink: 0; align-items: center; gap: 8px; height: 34px; padding: 0 8px; border-radius: 8px; color: var(--text-strong) !important; }
+[data-czek-chats] [data-czek-tabs] button[aria-pressed="true"] { color: var(--text-strong); font-weight: 600; }
+[data-czek-new] { display: flex; flex-shrink: 0; align-items: center; box-sizing: border-box; gap: 10px; height: 36px; padding: 0 9px; border: 1px solid var(--border-base); border-radius: 6px; color: var(--text-strong) !important; font-weight: 550; }
 [data-czek-new]:hover { background: var(--surface-base-hover); }
 /* plus kreslený z pruhů: znak „+“ z písma neseděl ve středu */
 [data-czek-new] i {
   flex-shrink: 0;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: linear-gradient(#ffffff, #ffffff) center / 10px 2px no-repeat, linear-gradient(#ffffff, #ffffff) center / 2px 10px no-repeat, var(--czek-accent-strong);
+  width: 12px;
+  height: 12px;
+  background: linear-gradient(currentColor, currentColor) center / 12px 2px no-repeat, linear-gradient(currentColor, currentColor) center / 2px 12px no-repeat;
 }
-[data-czek-new] small { margin-left: auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-weaker); }
+[data-czek-new] small { margin-left: auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; color: var(--text-weak); }
 [data-czek-list] { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; -ms-overflow-style: none; }
 [data-czek-list]::-webkit-scrollbar { display: none; }
-[data-czek-chats] [data-czek-show-older] { display: flex; align-items: center; justify-content: center; width: 100%; height: 30px; margin-top: 6px; padding: 0 8px; border-radius: 8px; font-size: 12px; color: var(--text-weak); }
+[data-czek-chats] [data-czek-show-older] { display: flex; align-items: center; justify-content: center; width: 100%; height: 30px; margin-top: 6px; padding: 0 8px; border-radius: 6px; font-size: 12px; color: var(--text-weak); }
 [data-czek-chats] [data-czek-show-older]:hover { background: var(--surface-base-hover); color: var(--text-strong); }
-[data-czek-list] h3 { margin: 0; padding: 10px 8px 4px; font-size: 11px; font-weight: 500; color: var(--text-weak); }
+[data-czek-list] h3 { margin: 0; padding: 10px 10px 4px; font-size: 12px; font-weight: 400; color: var(--text-weak); }
 [data-czek-list] p { padding: 8px; color: var(--text-weak); }
-[data-czek-list] a { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 8px; }
+[data-czek-list] a { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border-radius: 6px; }
 [data-czek-list] a:hover { background: var(--surface-base-hover); }
-[data-czek-list] a[aria-current="page"] { background: var(--surface-base-active); color: var(--text-strong); }
+[data-czek-list] a[aria-current="page"] { background: var(--surface-base-active); color: var(--text-strong); font-weight: 550; }
 [data-czek-list] a span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-[data-czek-chat-row] { display: flex; align-items: center; border-radius: 8px; }
+[data-czek-chat-row] { display: flex; align-items: center; border-radius: 6px; }
 [data-czek-chat-row] a { flex: 1; min-width: 0; }
 [data-czek-chat-row]:has(a[aria-current="page"]) { background: var(--surface-base-active); }
 [data-czek-chats] [data-czek-chat-options], [data-czek-chats] [data-czek-context] {
   flex: 0 0 28px; height: 28px; border-radius: 6px; font-size: 17px;
 }
+[data-czek-chat-row]:not(:hover, :focus-within) [data-czek-chat-options]:not([aria-expanded="true"]) { opacity: 0; }
 [data-czek-chat-options]:hover, [data-czek-context]:hover { background: var(--surface-base-hover) !important; }
 [data-czek-foot] { display: flex; align-items: center; gap: 4px; }
 [data-czek-chats] [data-czek-foot] [data-czek-profile] { flex: 1; min-width: 0; }
@@ -566,7 +588,7 @@ const CHATS_CSS = `
 [data-czek-chat-status] { position: fixed; bottom: 20px; right: 20px; padding: 10px; }
 [data-czek-busy] { flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--czek-accent); }
 [data-czek-foot] { position: relative; flex-shrink: 0; padding-top: 6px; border-top: 1px solid var(--v2-border-border-muted); }
-[data-czek-chats] [data-czek-profile] { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 6px; border-radius: 8px; color: var(--text-strong); }
+[data-czek-chats] [data-czek-profile] { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 6px; border-radius: 6px; color: var(--text-strong); }
 [data-czek-chats] [data-czek-profile]:hover, [data-czek-chats] [data-czek-profile][aria-expanded="true"] { background: var(--surface-base-hover); }
 [data-czek-profile] i { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--surface-raised-strong); font-style: normal; font-size: 12px; overflow: hidden; flex-shrink: 0; }
 [data-czek-profile] img { width: 100%; height: 100%; object-fit: cover; }
@@ -581,11 +603,11 @@ const CHATS_CSS = `
   padding: 4px;
   background: var(--surface-float-base);
   border: 1px solid var(--v2-border-border-base);
-  border-radius: 12px;
+  border-radius: 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
 }
 [data-czek-menu][hidden] { display: none; }
-[data-czek-chats] [data-czek-menu] button { padding: 8px 10px; border-radius: 8px; text-align: left; }
+[data-czek-chats] [data-czek-menu] button { padding: 8px 10px; border-radius: 6px; text-align: left; }
 [data-czek-chats] [data-czek-menu] button:is(:hover, :focus-visible) { background: var(--surface-base-hover); color: var(--text-strong); }
 [data-czek-chats] :is([data-czek-profile], [data-czek-menu] button):focus-visible {
   outline: 2px solid var(--text-strong); outline-offset: -2px;
@@ -607,7 +629,7 @@ header .ml-14 { margin-left: 0 !important; }
 [data-czek-ctx="slim"] > .grid { grid-template-columns: 1fr 1fr; }
 [data-czek-ctx="slim"] > .grid > :not(:nth-child(n+4):nth-child(-n+7)) { display: none; }
 [data-czek-ctx="slim"] > .grid > :nth-child(4) { grid-column: 1 / -1; }
-[data-czek-more] { align-self: flex-start; padding: 6px 12px; border: 1px solid var(--v2-border-border-base); border-radius: 8px; background: transparent; color: var(--text-base); font-size: 12px; cursor: pointer; }
+[data-czek-more] { align-self: flex-start; padding: 6px 12px; border: 1px solid var(--v2-border-border-base); border-radius: 6px; background: transparent; color: var(--text-base); font-size: 12px; cursor: pointer; }
 [data-czek-more]:hover { background: var(--surface-base-hover); color: var(--text-strong); }
 /* hledání je v levém panelu; v horní liště zůstává jen se zavřeným panelem */
 body:has([data-component="sidebar-nav-desktop"][data-czek-open]) header button:has([data-component="keybind"]) { visibility: hidden; }

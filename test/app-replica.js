@@ -162,7 +162,15 @@ function launch(rep, exe = process.env.APP_EXE || path.join(root, 'dist', 'win-u
   return child;
 }
 
-module.exports = { makeReplica, launch, freePort, killTree };
+/** Počká, až složka v OpenCode zná modely OmniRoute. Okno se otevře dřív, než OmniRoute naběhne, a otevřenou složku pak obnoví
+ *  hlídač appky; zkušební složku nehlídá nikdo, proto se tu obnovuje stejně (src/ocWatch.js). */
+async function waitForModel(url, dir, seconds = 180) {
+  const { heal } = require('../src/ocWatch');
+  for (const end = Date.now() + seconds * 1000; Date.now() < end; await new Promise((r) => setTimeout(r, 3000))) if ((await heal(url, dir, 'opencode-omniroute', { tries: 1 })).ok) return true;
+  return false;
+}
+
+module.exports = { makeReplica, launch, freePort, killTree, waitForModel };
 
 if (require.main === module) {
   const rep = makeReplica();

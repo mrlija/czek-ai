@@ -3,16 +3,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Nainstalovaný Chrome, Edge nebo Chromium; CZEK_BROWSER má přednost. */
+/** Nainstalovaný Chrome, Edge nebo Chromium (pro všechny nástroje včetně clone_site); nastavená cesta má přednost. */
 export function findBrowser(env = process.env) {
-  const win = [env.PROGRAMFILES, env['PROGRAMFILES(X86)'], env.LOCALAPPDATA].filter(Boolean)
-    .flatMap((d) => [path.join(d, 'Google/Chrome/Application/chrome.exe'), path.join(d, 'Microsoft/Edge/Application/msedge.exe')]);
-  const nix = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium', '/usr/bin/microsoft-edge', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'];
-  return [env.CZEK_BROWSER, ...win, ...nix].find((f) => f && fs.existsSync(f)) || null;
+  const dirs = process.platform === 'win32' ? [env.PROGRAMFILES || env.ProgramFiles || 'C:\\Program Files', env['PROGRAMFILES(X86)'] || env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', env.LOCALAPPDATA].filter(Boolean) : [];
+  const win = ['Google/Chrome/Application/chrome.exe', 'Microsoft/Edge/Application/msedge.exe'].flatMap((exe) => dirs.map((d) => path.join(d, exe)));
+  const nix = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium', '/usr/bin/microsoft-edge', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'];
+  return [env.CZEK_BROWSER, env.CZEK_CLONE_BROWSER, env.AGENT_BROWSER_EXECUTABLE_PATH, ...win, ...nix].find((f) => f && fs.existsSync(f)) || null;
 }
 
 export async function openBrowser({ bin = findBrowser(), width = 1280, height = 800, timeoutMs = 15000 } = {}) {
@@ -24,9 +24,13 @@ export async function openBrowser({ bin = findBrowser(), width = 1280, height = 
   child.on('error', () => { dead = true; });
   child.on('exit', () => { dead = true; });
   let ws = null;
+  const gone = (ms) => dead || !child.pid ? Promise.resolve(true) : new Promise((r) => { const t = setTimeout(() => r(false), ms); child.once('exit', () => { clearTimeout(t); r(true); }); });
+  // Zavřít slušně: `taskkill /T` zabil nejdřív síťovou službu, Chrome ji spustil znovu a ta zůstala viset napůl spuštěná i s profilem
+  // 6–18 MB (25. 12. 2026: 69 procesů a 63 složek po jednom dni). Násilím až když do 3 s neskončí, a jen hlavní proces.
   const close = async () => {
+    if (ws?.readyState === 1) { try { ws.send(JSON.stringify({ id: 1e9, method: 'Browser.close' })); } catch {} }
+    if (!(await gone(ws?.readyState === 1 ? 3000 : 0))) { try { child.kill('SIGKILL'); } catch {} await gone(2000); }
     try { ws?.close(); } catch {}
-    if (!dead && child.pid) { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); else { try { child.kill('SIGKILL'); } catch {} } }
     for (let i = 0; i < 15; i++) { try { fs.rmSync(profile, { recursive: true, force: true }); break; } catch { await sleep(200); } }
   };
   try {

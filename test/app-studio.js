@@ -1,5 +1,6 @@
 // Hidden isolated Windows app smoke test. Set OPENCODE_BIN and optionally APP_EXE.
 'use strict';
+if (process.env.APP_EXE === 'none') delete process.env.APP_EXE; // „none“ = ze zdrojáků, jako u ostatních testů
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -71,13 +72,17 @@ const state = () => ev(`(() => {
     const shown = selector => until(()=>query('return q('+JSON.stringify(selector)+')?.getBoundingClientRect().height>0'),selector);
     await until(()=>ev("typeof window.__czekOpenSettings==='function'"),'profile ready',60000);
     const origin = await ev('performance.timeOrigin');
-    assert.strictEqual(await ev("document.querySelector('.brand').textContent.trim()"),'Czek AI');
+    assert.strictEqual(await ev("document.querySelector('.brand').textContent.trim()"),'What should get done?');
+    assert.strictEqual(await ev("document.querySelectorAll('[data-czek-presets] .mark path').length"),2);
     assert.strictEqual(await ev("!document.body.innerText.includes('Build anything')"),true);
     await shown('[data-czek-bypass]');
+    const kit = require('../src/opencode').teacherAvailable(); // veřejná verze přepínač pravidel učitele neukazuje
+    if (kit) {
     await shown('[data-czek-teacher]');
-    assert.strictEqual(await query("const r=s=>q(s).getBoundingClientRect();return r('[data-czek-teacher]').left>r('[data-czek-bypass]').right && r('[data-czek-bypass]').top<r('form [contenteditable]').top"),true);
+    assert.strictEqual(await query("const r=s=>q(s).getBoundingClientRect();return r('[data-czek-teacher]').left>r('[data-czek-bypass]').right && r('[data-czek-bypass]').top>r('form [contenteditable]').bottom"),true); // oprávnění a pravidla učitele pod kartou promptu
     await click('[data-czek-teacher]');
     await shown('[data-czek-teacher][aria-checked=true]');
+    } else assert.strictEqual(await query("const r=s=>q(s).getBoundingClientRect();return !q('[data-czek-teacher]') && r('[data-czek-bypass]').top>r('form [contenteditable]').bottom"),true);
     await click('[data-agent=web-design]');
     await shown('.ws textarea');
     await until(async()=> (await state())?.agent==='web-design','native web agent');
@@ -102,12 +107,14 @@ const state = () => ev(`(() => {
     await click('.ws-ready button:last-child');
     await click('.cp-head .ws-link');
     await shown('[data-profile-name]');
-    assert.strictEqual(await query("return q('[data-main] select').value"),'en');
+    assert.strictEqual(await query("return q('[data-main] [data-lang-select]').value"),'en');
     await click('[data-section=keys]');
     await query("const i=q('[data-filter] input');i.value='deepseek';i.dispatchEvent(new Event('input'))");
     await click('[data-provider]:not([hidden]) [aria-expanded=false]');
     await shown('[data-provider]:not([hidden]) input[type=password]');
     assert.match(await query("return q('[data-provider]:not([hidden])').innerText"),/own account/);
+    await click('[data-section=usage]');
+    await until(()=>query("return /Nothing sent today|Today:/.test(q('[data-main]').innerText)&&/Need more/.test(q('[data-main]').innerText)"),'usage section');
     await click('[data-section=models]');
     await shown('[data-tier]');
     await click('[data-main] [data-btn]');
@@ -122,9 +129,10 @@ const state = () => ev(`(() => {
     console.log('PASS home, studio, teacher, profile, library, draft and document identity');
     await click('.cp-head .ws-link');
     await shown('[data-profile-name]');
-    await query("const i=q('[data-main] select');i.value='cs';i.dispatchEvent(new Event('change'))");
-    await until(()=>ev("document.querySelector('[data-czek-teacher]')?.innerText.includes('Pravidla učitele')"),'Czech language',60000);
-    assert.strictEqual(await query("return q('.cp-head button').textContent"),'Nastavení');
+    await query("const i=q('[data-main] [data-lang-select]');i.value='cs';i.dispatchEvent(new Event('change'))");
+    await until(()=>ev(kit ? "document.querySelector('[data-czek-teacher]')?.innerText.includes('Pravidla učitele')" : "/Ptát se|Povolovat/.test(document.querySelector('[data-czek-bypass]')?.innerText || '')"),'Czech language',60000);
+    // stránka se po změně jazyka načte znovu; hlavička se kreslí až po přepínači pravidel
+    await until(()=>query("return q('.cp-head button')?.textContent==='Nastavení'").then((v)=>v===true),'Czech header',20000);
     console.log('PASS fresh English → Czech');
 
   } finally {

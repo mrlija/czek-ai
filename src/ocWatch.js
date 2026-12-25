@@ -8,15 +8,18 @@
 
 const q = (dir) => '?directory=' + encodeURIComponent(dir);
 
+const { ocGet } = require('./ocGet');
+
 async function getJson(url, ms = 60000) {
-  const r = await fetch(url, { signal: AbortSignal.timeout(ms) });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const r = await ocGet(url, ms);
+  if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { status: r.status });
   return r.json();
 }
 
 /** Počet modelů očekávaného poskytovatele v instanci složky (0 = chybí nebo je prázdný). */
 async function modelsIn(base, dir, providerID) {
-  const j = await getJson(base + '/config/providers' + q(dir));
+  // 499 = složka si zapamatovala přerušené načtení (src/ocGet.js): modely nemá a sama se nespraví
+  const j = await getJson(base + '/config/providers' + q(dir)).catch((e) => { if (e.status === 499) return { providers: [] }; throw e; });
   if (!Array.isArray(j?.providers)) throw new Error('Invalid OpenCode provider catalog');
   const p = j.providers.find((x) => x?.id === providerID);
   return p ? Object.keys(p.models || {}).length : 0;
@@ -27,7 +30,25 @@ async function busyIn(base, dir) {
     const st = await getJson(base + '/session/status' + q(dir), 15000);
     if (!st || typeof st !== 'object' || Array.isArray(st)) return true;
     return Object.values(st).some((s) => s && s.type && s.type !== 'idle');
-  } catch { return true; } // Nepodařilo se zjistit stav. Zahození instance by mohlo přerušit práci.
+  } catch (e) { return e.status !== 499; } // 499 = v téhle složce nic neběží. Nepodařilo se zjistit stav. Zahození instance by mohlo přerušit práci.
+}
+
+async function dispose(base, dir) {
+  const r = await ocGet(base + '/instance/dispose' + q(dir), 20000, { method: 'POST' });
+  if (!r.ok) throw new Error('OpenCode instance disposal HTTP ' + r.status);
+}
+
+const repairing = new Map(); // složka → rozběhnutá oprava
+/** Složka, jejíž část vrací 499: počká, až v ní nic nepoběží, a načte ji znovu (okno si pak data vyžádá samo). */
+function repair(base, dir, live = () => true, { every = 3000, tries = 40 } = {}) {
+  if (!repairing.has(dir)) repairing.set(dir, (async () => {
+    for (let i = 0; i < tries && live(); i++) {
+      if (!(await busyIn(base, dir))) return dispose(base, dir).then(() => true, () => false);
+      await new Promise((r) => setTimeout(r, every));
+    }
+    return false;
+  })().finally(() => repairing.delete(dir)));
+  return repairing.get(dir);
 }
 
 /**
@@ -45,8 +66,7 @@ async function heal(base, dir, providerID, o = {}) {
       if (o.canHeal?.() === false || await busyIn(base, dir) || o.canHeal?.() === false) {
         return { ok: false, models, healed, error: 'busy' };
       }
-      const disposed = await fetch(base + '/instance/dispose' + q(dir), { method: 'POST', signal: AbortSignal.timeout(20000) });
-      if (!disposed.ok) throw new Error('OpenCode instance disposal HTTP ' + disposed.status);
+      await dispose(base, dir);
       healed = true;
       models = await modelsIn(base, dir, providerID);
       if (models === 0 && i < tries - 1) await new Promise((r) => setTimeout(r, wait));
@@ -55,6 +75,26 @@ async function heal(base, dir, providerID, o = {}) {
   } catch (e) {
     return { ok: false, models, healed, error: e.message };
   }
+}
+
+/**
+ * Za jak dlouho složku zkontrolovat znovu. Obnovení ji v OpenCode zavře a otevře (pluginy, MCP servery), takže při delším výpadku
+ * jen zatěžuje počítač, který právě nestíhá: 24. 12. 2026 to bylo 1718× za 4 hodiny. První půlminuta po 5 s, pak řidčeji.
+ */
+const nextCheck = (bad) => (bad === 0 ? 30000 : bad <= 6 ? 5000 : bad <= 12 ? 15000 : 60000);
+
+const RESCUE_MS = 15 * 60000;
+/**
+ * Obnovení složky nepomohlo `fails`× po sobě: co dál. Bez modelů se v okně nedá nic dělat a pomůže jen nový proces OpenCode
+ * (server si pamatuje nepovedené načtení pluginu). Poprvé za čtvrt hodiny ho proto appka restartuje sama, pokud uživatel nemá
+ * rozepsanou zprávu; jinak a podruhé jen nabídne nastavení. 24. 12. 2026: samotná nabídka se objevila 34× a okno bylo 4 hodiny
+ * bez modelů.
+ * @returns {'restart'|'offer'|null}
+ */
+function rescue({ fails, past = [], now = Date.now(), ready, typed }) {
+  if (fails < 3 || !ready) return null;
+  const recent = past.filter((t) => now - t < RESCUE_MS).length;
+  return recent === 0 && !typed ? 'restart' : recent < 2 ? 'offer' : null;
 }
 
 /** Složka projektu z adresy webu OpenCode (první část cesty = base64url složky), nebo null. */
@@ -76,4 +116,4 @@ const providerOf = (model) => (typeof model === 'string' && model.includes('/') 
 const stateText = (r) => (r && r.ok ? `ok ${r.models}` : `bez modelů${r && r.error ? ' (' + r.error + ')' : ''}`);
 const stateKey = (r) => (r && r.ok ? `ok ${r.models}` : 'bez modelů');
 
-module.exports = { heal, modelsIn, dirFromUrl, providerOf, stateText, stateKey };
+module.exports = { heal, repair, nextCheck, modelsIn, dirFromUrl, providerOf, stateText, stateKey, rescue };

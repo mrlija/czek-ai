@@ -8,6 +8,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openBrowser, findBrowser } from './cdp.mjs';
+import { desktopRoot } from './desktop.mjs';
 
 export const MAX_ROUNDS = 3;
 const SKIP = /^(node_modules|\.git|\.czek|\.claude|\.opencode|dist|build|target|vendor|\.next|\.venv|__pycache__)$/i;
@@ -108,6 +109,12 @@ function serve(root, { isolated = false } = {}) {
 
 // viditelné ovládací prvky; popis = text, jak ho vidí uživatel
 // (tlačítko, které by odeslalo formulář na cizí adresu, se nemačká)
+// atributy on…, které nejsou celý JavaScript; new Function jen přečte, nic nespustí
+const CUT_HANDLERS = `(()=>{const out=[];for(const e of document.querySelectorAll('*'))for(const a of e.attributes){if(!/^on[a-z]+$/.test(a.name)||!a.value.trim())continue;try{new Function('event',a.value)}catch(x){if(x instanceof SyntaxError&&out.length<3)out.push({name:a.name,el:'<'+e.localName+(e.id?' id="'+e.id+'"':'')+'>',end:a.value.trim().slice(-40)})}}return out})()`;
+// hlavní nadpis pod fotkou: text napsaný před <img position:absolute> fotka zakryje celý (web kavárny 25. 12. 2026)
+const HIDDEN_H1 = `(()=>{const h=[...document.querySelectorAll('h1')].find(e=>e.innerText.trim()&&e.checkVisibility({opacityProperty:true,visibilityProperty:true}));if(!h)return null;const y0=scrollY;h.scrollIntoView({block:'center',behavior:'instant'});const g=document.createRange();g.selectNodeContents(h);let n=0,c=0,by=null;for(const r of g.getClientRects())for(const k of [.1,.5,.9]){const x=r.left+r.width*k,y=r.top+r.height/2;if(r.width<8||x<0||y<0||x>=innerWidth||y>=innerHeight)continue;n++;const t=document.elementFromPoint(x,y);if(t&&/^(img|video)$/.test(t.localName)&&!h.contains(t)){c++;by=t}}scrollTo(0,y0);return n&&c/n>.6?{text:h.innerText.trim().slice(0,60),by:'<'+by.localName+' src="'+(by.getAttribute('src')||'').slice(0,60)+'">'}:null})()`;
+// zbytek kódu nebo nevyplněná hodnota v textu, který návštěvník vidí; ukázky kódu (pre, code, textarea) se nehlásí
+const CODE_TEXT = `(()=>{const re=/['"\`]\\s*\\+\\s*[\\w.$\\[\\]]+\\s*\\+\\s*['"\`]|['"\`];?\\s*\\)?;?\\s*"\\s*\\/?>|\\$\\{[^}]{1,60}\\}|\\{\\{\\s*[\\w.]+\\s*\\}\\}|\\[object [A-Z]\\w*\\]|(?:^|[\\s:(])(?:undefined|NaN)(?=$|[\\s.,:)%])/,out=[],w=document.createTreeWalker(document.body||document,NodeFilter.SHOW_TEXT);for(let n;(n=w.nextNode());){const p=n.parentElement,t=n.data.replace(/\\s+/g,' ').trim();if(!p||!t||p.closest('script,style,noscript,template,pre,code,kbd,samp,textarea,[contenteditable]')||!re.test(t)||(/^(?=.*(undefined|NaN))/.test(t)&&t.length>60&&!/[+$\\[{]/.test(t))||!p.checkVisibility({opacityProperty:true,visibilityProperty:true}))continue;out.push(t.slice(0,80));if(out.length>2)break}return out})()`;
 const CONTROLS = `[...document.querySelectorAll('button,[role=button],input[type=button],input[type=submit],a[onclick]')].map((e,i)=>{e.dataset.czekI=i;return e}).filter(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>3&&r.height>3&&s.visibility!=='hidden'&&s.display!=='none'&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!/^(https?:|mailto:|\\/\\/)/i.test((e.getAttribute('formaction')||e.form?.getAttribute('action')||''))&&e.checkVisibility({opacityProperty:true})}).map(e=>({i:+e.dataset.czekI,t:(e.innerText||e.value||e.getAttribute('aria-label')||e.id||e.className||'').toString().trim().replace(/\\s+/g,' ').slice(0,40)}))`;
 const START = /start|play|begin|enter|launch|continue|hrát|hraj|začít|zač[ií]n|vstoup|spustit|pokračovat|nová hra/i;
 // vyplní viditelná pole rozumnými hodnotami a vrátí odesílací tlačítko (vyhledávání a cizí adresy ne)
@@ -135,8 +142,7 @@ async function tryControl(page, c) {
 }
 
 /** Zkontroluje jednu stránku. Vrací seznam konkrétních selhání (anglicky, pro model). */
-export async function checkPage(browser, file, { direct = true, built = false } = {}) {
-  const problems = [];
+export async function checkPage(browser, file, { direct = true, built = false, problems = [] } = {}) {
   let srv = null, url = pathToFileURL(file).href;
   let page;
   const open = async () => { await page.goto(url); await page.wait(900); };
@@ -165,6 +171,15 @@ export async function checkPage(browser, file, { direct = true, built = false } 
     // slabší modely občas vloží čínský znak doprostřed latinky („měnící se龘“); stránka psaná znakově se nehlásí
     const stray = await page.eval(`(()=>{const t=document.body?.innerText||'',re=/[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]/gu,n=(t.match(re)||[]).length;if(!n||n>12||n>Math.max(3,t.length*.02))return [];return t.split('\\n').filter(l=>l.match(re)&&/\\p{Script=Latin}{2}/u.test(l)).map(l=>l.trim().slice(0,80)).slice(0,3)})()`);
     if (stray.length) problems.push(`Stray foreign characters in the text: ${stray.map((t) => `"${t}"`).join(', ')}`);
+
+    // uvozovka uvnitř atributu ho usekne: onsubmit="…innerHTML='<div class=\"done\">…'" → handler nefunguje a zbytek kódu
+    // je vidět na stránce (web kavárny 25. 12. 2026)
+    const cut = await page.eval(CUT_HANDLERS);
+    for (const c of cut) problems.push(`The ${c.name} attribute of ${c.el} is cut off after ${JSON.stringify(c.end)}: a double quote inside the attribute ends it, a backslash does not help in HTML. Move the code to a <script> with addEventListener and delete the attribute.`);
+    const under = await page.eval(HIDDEN_H1);
+    if (under) problems.push(`The main heading "${under.text}" is hidden behind ${under.by}, visitors cannot see it. Put the text above the photo (position: relative; z-index: 1) or write the photo first.`);
+    const code = await page.eval(CODE_TEXT);
+    if (code.length) problems.push(`Pieces of code are visible as text on the page: ${code.map((t) => JSON.stringify(t)).join(', ')}.`);
 
     // nečitelný text: jen prvky s vlastním neprůhledným pozadím bez obrázku (jinde se podklad nedá určit jistě)
     const faint = await page.eval(`(()=>{const x=Object.assign(document.createElement('canvas'),{width:1,height:1}).getContext('2d',{willReadFrequently:true});const rgb=c=>{x.clearRect(0,0,1,1);x.fillStyle='#000';x.fillStyle=c;x.fillRect(0,0,1,1);return [...x.getImageData(0,0,1,1).data]};const L=c=>{const[r,g,b]=c.slice(0,3).map(v=>(v/=255)<=.03928?v/12.92:((v+.055)/1.055)**2.4);return .2126*r+.7152*g+.0722*b};const out=[];for(const e of document.querySelectorAll('body *')){const s=getComputedStyle(e);if(s.backgroundColor==='rgba(0, 0, 0, 0)'||s.backgroundImage!=='none'||!e.checkVisibility({opacityProperty:true,visibilityProperty:true})||e.disabled||s.webkitTextFillColor!==s.color||s.backgroundClip==='text')continue;const t=[...e.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').trim();if(t.length<2||e.getBoundingClientRect().width<8)continue;const a=rgb(s.backgroundColor),b=rgb(s.color);if(a[3]<255||b[3]<255)continue;const p=L(a),q=L(b),k=(Math.max(p,q)+.05)/(Math.min(p,q)+.05);if(k<2)out.push('"'+t.slice(0,30)+'" (contrast '+k.toFixed(1)+':1)')}return [...new Set(out)].slice(0,3)})()`);
@@ -286,7 +301,7 @@ const LOOKS = `(()=>{const file=u=>{try{return u.startsWith('data:')?'embedded i
 const q=t=>'"'+t.trim().replace(/\\s+/g,' ').slice(0,40)+'"';
 const imgs=[...document.images].filter(i=>i.naturalWidth>300&&seen(i));
 const n={};for(const i of imgs)n[i.currentSrc]=(n[i.currentSrc]||0)+1;
-for(const [s,c] of Object.entries(n))if(c>2)out.push('The photo '+file(s)+' is on the page '+c+' times. Use it once; get other photos or replace the rest with text.');
+for(const [s,c] of Object.entries(n))if(c>2||c>1&&imgs.filter(i=>i.currentSrc===s&&i.getBoundingClientRect().width>=240).length>1)out.push('The photo '+file(s)+' is on the page '+c+' times. Use it once; get other photos or replace the rest with text.');
 const thin=imgs.filter(i=>{const r=i.getBoundingClientRect();return r.height>200&&r.width<r.height/3.2||r.width>400&&r.height<40});
 if(thin.length)out.push(thin.length+' photo(s) are squeezed into a narrow strip ('+thin.slice(0,2).map(i=>file(i.currentSrc)+' '+Math.round(i.getBoundingClientRect().width)+'x'+Math.round(i.getBoundingClientRect().height)).join(', ')+'). Fix the layout of that section.');
 const ctx=new OffscreenCanvas(1,1).getContext('2d',{willReadFrequently:true}),rgba=c=>{ctx.clearRect(0,0,1,1);ctx.fillStyle=c;ctx.fillRect(0,0,1,1);const d=ctx.getImageData(0,0,1,1).data;return [d[0],d[1],d[2],d[3]/255]};
@@ -312,16 +327,23 @@ export function unusedPhotos(dir) {
 }
 export async function webCheck(dir, since, { userText = '', timeoutMs = 75000 } = {}) {
   if (!findBrowser()) return null;
-  const files = changedWebFiles(dir, since);
+  // stránky appek Tauri/Electron v běžném prohlížeči hlásí chyby, které v appce nejsou → ty se zkoušejí v jejím okně (desktop.mjs)
+  const files = changedWebFiles(dir, since).filter((f) => !desktopRoot(f));
   const builds = builtPages(dir, files, since);
   const pages = [...builds, ...pagesOf(dir, files)].slice(0, 3);
   if (!pages.length) return null;
   const t0 = Date.now(), direct = !/localhost|server/i.test(userText);
   const browser = await openBrowser();
   let timer;
-  const work = (async () => { const out = []; for (const f of pages) { if (Date.now() - t0 > timeoutMs / 2) break; out.push({ file: path.relative(dir, f).replace(/\\/g, '/') || f, problems: await checkPage(browser, f, { direct, built: builds.includes(f) }) }); } return out; })();
-  try { return { ms: 0, pages: await Promise.race([work, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('web check timeout')), timeoutMs); })]), get took() { return Date.now() - t0; } }; } finally { clearTimeout(timer); work.catch(() => {}); await browser.close(); }
+  // chyby se sbírají průběžně, ať je vypršení času nezahodí; nedokončená stránka dostane incomplete
+  const out = pages.map((f) => ({ file: path.relative(dir, f).replace(/\\/g, '/') || f, problems: [], incomplete: true }));
+  const work = (async () => { for (const [i, f] of pages.entries()) { if (Date.now() - t0 > timeoutMs / 2) break; await checkPage(browser, f, { direct, built: builds.includes(f), problems: out[i].problems }); delete out[i].incomplete; } })();
+  try {
+    await Promise.race([work, new Promise((ok) => { timer = setTimeout(ok, timeoutMs); })]);
+    const found = out.map((p) => ({ ...p, problems: uniq(p.problems).slice(0, 8) }));
+    return { ms: 0, pages: found, get took() { return Date.now() - t0; } };
+  } finally { clearTimeout(timer); work.catch(() => {}); await browser.close(); }
 }
 
 export const WEB_PREFIX = 'czek-ai opened your page in a real browser';
-export const webText = (pages, round) => `${WEB_PREFIX} and clicked through it. These things do not work:\n${pages.filter((p) => p.problems.length).map((p) => `${p.file}\n${p.problems.map((x) => `- ${x}`).join('\n')}`).join('\n')}\n\nFix the causes in the files, then finish with a short message in the user's language. The page is checked again when you finish.${round >= MAX_ROUNDS ? ' This was the last check: if something still cannot be fixed, tell the user plainly which of these points does not work.' : ''}`;
+export const webText = (pages, round) => `${WEB_PREFIX} and clicked through it. These things do not work:\n${pages.filter((p) => p.problems.length).map((p) => `${p.file}\n${p.problems.map((x) => `- ${x}`).join('\n')}`).join('\n')}${pages.some((p) => p.incomplete) ? '\n(The check ran out of time and is not complete: there may be more problems.)' : ''}\n\nFix the causes in the files, then finish with a short message in the user's language. The page is checked again when you finish.${round >= MAX_ROUNDS ? ' This was the last check: if something still cannot be fixed, tell the user plainly which of these points does not work.' : ''}`;

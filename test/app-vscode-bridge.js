@@ -51,7 +51,7 @@ const findChrome = () => {
     assert.ok(html.includes(`/__czek/web.js?t=${T}`), 'HTML OpenCode s vloženým skriptem czek-ai');
     if (process.env.SHOWLOG) { const r = await fetch(`${B}/`, { headers: { accept: 'text/html' } }); console.log('CSP hlavička:', r.headers.get('content-security-policy')); console.log('meta/script:', (html.match(/<meta[^>]*(Content-Security|http-equiv)[^>]*>|<script[^>]*>/gi) || []).slice(0, 6).join(' | ')); }
     const prefs = await (await fetch(`${B}/__czek/ipcsync/oc:prefs?t=${T}`)).json();
-    assert.ok(prefs.ok && prefs.value.presets?.length >= 8 && prefs.value.teacher === true, 'oc:prefs přes most (presety, pravidla učitele)');
+    assert.ok(prefs.ok && prefs.value.presets?.length >= 8 && prefs.value.teacher === require('../src/opencode').teacherAvailable(), 'oc:prefs přes most (presety, pravidla učitele)');
     // modely pro vestavěný chat VS Code
     const models = await (await fetch(`${B}/__czek/v1/models`, { headers: { authorization: `Bearer ${T}` } })).json();
     assert.deepStrictEqual(models.data.map((m) => m.id), ['max', 'high', 'low']);
@@ -65,11 +65,12 @@ const findChrome = () => {
     chrome = spawn(exe, ['--headless=new', '--disable-gpu', ...(process.platform === 'linux' ? ['--no-sandbox'] : []), `--remote-debugging-port=${CHROME_CDP}`, `--user-data-dir=${x('chrome')}`, '--window-size=1280,900', `${B}/${b64(proj)}/session`], { stdio: 'ignore', detached: process.platform === 'linux' });
     const page = `127.0.0.1:${BRIDGE}`;
     const ev = (js) => Promise.race([cdp.evaluate(CHROME_CDP, page, js), wait(8000).then(() => null)]).catch(() => null);
+    const kit = require('../src/opencode').teacherAvailable(); // veřejná verze přepínač pravidel učitele neukazuje
     let st = null;
     for (let i = 0; i < 90; i++) {
       await wait(1000);
       st = await ev(`({ web: !!window.__CZEK_WEB__, path: location.pathname, picker: !!document.querySelector('[data-czek-presets]'), teacher: document.querySelector('[data-czek-teacher]')?.innerText || null, opts: document.querySelectorAll('[data-czek-presets] .cp-opt[data-agent]').length })`);
-      if (st?.picker && st.teacher) break;
+      if (st?.picker && (st.teacher || !kit)) break;
       if (st && i % 15 === 14 && !String(st.path).includes('new-session')) await ev(`(() => { const b = [...document.querySelectorAll('button, a')].find((e) => /nová relace|new session/i.test(e.textContent || e.getAttribute('aria-label') || '')); if (b) b.click(); return 1; })()`);
     }
     console.log('Chrome (most):', JSON.stringify(st));
@@ -79,8 +80,8 @@ const findChrome = () => {
     if (!st?.picker) console.log('diag2:', JSON.stringify(await ev(`(async () => { const t = await (await fetch('/__czek/web.js?t=${T}')).text(); try { new Function(t)(); document.dispatchEvent(new Event('DOMContentLoaded')); window.dispatchEvent(new Event('DOMContentLoaded')); return { ran: true, err: window.__czekErr || null, len: t.length, picker: !!document.querySelector('[data-czek-presets]') }; } catch (e) { return { err: String(e && e.stack || e).slice(0, 400) }; } })()`)));
     assert.ok(st?.web, 'skript czek-ai ve stránce');
     assert.ok(st.picker && st.opts >= 8, 'výběr presetu v Chrome přes most');
-    assert.match(st.teacher || '', /Pravidla učitele/, 'přepínač pravidel učitele v Chrome přes most');
-    await ev(`document.querySelector('[data-czek-teacher]').click()`);
+    if (kit) assert.match(st.teacher || '', /Pravidla učitele/, 'přepínač pravidel učitele v Chrome přes most'); else assert.ok(!st.teacher, 'přepínač bez souborů učitele není vidět');
+    await ev(kit ? `document.querySelector('[data-czek-teacher]').click()` : `fetch('/__czek/ipc/teacher:set?t=${T}', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ arg: { sid: null, on: true } }) }).then(() => 1)`);
     let tj = null;
     for (let i = 0; i < 20 && !tj?.pending; i++) { await wait(300); try { tj = JSON.parse(fs.readFileSync(path.join(env.XDG_CONFIG_HOME, 'opencode', 'plugins', 'czek-guard', 'teacher.json'), 'utf8')); } catch {} }
     if (!tj?.pending) {
@@ -110,6 +111,7 @@ const findChrome = () => {
     let prompt = '';
     for (let i = 0; i < 20 && !/z VS Code/.test(prompt); i++) { await wait(300); prompt = (await ev(`(document.querySelector('[aria-label="Prompt"]') || document.querySelector('form [contenteditable="true"]'))?.innerText || ''`)) || ''; }
     console.log('prompt:', JSON.stringify(prompt.slice(0, 80)));
+    if (!prompt) console.log('pole zprávy:', JSON.stringify(await ev(`({ pole: [...document.querySelectorAll('[data-component="prompt-input"],[aria-label="Prompt"],form [contenteditable="true"],textarea')].map((e) => e.outerHTML.replace(/class="[^"]*"/g, '').slice(0, 160) + ' | ' + (e.innerText || e.value || '').slice(0, 40)), cesta: location.pathname, viditelnost: document.visibilityState, sse: performance.getEntriesByType('resource').filter((e) => /events/.test(e.name)).length, chyba: window.__czekErr || '' })`)), 'odebírá', ins.pages);
     assert.match(prompt, /Vysvětli tenhle kód z VS Code/, 'text z VS Code v promptu');
     await cdp.shot(CHROME_CDP, page, path.join(root, 'docs', 'research', '2026-11-26-presets', 'vscode-bridge-chrome.png')).catch(() => {});
     console.log('app-vscode-bridge OK (token, HTML se skriptem, IPC přes most, výběr + přepínač v Chrome, vložení z VS Code, modely /__czek/v1)');

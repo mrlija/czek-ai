@@ -133,7 +133,11 @@ async function run(rep, label, maxS, logName, postRenderS) {
         out.items = pick.items; // IT 88: počet položek výběru v prvním okamžiku (determinismus FAKE_CACHE_ONLY)
         if (postRenderS > 0) { postDeadline = s() + postRenderS; out.lines.push(`${label} ${s()} s: firstOk – sleduji pickér ještě ${postRenderS} s (otráva cache až po firstOk, IT 58)`); }
       }
-      if (out.firstOk && (!postDeadline || s() >= postDeadline)) break;
+      if (out.firstOk && (!postDeadline || s() >= postDeadline)) {
+        // plugin ukládá seznam modelů až 10–15 s po otevření okna; ukončit appku dřív by zkoušelo jen vypnutí hned po prvním startu
+        if (/^1\./.test(label)) { const dir = path.join(rep.base, 'data', 'opencode', 'plugins'), t = Date.now(), have = () => { try { return fs.readdirSync(dir).some((f) => /^omniroute-.*\.json$/.test(f)); } catch { return false; } }; while (!have() && Date.now() - t < 60000) await wait(500); out.lines.push(`${label} ${s()} s: seznam modelů uložený ${have() ? Math.round((Date.now() - t) / 1000) + ' s po zobrazení modelů' : 'NENÍ ani po 60 s'}`); }
+        break;
+      }
     }
   } finally {
     killTree(child);
@@ -170,6 +174,7 @@ async function run(rep, label, maxS, logName, postRenderS) {
     const a = await run(rep, '1. start', 300, 'app-1.log', 0);
     const snap = path.join(rep.base, 'data', 'opencode', 'plugins');
     const files = fs.existsSync(snap) ? fs.readdirSync(snap) : [];
+    if (!files.some((f) => /^omniroute-/.test(f))) console.log('uložené seznamy v profilu:', fs.readdirSync(rep.base, { recursive: true }).filter((f) => /omniroute-[^/\\]*\.json$/.test(f) && !/node_modules/.test(f)).join(', ') || 'žádné', '| dotazy pluginu', JSON.stringify(proxy.st));
     proxy.st.mode = 'down';
     const b = await run(rep, '2. start (OmniRoute pro plugin nedostupný)', 240, 'app-2.log', Number(process.env.RESTART_POSTRENDER_S || 0));
     console.log([...a.lines, `--- disková cache pluginu po 1. startu: ${files.join(', ') || '(nic)'}`, ...b.lines].join('\n'));

@@ -22,7 +22,7 @@ try { execFileSync('cargo', ['--version'], { stdio: 'ignore', windowsHide: true 
   const env = serveEnv({ ...process.env, XDG_CONFIG_HOME: x('config'), XDG_DATA_HOME: x('data'), XDG_STATE_HOME: x('state'), XDG_CACHE_HOME: x('cache') });
   delete env.OPENCODE_CONFIG_DIR;
   const guardLog = path.join(base, 'guard.jsonl');
-  env.CZEK_GUARD_LOG = guardLog;
+  env.CZEK_GUARD_LOG = guardLog; env.CZEK_FINISH_REVIEW = '0'; // kontrola proti zadání by falešnému modelu ubrala krok z další relace
   process.env.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
   process.env.XDG_DATA_HOME = env.XDG_DATA_HOME;
   delete process.env.OPENCODE_CONFIG_DIR;
@@ -107,7 +107,7 @@ try { execFileSync('cargo', ['--version'], { stdio: 'ignore', windowsHide: true 
     assert.match(full, /Full compiler message/, 'full compiler message attached');
     assert.match(full, /let b: u32 = "y";/, 'source snippet in the message: ' + full.slice(-600));
     assert.match(full, /expected `u32`, found `&str`/, 'rustc label in the message');
-    assert.ok(step1.some((t) => /checked this together/.test(t)), 'the other edit only has a short line');
+    assert.ok(step1.some((t) => /grouped this with the other edits/.test(t)), 'the other edit only has a short line');
     assert.match(tool[2], /no errors/, 'after the last fix: no errors — ' + tool[2].slice(-300));
     assert.strictEqual(fs.readFileSync(main, 'utf8').includes('let b: u32 = 2;'), true);
 
@@ -125,7 +125,7 @@ try { execFileSync('cargo', ['--version'], { stdio: 'ignore', windowsHide: true 
     for (let i = 0; i < 60 && n < 4; i++) await new Promise((r) => setTimeout(r, 500));
     await new Promise((r) => setTimeout(r, 1500));
     const lastUser = (j) => { const m = [...j.messages].reverse().find((x) => x.role === 'user'); return m ? (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)) : ''; };
-    const cont = seen.map(lastUser).filter((t) => /does not compile/.test(t));
+    const cont = seen.map(lastUser).filter((t) => /confirmed compiler checks reported/.test(t));
     const glines = fs.existsSync(guardLog) ? fs.readFileSync(guardLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l)) : [];
     const gl = glines.filter((e) => /continue|autocheck/.test(e.kind)).map((e) => e.kind + ': ' + String(e.msg).slice(0, 160));
     assert.ok(cont.length >= 1, 'guard sent a continue after the stop with a broken build: ' + seen.map(lastUser).map((t) => t.slice(0, 80)).join(' | ') + ' || ' + gl.join(' || '));

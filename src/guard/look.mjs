@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { lookActionNote } from './desktop.mjs';
 
 export const LOOK_PROMPT = 'You are the eyes of a developer who cannot see the screen. This is a screenshot of the desktop app they are building. Describe it precisely: window title; every visible panel, list, table, button, slider and text (copy text exactly); sizes and positions (left/right/top, roughly how much of the window each area takes); colors. Then list EVERY problem you can see: overlapping elements (e.g. an image covering text), cut-off or unreadable text, lists or areas that are too small or empty although there is space, misaligned or missing controls, placeholder/garbage content, error messages or dialogs, a blank or black window. Be concrete and complete, no preamble.';
 
@@ -32,7 +33,7 @@ export function capture({ target = '', pid = 0, out }, timeoutMs = 30000) {
     let so = '';
     const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', PS1(), '-Target', String(target), '-Out', out, '-ProcId', String(pid || 0)], { windowsHide: true });
     const t = setTimeout(() => { try { ps.kill(); } catch {} resolve({ error: 'capture timed out' }); }, timeoutMs);
-    ps.stdout.on('data', (d) => { so += d; });
+    ps.stdout.setEncoding('utf8'); ps.stdout.on('data', (d) => { so += d; });
     ps.on('error', (e) => { clearTimeout(t); resolve({ error: e.message }); });
     ps.on('close', () => {
       clearTimeout(t);
@@ -43,7 +44,8 @@ export function capture({ target = '', pid = 0, out }, timeoutMs = 30000) {
 }
 
 /** PNG → popis od modelu s viděním přes czek-ai. */
-export async function describe(url, file, prompt, timeoutMs = 120000) {
+// czek-ai zkouší až 5 modelů po 30 s + seznam modelů 15 s (main.js visionDescribe) → čekat déle než on
+export async function describe(url, file, prompt, timeoutMs = 180000) {
   const img = 'data:image/png;base64,' + fs.readFileSync(file).toString('base64');
   const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ images: [img], prompt }), signal: AbortSignal.timeout(timeoutMs) });
   const j = await r.json().catch(() => ({}));
@@ -61,6 +63,7 @@ export function lookTool(plug, ctx, o) {
     description: [
       'Look at the window of a running desktop app (screenshot) and get a precise description of what is on screen from a vision model, plus an answer to your question.',
       'Use it whenever you change a GUI app (native/egui/Tauri/Electron): build, start the app with the bash tool (it keeps running in the background), then call look with a concrete question, e.g. "Is any text covered by images? Does the track list fill the window? Is there an error dialog?".',
+      'It only takes a picture. To click, type or drag in a Tauri or Electron app use browser open app="<project folder or .exe>" instead.',
       'Fix what it reports and look again. Never tell the user a GUI works without having looked at it.',
       'The screenshot PNG is saved in the project (.czek/screenshots/) and its path is returned.',
     ].join('\n'),
@@ -80,9 +83,10 @@ export function lookTool(plug, ctx, o) {
         return 'Screen Recording is off for czek-ai. Turn it on for czek-ai in System Settings, Privacy & Security, Screen Recording, then call look again.';
       }
       if (shot.error) {
-        return `No visible window found for "${target}"${shot.error === 'not found' ? '' : ` (${shot.error})`}. Is the app running (start it with the bash tool), did it crash (read its log), or is the name different? Processes with windows now: ${(shot.windows || []).join(', ') || 'none'}.`;
+        return `No visible window found for "${target}"${shot.error === 'not found' ? '' : ` (${shot.error})`}. Is the app running (start it with the bash tool), did it crash (read its log), or is the name different? Processes with windows now: ${(shot.windows || []).join(', ') || 'none'}.${o.canDrive?.() ? ' For a Tauri or Electron project skip this: browser open app="<project folder>" starts it and lets you click and type in it.' : ''}`;
       }
-      const head = `Screenshot of "${shot.title}" (${shot.process}, ${shot.width}×${shot.height} px, ${shot.method}) saved as ${shot.file}.`;
+      const acted = o.canDrive?.() ? lookActionNote(args.question) : '';
+      const head = `Screenshot of "${shot.title}" (${shot.process}, ${shot.width}×${shot.height} px, ${shot.method}) saved as ${shot.file}.${acted ? '\n' + acted : ''}`;
       const url = (o.visionUrl || (() => process.env.CZEK_VISION_URL))();
       if (!url) return `${head}\nNo vision model is available in this app, so nobody can describe it. If your model can read images, open the PNG with the read tool.`;
       const q = String(args.question || '').trim();

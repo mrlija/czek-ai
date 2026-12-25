@@ -3,6 +3,8 @@ import { acceptance, isContinuation, messageSessionID } from './acceptance.mjs';
 // czek-guard: plugin OpenCode proti smyčkám a drobení editů (logika v guard-core.mjs).
 // Pozor: OpenCode zavolá KAŽDÝ export souboru pluginu jako plugin → tady smí být jen jeden export.
 import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import { Guard, SHELL_ENV, announcesNext } from './guard-core.mjs';
 import { autoCheck, CompilerEvidence } from './autocheck.mjs';
@@ -13,6 +15,7 @@ import { designTool, htmlBoardsReady } from './design.mjs';
 import { brainstormTool } from './brainstorm.mjs';
 import { cloneSiteTool } from './clonesite.mjs';
 import { browserTools } from './browser.mjs';
+import { desktopRoot, appArg, dragNote, portNote, hintNote, startNote, BuildClock, DeskTurn } from './desktop.mjs';
 import { webaiTool } from './webai.mjs';
 import { photosTool, siteTool } from './photos.mjs';
 import { baseCss, guide, pickCharacter } from './sitebase.mjs';
@@ -20,13 +23,24 @@ import { gameTool, inlineBase } from './game.mjs';
 import { pickPair, fontCss } from './fontpairs.mjs';
 import { saveReply, rescueText } from './rescue.mjs';
 import { codeModeTools } from './codemode.mjs';
-import { backgroundize, releaseLocks, pruneLogs, findLaunch } from './launch.mjs';
+import { toolGate } from './toolgate.mjs';
+import { wholeDisk, WHOLE_DISK_NOTE } from './wholedisk.mjs';
+import { wideKill, wideKillNote } from './widekill.mjs';
+import { wideDelete, wideDeleteNote } from './widedelete.mjs';
+import { reviewDue, reviewText, specFiles } from './review.mjs';
+import { isAction, isRisky } from './ask.mjs';
+import { isCode, testRun } from './testrun.mjs';
+import { shapeShell, editResult } from './shape.mjs';
+import { allowOwnDirs, backgroundize, releaseLocks, pruneLogs, findLaunch } from './launch.mjs';
 import { loadPresets, presetBlock, presetSkillsBlock, isTitleRequest, loadExtras, extrasOf, extraBlock, outputRules } from './presets.mjs';
 import { cssTool, cssFindTool, cssConditionsTool } from './css-tool.mjs';
-import { loadTeacher, sessionState, stripKit, hasKit, onBlock, OFF_BLOCK } from './teacher.mjs';
+import { PENDING_MS, loadTeacher, sessionState, stripKit, hasKit, onBlock, OFF_BLOCK } from './teacher.mjs';
 import { originNote } from './origin.mjs';
 import { compactSkillList, dropSkillIntro } from './skilllist.mjs';
-import { trimToolOutputs } from './trim.mjs';
+import { BlindWrites } from './blind-write.mjs';
+import { SameOutput } from './same-output.mjs';
+import { readManyTool, readOnly, singleReads, isEdit, STREAK_NOTE, EDIT_STREAK_NOTE } from './readmany.mjs';
+import { trimCut, trimToolOutputs, trimReasoning } from './trim.mjs';
 import { toolDescHook } from './tooldesc.mjs';
 import { basePromptTrim } from './baseprompt.mjs';
 import { omission, OMIT_TEXT, lazyEnding, LAZY_TEXT } from './lazy.mjs';
@@ -34,6 +48,12 @@ import { parseRalph, promisedDone, roundText, STOP_TAG } from './ralph.mjs';
 import { zenTierRouter } from './zen-tiers.mjs';
 import { webCheck, webText, MAX_ROUNDS } from './webcheck.mjs';
 import { taskKind, isInternalPrompt, isQuestion } from './task-kind.mjs';
+import { keepRequest } from './keep-request.mjs';
+import { fixArgs } from './args.mjs';
+import { fixEdit } from './edit-fix.mjs';
+import { noSnapshot } from './big-dir.mjs';
+import { LazySnapshots, Shots, savePart } from './snapshots.mjs';
+import { asksToStart, START_TEXT, repeatedComplaint, complaintNote } from './user-signals.mjs';
 import { editHints } from './edit-hint.mjs';
 import { isClaude55Plus, stripLegacyForClaude55, CLAUDE_55_PROFILE } from './claude55.mjs';
 
@@ -67,9 +87,13 @@ const guardOf = (id, opts, directory) => {
 /** @type {import('@opencode-ai/plugin').Plugin} */
 export const CzekGuard = async (ctx, options) => {
   const opts = options && typeof options === 'object' ? options : {};
+  const userSaid = new Map(); // sessionID → poslední vlastní zpráva uživatele (widekill.mjs)
   const pending = new Map(); // session+callID → args a vlastnictví kontroly před editem
   const pendingKey = (sessionID, callID) => JSON.stringify([sessionID, callID]);
   let compilerBeforeSeen = false;
+  // projekty Tauri/Electron: tažení, které v okně nefunguje, zbytečná sestavení, neprohlédnuté okno (desktop.mjs)
+  const desk = opts.desktop !== false && process.env.CZEK_DESKTOP !== '0' ? { turn: new DeskTurn(), builds: new BuildClock(opts.slowBuildMs), told: new Set() } : null;
+  let releaseBrowserApp = null, browserAppOpen = () => ''; // appka otevřená nástrojem browser (drží svůj .exe)
   const lastApp = new Map(); // sessionID → název procesu appky spuštěné naposledy (výchozí cíl nástroje look)
   const appName = (exe) => String(exe || '').replace(/\\/g, '/').split('/').pop().replace(/\.exe$/i, '');
   // build / instalace závislostí: výchozí limit nástroje bash je 120 s. Release build Tauri trval 100–300 s → OpenCode
@@ -81,6 +105,24 @@ export const CzekGuard = async (ctx, options) => {
   // OpenCode zavře nečinné spojení po pár sekundách; první požadavek po pauze pak skončí ECONNRESET a výzva by se ztratila
   // (19. 12.: kontrola webu našla chybu, model se to nedozvěděl). Zavřené spojení nic nepřijalo → bezpečně zopakovat.
   const sendPrompt = async (o) => { for (let go = 0; ; go++) { try { return await ctx?.client?.session?.promptAsync?.(o); } catch (e) { if (go > 2 || !/ECONNRESET|socket connection was closed|ECONNREFUSED|EPIPE/i.test(`${e?.code} ${e?.message || e}`)) throw e; await new Promise((r) => setTimeout(r, 250 * (go + 1))); } } };
+  const history = async (id) => { try { const r = await ctx?.client?.session?.messages?.({ path: { id } }); return Array.isArray(r) ? r : r?.data ?? null; } catch { return null; } };
+  // snímky složky na pozadí místo tří focení v každém kroku (snapshots.mjs)
+  const snaps = opts.lazySnapshots !== false && process.env.CZEK_LAZY_SNAP !== '0' && ctx?.project?.vcs === 'git' && ctx.project.id && ctx.worktree && ctx.directory
+    ? new LazySnapshots({ shots: new Shots({ directory: ctx.directory, worktree: ctx.worktree, projectID: ctx.project.id }), save: savePart(ctx), log: (kind, text, data) => glog(kind, data?.session ? `relace ${data.session}: ${text}` : text, data) }) : null;
+  const putRequestBack = keepRequest(history, { isInternal: isInternalPrompt, isContinuation });
+  // „záložky stále nejdou přesouvat“: poznámka ke zprávě, ať model nejdřív najde, proč minulá oprava nezabrala (user-signals.mjs)
+  const noteForComplaint = async (id, messageID) => {
+    const all = (await history(id) || []).filter((m) => m?.info?.id !== messageID);
+    const said = (m) => (m.parts || []).filter((p) => p?.type === 'text' && !p.synthetic).map((p) => p.text || '').join('\n').trim();
+    const replies = all.filter((m) => m?.info?.role === 'assistant' && !m.info.summary);
+    if (!replies.some((m) => (m.parts || []).some((p) => p?.type === 'tool'))) return ''; // nic se ještě nezkoušelo opravit
+    const claim = replies.map(said).filter(Boolean).pop() || '';
+    const earlier = all.filter((m) => m?.info?.role === 'user').map(said).filter((t) => t && !isInternalPrompt(t) && repeatedComplaint(t));
+    // desktopová appka, na které se v chatu pracuje → zkoušet přímo v jejím okně
+    const files = replies.slice(-60).flatMap((m) => (m.parts || []).filter((p) => p?.type === 'tool' && /^(?:edit|write|multiedit)$/.test(p.tool)).map((p) => p.state?.input?.filePath)).filter((f) => typeof f === 'string');
+    const d = desk && tools.browser ? files.reverse().map((f) => desktopRoot(path.resolve(ctx?.directory || process.cwd(), f))).find(Boolean) : null;
+    return complaintNote({ claim: claim.slice(-300), earlier, look: !!tools.look, browser: !!tools.browser, app: d ? appArg(ctx?.directory, d.root) : '' });
+  };
   const webTurn = new Map(); // sessionID → { at, text, rounds, last, running } od poslední zprávy uživatele
   const finishWeb = async (id, la) => {
     const w = webTurn.get(id);
@@ -98,12 +140,12 @@ export const CzekGuard = async (ctx, options) => {
       if (!bad.length) { oneFile(); return; }
       if (sig === w.last) { oneFile(); glog('webcheck-stop', `relace ${id}: stejné chyby i po opravě → dál nevyzývám`, { session: id }); return; }
       w.last = sig; w.rounds++;
-      const text = webText(r.pages, w.rounds);
-      const own = (guardSent.get(id) || []).filter((g) => Date.now() - g.at < 600000).slice(-4);
-      guardSent.set(id, [...own, { text, at: Date.now() }]);
+      const text = webText(r.pages, w.rounds); skipReview(id); // opravy podle téhle kontroly už další kontrolu nespustí
+      remember(id, text);
       await sendPrompt({ path: { id }, body: { parts: [{ type: 'text', text }], ...(la.providerID && la.modelID ? { model: { providerID: la.providerID, modelID: la.modelID } } : {}), ...(la.agent ? { agent: la.agent } : {}) } });
     } catch (e) { glog('webcheck-error', `kontrola webu relace ${id} selhala: ${e?.message || e}`, { session: id }); } finally { w.running = false; }
   };
+  const dollars = new Map(); // volání edit se zdvojenými $ → { from: co napsal model, to: co dostal nástroj }
   const failedSeen = new Set(); // callID chyb, které už guard započítal (událost přijde i vícekrát)
   // Nekonečné opakování: OpenCode 1.19.5 zkouší „opakovatelnou“ chybu (429/5xx) bez horní hranice.
   // Živě 13. 11.: Z.ai GLM Flash vracel 529 „[1305] The service may be temporarily overloaded“ a relace
@@ -187,7 +229,7 @@ export const CzekGuard = async (ctx, options) => {
       w.timer = null;
       if (zenAborted.has(id) || w.tools.size > 0) return;
       zenAborted.add(id);
-      nativeTiers.slow(modelID, ZEN_WATCHDOG_MS);
+      nativeTiers.slow(modelID);
       const sec = Math.round(ZEN_WATCHDOG_MS / 1000);
       zenFail.set(id, `Zen model ${modelID} exceeded ${sec}s step limit`);
       glog('zen-watchdog-abort', `relace ${id}: Zen model ${modelID} trvá přes ${sec} s → krátká pauza 3 min a přechod na ${(route?.fallback || ZEN_FALLBACK).modelID}`, { session: id, model: modelID, ms: ZEN_WATCHDOG_MS });
@@ -218,8 +260,7 @@ export const CzekGuard = async (ctx, options) => {
     const t = setTimeout(() => {
       resumeTimers.delete(id); resumeCount.set(id, n + 1);
       const text = RESUME_TEXT(why);
-      const now = Date.now();
-      guardSent.set(id, [...(guardSent.get(id) || []).filter((g) => now - g.at < 600000).slice(-4), { text, at: now }]);
+      remember(id, text);
       sendPrompt({ path: { id }, body: { parts: [{ type: 'text', text }], model, ...(agent ? { agent } : {}) } }).catch((e) => glog('continue-error', `pokračování relace ${id} po přetížení selhalo: ${e?.message || e}`, { session: id }));
     }, resumeWaits[n] * 1000);
     t.unref?.();
@@ -236,17 +277,25 @@ export const CzekGuard = async (ctx, options) => {
   // Slíbil, ale nic neudělal: uživatel zadal úkol („udělej mi web“), model napsal „jasně, tady to máš“ / „hotovo“
   // (nebo kód jen do chatu) a skončil bez jediného nástroje → v projektu nic nevzniklo. Hlášení 25. 11. (kamarád
   // uživatele: po odmítnuté první zprávě druhá „udělej web“ → „jasně“ a konec). Jednou za zadání uživatele.
-  const ACTION_ASK = /(?:^|[^\p{L}])(?:ud[eě]lej|vytvo[rř]|napi[sš]|naprogramuj|nak[oó]duj|postav|p[rř]idej|oprav|uprav|p[rř]ed[eě]lej|vygeneruj|nainstaluj|spus[tť]|dod[eě]lej|make|create|build|write|add|fix|implement|generate|code|refactor|install)(?![\p{L}])/iu;
+  // co je úkol, pozná ask.mjs (isAction)
   const PROMISE = /tady (to )?(m[aá][sš]|je)|hotovo|jasn[eě]|vytvo[rř](il|ím|im)|ud[eě]l(al|ám|am)|p[rř]ipravil|nap[ií][sš](u|e)|here('s| is| you go)|i('ll| will) (now )?(create|build|make|write|add|fix)|let me|sure|done|i('ve| have) (created|built|made|written|added|fixed)|```/i;
   const REFUSE = /neud[eě]l[aá]m|nem[uů][zž]u|nemohu|nepom[uů][zž]u|can'?t help|cannot|won'?t|i'?m (not able|unable)|unable to/i;
   const PROMISED_TEXT = 'You answered as if the task was done (or showed code in the chat), but you did not call any tool, so nothing was created or changed in the project. Do the task now with your tools: write/edit the files and run what is needed. If you truly need something from the user first, ask one concrete question.';
   const ANNOUNCED_TEXT = 'You announced the next step but ended your reply without calling a tool, so the task stopped unfinished. Do that step now with your tools and keep going until everything the user asked for exists and is checked.';
-  const askOf = new Map(); // sessionID → { action: zadání uživatele je úkol, tool: v tomto kole proběhl nástroj, sent }
+  // zadání, u kterého se má model nejdřív zeptat nebo jen navrhnout → otázku „můžu začít?“ nechat na uživateli
+  const WANTS_PLAN = /(?<!\p{L})(?:pl[aá]n(?!et)|nejd[rř][ií]v|nejprve|zeptej|ptej se|po[cč]kej|schv[aá]l|odsouhlas|jen navrhni|zat[ií]m ne)|brainstorm|\bplan\b|\bask me\b|before you|\bwait\b|don'?t (?:start|implement|code)|\bproposal\b|\bapprov/iu;
+  const WRITES = /^(?:write|edit|multiedit|apply_patch|patch|site_start|game_start|clone_site|design)$/;
+  const askOf = new Map(); // sessionID → { action: zadání uživatele je úkol, tool: v tomto kole proběhl nástroj, wrote: něco už změnil, plan, sent }
   // IT 17 (nález IT 16 / běh 0715): zprávy, které guard sám odeslal (autoContinue). OpenCode je zpracuje
   // jako nové zprávy a chat.message na ně jinak přepíše askOf — TEXT continuationů obsahuje „Make the
-  // call again…“ → ACTION_ASK=true a odpověď modelu „Hotovo…“ po nich spustila falešnou větev promised
+  // call again…“ → isAction=true a odpověď modelu „Hotovo…“ po nich spustila falešnou větev promised
   // (3. request providera). Tyto zprávy proto askOf nenastavují (prefixový regex níže zůstává fallback).
   const guardSent = new Map(); // sessionID → [{ text, at }]
+  const remember = (id, text) => { // jediné místo zápisu, ať meze platí pro všechny výzvy guardu
+    const now = Date.now();
+    guardSent.set(id, [...(guardSent.get(id) || []).filter((g) => now - g.at < 600000).slice(-4), { text, at: now }]);
+    if (guardSent.size > 200) guardSent.delete(guardSent.keys().next().value);
+  };
   const ralph = new Map(); // sessionID → { task, max, round } smyčka z příkazu /ralph (ralph.mjs)
   const omitBlocks = new Map(); // „relace|soubor“ → kolikrát odmítnutý zástupný komentář (lazy.mjs)
   const ralphNext = (id, la, text) => {
@@ -259,8 +308,7 @@ export const CzekGuard = async (ctx, options) => {
     if (!m?.providerID || !m.modelID) return end('ralph-skip', 'neznám model, nemám jak pokračovat');
     loop.round += 1;
     const next = roundText(loop);
-    const now = Date.now();
-    guardSent.set(id, [...(guardSent.get(id) || []).filter((g) => now - g.at < 600000).slice(-4), { text: next, at: now }]);
+    remember(id, next);
     glog('ralph-round', `relace ${id}: ${loop.round}. kolo z ${loop.max}`, { session: id, round: loop.round });
     setTimeout(() => { sendPrompt({ path: { id }, body: { parts: [{ type: 'text', text: next }], model: { providerID: m.providerID, modelID: m.modelID }, ...(m.agent ? { agent: m.agent } : {}) } }).catch((e) => glog('continue-error', `další kolo smyčky v relaci ${id} selhalo: ${e?.message || e}`, { session: id })); }, 300);
   };
@@ -272,12 +320,28 @@ export const CzekGuard = async (ctx, options) => {
   let trimLogged = false;
   let baseTrimLogged = false;
   const footYearSeen = new Set(); // „relace|soubor“ – poznámka o roku v patičce jen jednou (footyear.mjs)
+  const gate = toolGate(opts.toolgateFile || path.join(/[\\/]src[\\/]guard$/.test(path.dirname(fileURLToPath(import.meta.url))) ? os.tmpdir() : path.dirname(fileURLToPath(import.meta.url)), 'toolgate.json')); // testy ze zdrojáků do nich nic nepíšou
   const teacherFile = opts.teacherFile; // jen pro testy (jinak teacher.json vedle pluginu)
   const teacherAdopted = new Map(); // sessionID → stav z přepnutí v rozepsaném chatu (pending)
   const teacherSeen = new Map(); // sessionID → naposledy použitý stav (log jen při změně)
   const extrasFile = opts.extrasFile; // jen pro testy (jinak preset-extras.json vedle pluginu)
   const extrasAdopted = new Map(); // sessionID → přidané presety z rozepsaného chatu (pending)
   const extrasSeen = new Map(); // sessionID → naposledy zalogovaná kombinace
+  // Kontrola proti zadání (review.mjs): jednou na zadání, ne u podagenta (jeho výsledek posoudí nadřízená relace)
+  const REVIEW = opts.review !== false && process.env.CZEK_FINISH_REVIEW !== '0';
+  const skipReview = (id) => { const a = askOf.get(id); if (a && !a.reviewed) a.reviewed = { writes: a.writes?.size || 0, calls: a.calls?.size || 0 }; };
+  const finishReview = async (id, la, ask, see) => {
+    if (!la?.providerID || !la.modelID) return false;
+    const request = webTurn.get(id)?.text || userSaid.get(id) || '';
+    let info = null; try { const s = await ctx?.client?.session?.get({ path: { id } }); info = s?.data ?? s; } catch {}
+    if (!request || info?.parentID || askOf.get(id) !== ask || ask.reviewed) return false; // mezitím přišla nová zpráva
+    ask.reviewed = { writes: ask.writes?.size || 0, calls: ask.calls?.size || 0 };
+    const files = specFiles(request, info?.directory || ctx?.directory), text = reviewText({ request, files, see, test: ask.test });
+    glog('review', `relace ${id}: práce hotová (${ask.reviewed.writes} zápisů, ${ask.reviewed.calls} volání${ask.test?.state === 'fail' ? ', poslední testy neprošly' : ''}) → posílám kontrolu proti zadání`, { session: id, ...ask.reviewed, files });
+    remember(id, text);
+    setTimeout(() => { sendPrompt({ path: { id }, body: { parts: [{ type: 'text', text }], model: { providerID: la.providerID, modelID: la.modelID }, ...(la.agent ? { agent: la.agent } : {}) } }).catch((e) => glog('continue-error', `kontrola relace ${id} selhala: ${e?.message || e}`, { session: id })); }, 300);
+    return true;
+  };
   const autoContinue = (id, la, why = 'length') => {
     if (!la.providerID || !la.modelID) return;
     const now = Date.now();
@@ -303,7 +367,9 @@ export const CzekGuard = async (ctx, options) => {
     const errs = broken.count(id);
     glog('continue', why === 'rescue' ? `relace ${id}: stránka z chatu uložena → posílám pokračování` : why === 'promised' ? `relace ${id}: model odpověděl, jako by úkol udělal, ale nezavolal žádný nástroj → posílám výzvu udělat ho opravdu (${recent.length + 1}. za 10 min)`
       : why === 'announced' ? `relace ${id}: model oznámil další krok, ale skončil bez nástroje → posílám výzvu pokračovat (${recent.length + 1}. za 10 min)`
+      : why === 'start' ? `relace ${id}: model dostal úkol, nic neudělal a ptá se, jestli smí začít → posílám, že ano (${recent.length + 1}. za 10 min)`
       : why === 'lazy' ? `relace ${id}: model kus práce přehodil na uživatele („${la.lazyPhrase}“) → posílám výzvu to dodělat (${recent.length + 1}. za 10 min)`
+      : why === 'desktop' ? `relace ${id}: model změnil okno desktopové appky a nepodíval se na něj → posílám výzvu vyzkoušet ho (${recent.length + 1}. za 10 min)`
       : why === 'tooltext' ? `odpověď relace ${id} obsahovala volání nástroje jako text → posílám výzvu zavolat ho správně (${recent.length + 1}. za 10 min)`
       : why === 'zen' ? `free model Zen v relaci ${id} skončil (${la.zenWhy}) → pokračuji na ${model.providerID}/${model.modelID} (${recent.length + 1}. za 10 min)`
       : why === 'stalled' ? `model v relaci ${id} zmlkl uprostřed odpovědi (závod modelů krok ukončil) → posílám pokračování (${recent.length + 1}. za 10 min)`
@@ -311,11 +377,9 @@ export const CzekGuard = async (ctx, options) => {
       : why === 'compaction' ? `relace ${id} po kompresi (falešné přetečení, syntetická zpráva vypnuta) zůstala stát → posílám pokračování se shrnutím (${recent.length + 1}. za 10 min)`
       : why === 'broken' ? `relace ${id} skončila, ale neověřené opravy kompilátoru (${errs} hlášených chyb) → posílám pokračování (${recent.length + 1}. za 10 min)`
         : `odpověď relace ${id} skončila limitem výstupu → posílám pokračování (${recent.length + 1}. za 10 min)`, { session: id, ...model, agent: la.agent, count: recent.length + 1, why, ...(why === 'broken' ? { errors: errs } : {}) });
-    const text = why === 'rescue' ? rescueText(la.savedAs) : why === 'zen' ? ZEN_TEXT(la.zenWhy, model.modelID) : why === 'promised' ? PROMISED_TEXT : why === 'announced' ? ANNOUNCED_TEXT : why === 'lazy' ? LAZY_TEXT(la.lazyPhrase) : why === 'tooltext' ? TOOLTEXT_TEXT : why === 'broken' ? BROKEN_TEXT(errs) : why === 'stalled' ? STALLED_TEXT : why === 'toolval' ? TOOLVAL_TEXT : why === 'compaction' ? COMPACTION_TEXT : CONTINUE_TEXT;
+    const text = why === 'rescue' ? rescueText(la.savedAs) : why === 'zen' ? ZEN_TEXT(la.zenWhy, model.modelID) : why === 'promised' ? PROMISED_TEXT : why === 'announced' ? ANNOUNCED_TEXT : why === 'start' ? START_TEXT : why === 'lazy' ? LAZY_TEXT(la.lazyPhrase) : why === 'tooltext' ? TOOLTEXT_TEXT : why === 'broken' ? BROKEN_TEXT(errs) : why === 'stalled' ? STALLED_TEXT : why === 'toolval' ? TOOLVAL_TEXT : why === 'compaction' ? COMPACTION_TEXT : why === 'desktop' ? la.deskText : CONTINUE_TEXT;
     // zprávu, kterou guard sám odesílá, si zapamatuj: chat.message na ni nesmí přepsat askOf (IT 17)
-    const own = (guardSent.get(id) || []).filter((g) => now - g.at < 600000).slice(-4);
-    guardSent.set(id, [...own, { text, at: now }]);
-    if (guardSent.size > 200) guardSent.delete(guardSent.keys().next().value);
+    remember(id, text);
     // až po doběhnutí obsluhy události; promptAsync jen odešle zprávu a hned vrátí (neblokuje hook)
     setTimeout(() => { sendPrompt({ path: { id }, body: { parts: [{ type: 'text', text }], model, ...(la.agent ? { agent: la.agent } : {}) } }).catch((e) => glog('continue-error', `pokračování relace ${id} selhalo: ${e?.message || e}`, { session: id })); }, 300);
   };
@@ -342,8 +406,7 @@ export const CzekGuard = async (ctx, options) => {
     loopNudge.delete(id);
     const la = lastModel.get(id) || lastAsst.get(id);
     if (!la?.providerID || !la.modelID) return;
-    const now = Date.now();
-    guardSent.set(id, [...(guardSent.get(id) || []).filter((g) => now - g.at < 600000).slice(-4), { text, at: now }]);
+    remember(id, text);
     setTimeout(() => { sendPrompt({ path: { id }, body: { parts: [{ type: 'text', text }], model: { providerID: la.providerID, modelID: la.modelID }, ...(la.agent ? { agent: la.agent } : {}) } }).catch((e) => glog('continue-error', `výzva po smyčce v relaci ${id} selhala: ${e?.message || e}`, { session: id })); }, 300);
   };
   glog('start', `plugin načten pro ${ctx?.directory || '?'}`, { options: opts });
@@ -357,6 +420,13 @@ export const CzekGuard = async (ctx, options) => {
   const effort = opts.reasoningEffort ?? 'medium';
   // glob/grep přes rg bez node_modules (search.mjs); search:false vypne
   const tools = opts.search === false ? {} : await searchTools(ctx).catch(() => ({}));
+  // read_many: víc čtení a hledání jedním voláním (readmany.mjs); readMany:false nebo CZEK_READ_MANY=0 vypne
+  const sameOut = opts.sameOutput !== false && process.env.CZEK_SAME_OUTPUT !== '0' ? new SameOutput() : null; // same-output.mjs
+  const blind = opts.blindWrite !== false && process.env.CZEK_BLIND_WRITE !== '0' ? new BlindWrites() : null; // blind-write.mjs
+  const readStreak = new Map(); // relace → kolik posledních kroků bylo jediné čtení (záporně: jediná úprava)
+  const stepCalls = new Map(); // relace → kolik nástrojů už zavolala tahle zpráva
+  const many = opts.readMany !== false && process.env.CZEK_READ_MANY !== '0';
+  if (many) { const plug = await loadPluginApi().catch(() => null); if (plug?.tool?.schema) tools.read_many = readManyTool(plug, ctx, { grep: tools.grep || null }); }
   if (opts.css !== false && ctx.directory) {
     const plug = await loadPluginApi().catch(() => null);
     if (plug?.tool?.schema) {
@@ -380,7 +450,7 @@ export const CzekGuard = async (ctx, options) => {
   // look: snímek okna appky + popis od modelu s viděním (look.mjs); look:false vypne
   if (opts.look !== false && (process.platform === 'win32' || process.platform === 'darwin')) {
     const plug = await loadPluginApi().catch(() => null);
-    if (plug?.tool?.schema) tools.look = lookTool(plug, ctx, { lastApp: (id) => lastApp.get(id) || null });
+    if (plug?.tool?.schema) tools.look = lookTool(plug, ctx, { lastApp: (id) => lastApp.get(id) || null, canDrive: () => !!tools.browser });
   }
   // design: plátno czek-ai (design.mjs); design:false vypne. Jen když běží v czek-ai (CZEK_DESIGN_URL) nebo v testu.
   if (opts.design !== false && (process.env.CZEK_DESIGN_URL || opts.designUrl)) {
@@ -412,7 +482,7 @@ export const CzekGuard = async (ctx, options) => {
     if (plug?.tool?.schema) {
       const bt = browserTools(plug, ctx, { browserUrl: () => opts.browserUrl || process.env.CZEK_BROWSER_URL });
       Object.assign(tools, bt.tools);
-      browserBudget = bt.budget;
+      browserBudget = bt.budget; releaseBrowserApp = bt.releaseApp; browserAppOpen = bt.appOpen;
     }
   }
   // web_ai: prompt odešle zdarma chatu na webu (Web AI, src/webai/control.js → race proxy /czek/webai); webai:false vypne.
@@ -440,6 +510,9 @@ export const CzekGuard = async (ctx, options) => {
   }
   return {
     ...(Object.keys(tools).length ? { tool: tools } : {}),
+    // každá otevřená složka má vlastní instanci: velká nebo plná cizích repozitářů → bez snímků (big-dir.cjs)
+    config: async (cfg) => { allowOwnDirs(cfg); try { if (noSnapshot(cfg, ctx?.directory)) glog('snapshot', `snímky vypnuté, zdržovaly by: ${ctx.directory}`, { dir: ctx.directory }); } catch (e) { glog('snapshot-error', String(e?.message || e), {}); } snaps?.config(cfg); },
+    'experimental.text.complete': async (input) => { await snaps?.text(input.sessionID, input.messageID); },
     'chat.headers': async (input, output) => {
       if (['czek-puter', 'czek-free-llm-router'].includes(input.model?.providerID) &&
           lastModel.get(input.sessionID)?.providerID !== input.model.providerID) {
@@ -460,17 +533,24 @@ export const CzekGuard = async (ctx, options) => {
     },
     // nová zpráva uživatele → počty „za úkol“ od nuly
     'chat.message': async (input, output) => {
+      snaps?.message(input?.sessionID, output?.message?.id);
       const said = (output?.parts || []).filter(p => p?.type === 'text' && !p.synthetic).map(p => p.text || '').join(' ').trim();
       const fromGuard = !!said && (guardSent.get(input?.sessionID) || []).some(g => Date.now() - g.at < 600000 && (said === g.text || said.startsWith(g.text.slice(0, 80))));
       const ownText = fromGuard || isInternalPrompt(said);
+      if (said && !ownText) { userSaid.set(input.sessionID, said); if (userSaid.size > 300) userSaid.delete(userSaid.keys().next().value); }
       const continuing = isContinuation(said);
       const fresh = !!said && !ownText && !continuing;
       const request = fresh ? taskKind(said) : null;
+      // jen nástroje, které chat potřebuje (definice jdou s každým krokem, toolgate.mjs)
+      if (output?.message && input?.sessionID) {
+        const now = gate.apply(input.sessionID, output.message, ownText ? '' : said, { fresh, kind: request?.id || null, presetId: presets[input.agent]?.id || request?.preset || null, dir: ctx?.directory || null });
+        if (now) glog('toolgate', `relace ${input.sessionID}: skupiny nástrojů ${now.join(', ') || 'základ'}`, { session: input.sessionID, groups: now });
+      }
       // stav překladu jen z editů v tomto kole (dotaz uživatele bez editů → žádné pokračování „oprav build“)
       if (input?.sessionID) {
         const own = (output?.parts || []).some((p) => p?.type === 'text' && String(p.text || '').startsWith(LOOP_PREFIX));
         if (!own) loopNudge.delete(input.sessionID); // uživatel napsal sám → naši výzvu už neposílat
-        guardOf(input.sessionID, opts, ctx.directory).userTurn(own); lastAsst.delete(input.sessionID); broken.clear(input.sessionID); browserBudget?.userTurn(input.sessionID); webaiBudget?.userTurn(input.sessionID);
+        guardOf(input.sessionID, opts, ctx.directory).userTurn(own); lastAsst.delete(input.sessionID); toolvalSeen.delete(input.sessionID); broken.clear(input.sessionID); browserBudget?.userTurn(input.sessionID); webaiBudget?.userTurn(input.sessionID);
       }
       if (input?.sessionID && input.model?.providerID && input.model?.modelID) { lastModel.set(input.sessionID, { providerID: input.model.providerID, modelID: input.model.modelID, agent: input.agent }); if (lastModel.size > 200) lastModel.delete(lastModel.keys().next().value); }
       if (input?.sessionID && resumeTimers.has(input.sessionID)) {
@@ -506,11 +586,22 @@ export const CzekGuard = async (ctx, options) => {
           }
         }
         if (said && !ownText) {
-          const action = continuing ? !!askOf.get(input.sessionID)?.action : ACTION_ASK.test(said);
-          askOf.set(input.sessionID, { action, tool: false, sent: false });
+          const action = continuing ? !!askOf.get(input.sessionID)?.action : isAction(said) || repeatedComplaint(said); // „stále to nejde“ je taky úkol
+          const plan = continuing ? !!askOf.get(input.sessionID)?.plan : WANTS_PLAN.test(said);
+          askOf.set(input.sessionID, { action, tool: false, wrote: false, plan, sent: false, risky: isRisky(said) });
+        }
+        // uložená skrytá část zprávy: model ji má i v dalších krocích a po restartu, uživatel ji v chatu nevidí
+        if (fresh && opts.complaints !== false && process.env.CZEK_COMPLAINTS !== '0' && output?.message?.id && output.parts?.length && repeatedComplaint(said)) {
+          const note = await noteForComplaint(input.sessionID, output.message.id);
+          const last = output.parts[output.parts.length - 1];
+          if (note && typeof last?.id === 'string') {
+            output.parts.push({ id: last.id.slice(0, -4) + 'zzzz', sessionID: input.sessionID, messageID: output.message.id, type: 'text', synthetic: true, text: `\n\n<system-reminder>\n${note}\n</system-reminder>` });
+            glog('complaint', `relace ${input.sessionID}: uživatel píše, že oprava nezabrala → model má nejdřív najít proč`, { session: input.sessionID, said: said.slice(0, 200) });
+          }
         }
         if (said && !ownText && !said.startsWith(LOOP_PREFIX)) {
           const previous = continuing ? webTurn.get(input.sessionID) : null;
+          if (!continuing) desk?.turn.start(input.sessionID);
           webTurn.set(input.sessionID, { at: previous?.at ?? Date.now() - 1500, text: previous?.text ?? said, rounds: 0, last: '', running: false });
           if (webTurn.size > 200) webTurn.delete(webTurn.keys().next().value);
         }
@@ -529,7 +620,7 @@ export const CzekGuard = async (ctx, options) => {
       // pravidla učitele: rozepsaný chat přepnutý před 1. zprávou → stav převezme tahle relace
       if (input?.sessionID) {
         const t = loadTeacher(teacherFile);
-        if (t?.pending && sessionState(t, input.sessionID, teacherAdopted) === undefined && Date.now() - t.pending.at < 15 * 60e3) {
+        if (t?.pending && sessionState(t, input.sessionID, teacherAdopted) === undefined && Date.now() - t.pending.at < PENDING_MS) {
           teacherAdopted.set(input.sessionID, t.pending.on);
           if (teacherAdopted.size > 200) teacherAdopted.delete(teacherAdopted.keys().next().value);
         }
@@ -537,7 +628,7 @@ export const CzekGuard = async (ctx, options) => {
       // kombinace presetů: výběr v rozepsaném chatu → převezme první zpráva relace
       if (input?.sessionID) {
         const x = loadExtras(extrasFile);
-        if (x?.pending && !Object.prototype.hasOwnProperty.call(x.sessions, input.sessionID) && !extrasAdopted.has(input.sessionID) && Date.now() - x.pending.at < 15 * 60e3) {
+        if (x?.pending && !Object.prototype.hasOwnProperty.call(x.sessions, input.sessionID) && !extrasAdopted.has(input.sessionID) && Date.now() - x.pending.at < PENDING_MS) {
           extrasAdopted.set(input.sessionID, x.pending.extras);
           if (extrasAdopted.size > 200) extrasAdopted.delete(extrasAdopted.keys().next().value);
         }
@@ -577,15 +668,25 @@ export const CzekGuard = async (ctx, options) => {
     // Claude 5.5+: neupravovat dřívější zprávy (validace preserved thinking -> HTTP 400 na Opus 5.6).
     'experimental.chat.messages.transform': async (input, output) => {
       const sid = messageSessionID(input, output?.messages);
+      if (sid) snaps?.flush(sid);
+      if (many && sid) { stepCalls.delete(sid); readStreak.set(sid, singleReads(output?.messages) || -singleReads(output?.messages, isEdit)); // úpravy se záporným znaménkem
+        if (readStreak.size > 200) readStreak.delete(readStreak.keys().next().value); }
+      const back = await putRequestBack(output?.messages).catch((e) => { glog('keep-request-error', `zadání po zkrácení se nepovedlo vrátit: ${e?.message || e}`, { session: sid }); return null; });
+      if (back) glog('keep-request', `relace ${back.sessionID}: po zkrácení historie vrácena poslední zpráva uživatele (${back.chars} znaků, příloh ${back.files})`, { session: back.sessionID, chars: back.chars, files: back.files });
       const msgModel = output?.messages?.findLast?.((m) => m?.info?.modelID)?.info?.modelID;
-      if (isClaude55Plus(msgModel || lastModel.get(sid)?.modelID)) return;
+      // SameOutput a BlindWrites zprávy jen čtou → běží i tam, kde se dřívější zprávy upravovat nesmí (Claude 5.5+)
+      const watch = () => { if (sameOut && sid) sameOut.see(sid, output?.messages); if (blind && sid) blind.see(sid, output?.messages); };
+      if (isClaude55Plus(msgModel || lastModel.get(sid)?.modelID)) return watch();
       const guardNotes = (sid && guardSent.get(sid)) || [];
       const isInternal = text => isInternalPrompt(text)
         || guardNotes.some(note => text === note.text);
+      const cut = trimCut(output?.messages); // před poznámkami guardu, ať hranice závisí jen na skutečných výstupech
       acceptance(output?.messages, { isInternal });
       const hinted = editHints(output?.messages, { root: ctx?.directory });
       if (hinted) glog('edit-hint', `${sid ? `relace ${sid}` : 'edit-hint'}: přidán tip pro neúspěšný edit (${hinted}×)`, { session: sid || null, count: hinted });
-      const r = trimToolOutputs(output?.messages, undefined, { isInternal });
+      const r = trimToolOutputs(output?.messages, undefined, { isInternal, cut }), rs = trimReasoning(output?.messages, { cut });
+      r.trimmed += rs.trimmed; r.saved += rs.saved;
+      watch();
       if (r.trimmed && !trimLogged) { trimLogged = true; glog('trim', `starší výstupy nástrojů zkrácené: ${r.trimmed}, ušetřeno ${r.saved} znaků`, r); }
     },
     // preset relace: povinné skills + plán postupu na konec systémového promptu (titulek relace ne)
@@ -677,6 +778,10 @@ export const CzekGuard = async (ctx, options) => {
     // B6: popisy bash/compress/task (10 860 znaků dohromady) jsou verbose → zkrácené popisy stejné sémantiky.
     'tool.definition': async (input, output) => toolDescHook(input, output),
     'tool.execute.before': async (input, output) => {
+      await snaps?.before(input.sessionID, input.tool);
+      const fixed = fixArgs(input.tool, output?.args);
+      if (many) { stepCalls.set(input.sessionID, (stepCalls.get(input.sessionID) || 0) + 1); if (stepCalls.size > 200) stepCalls.delete(stepCalls.keys().next().value); }
+      if (fixed.length) glog('args', `relace ${input.sessionID}: ${input.tool} – opravené argumenty: ${fixed.join(', ')}`, { session: input.sessionID, tool: input.tool, fixed });
       if (lastModel.get(input.sessionID)?.providerID === 'czek-local' && ['task', 'web_ai'].includes(input.tool)) {
         throw new Error('This tool uses another AI model. Continue with the selected local model and the available tools.');
       }
@@ -686,14 +791,22 @@ export const CzekGuard = async (ctx, options) => {
           && (input.tool === 'site_start' || /\.(?:html?|css|scss|tsx|jsx|vue|svelte|astro)\b/i.test(
             output.args?.filePath || output.args?.file_path || output.args?.patchText || ''))) {
         canvas.reminded = true;
-        throw new Error('Before coding, use design draft with desktop and mobile boards and the actual copy (or design with action html for complete HTML+CSS converted into editable Desktop 1440 and Phone 390 layers), or draw in an existing FigCraft file with design batch. Preview both frames. For a from-scratch site, write your own CSS and skip site_start. If FigCraft is down, continue with original CSS.');
+        throw new Error('czek-ai: Before coding, use design draft with desktop and mobile boards and the actual copy (or design with action html for complete HTML+CSS converted into editable Desktop 1440 and Phone 390 layers), or draw in an existing FigCraft file with design batch. Preview both frames. For a from-scratch site, write your own CSS and skip site_start. If FigCraft is down, continue with original CSS.');
       }
       const compilerEdit = opts.autoCheck !== false && /^(edit|write|multiedit)$/.test(input.tool);
       if (compilerEdit) compilerBeforeSeen = true;
       const compilerTurn = compilerEdit ? broken.turn(input.sessionID) : null;
-      const pendingCall = { args: output.args, compilerTurn, widened: null };
+      // text, který model opsal o pár znaků jinak, dosadit podle souboru (jinak edit spadne a krok přijde vniveč)
+      const editFix = input.tool === 'edit' && opts.editFix !== false && process.env.CZEK_EDIT_FIX !== '0' ? fixEdit(output.args, ctx?.directory) : null;
+      if (editFix) glog('edit-fix', `relace ${input.sessionID}: edit ${output.args.filePath} – oldString dosazen podle souboru (${editFix.how}), řádky ${editFix.lines.join('–')}`, { session: input.sessionID, file: output.args.filePath, how: editFix.how });
+      const pendingCall = { args: output.args, compilerTurn, widened: null, editFix: editFix?.note };
       pending.set(pendingKey(input.sessionID, input.callID), pendingCall);
       if (pending.size > 200) pending.delete(pending.keys().next().value);
+      if (input.tool === 'bash' && wholeDisk(output.args?.command)) throw new Error(WHOLE_DISK_NOTE);
+      const killed = input.tool === 'bash' && wideKill(output.args?.command, userSaid.get(input.sessionID));
+      if (killed) { glog('widekill', `relace ${input.sessionID}: neprovedeno, ukončilo by každý ${killed}: ${output.args.command.slice(0, 200)}`, { session: input.sessionID, command: output.args.command }); throw new Error(wideKillNote(killed)); }
+      const wiped = input.tool === 'bash' && wideDelete(output.args?.command, { dir: output.args?.workdir || ctx.directory, said: userSaid.get(input.sessionID) });
+      if (wiped) { glog('widedelete', `relace ${input.sessionID}: neprovedeno, smazalo by ${wiped}: ${output.args.command.slice(0, 200)}`, { session: input.sessionID, command: output.args.command }); throw new Error(wideDeleteNote(wiped)); }
       const g = guardOf(input.sessionID, opts, ctx.directory);
       const cmdBefore = output.args?.command;
       if (g.widen(input.tool, output.args)) {
@@ -711,6 +824,12 @@ export const CzekGuard = async (ctx, options) => {
         const verdict = opts.loopStop === false ? null : g.loopVerdict();
         if (verdict) breakLoop(input.sessionID, verdict, input.tool, output.args);
         throw new Error(msg);
+      }
+      // cizí soubor, který model v chatu neviděl → jednou zastavit, podruhé pustit a původní uložit stranou
+      if (blind && input.tool === 'write') {
+        const b = blind.check(input.sessionID, output.args, ctx?.directory);
+        if (b?.block) { glog('blind-write', `relace ${input.sessionID}: zápis přes neotevřený soubor ${output.args.filePath} zastaven`, { session: input.sessionID, file: output.args.filePath }); throw new Error('czek-ai: ' + b.block); }
+        if (b?.backup) { pendingCall.backup = b.backup; glog('blind-write', `relace ${input.sessionID}: ${output.args.filePath} přepsán na druhý pokus, původní je v ${b.backup}`, { session: input.sessionID, file: output.args.filePath, backup: b.backup }); }
       }
       // zástupný komentář místo kódu by skutečný kód smazal → odmítnout (lazy.mjs); potřetí pustit, kdyby ho tam model chtěl
       if (opts.lazy !== false) {
@@ -730,6 +849,10 @@ export const CzekGuard = async (ctx, options) => {
       }
       // appka / dev server → na pozadí s logem (jinak nástroj visí do limitu 120 s a pak appku zabije), viz launch.mjs;
       // build / kopírování → nejdřív ukončit appky spuštěné v téže relaci (zamčený .exe)
+      if (input.tool === 'bash' && typeof output.args?.command === 'string') {
+        pendingCall.startedAt = Date.now(); pendingCall.typed = output.args.command;
+        if (releaseBrowserApp && /\b(?:build|cargo|cp|copy|mv|move|Copy-Item|electron-builder|dist)\b/.test(output.args.command)) await releaseBrowserApp(input.sessionID);
+      }
       if (input.tool === 'bash' && typeof output.args?.command === 'string' && opts.background !== false) {
         const orig = output.args.command;
         const bg = backgroundize(orig, { session: input.sessionID, cwd: output.args.workdir || ctx?.directory });
@@ -744,6 +867,20 @@ export const CzekGuard = async (ctx, options) => {
           if (rl) { output.args.command = rl; glog('release', `před příkazem ukončeny appky spuštěné na pozadí: ${orig}`, { session: input.sessionID, command: orig }); }
         }
       }
+      // s replaceAll volá OpenCode content.replaceAll(hledaný, newString): $$ $& $` $' by se tiše vyhodnotily jako
+      // náhradní vzory → zdvojit. Až úplně nakonec, ať kontroly výše i hash hlídače vidí text modelu.
+      const a = output.args;
+      if (input.tool === 'edit' && a?.replaceAll === true && a.oldString && typeof a.newString === 'string' && a.newString !== a.oldString) {
+        const from = a.newString;
+        let to = from.replace(/\$(?=[$&`'])/g, '$$$$');
+        if (to === a.oldString) to = from.replace(/\$/g, '$$$$'); // OpenCode by shodu s oldString odmítl
+        if (to !== from) {
+          a.newString = to;
+          pendingCall.dollars = from;
+          dollars.set(pendingKey(input.sessionID, input.callID), { from, to });
+          if (dollars.size > 200) dollars.delete(dollars.keys().next().value);
+        }
+      }
     },
     'tool.execute.after': async (input, output) => {
       const key = pendingKey(input.sessionID, input.callID);
@@ -754,6 +891,7 @@ export const CzekGuard = async (ctx, options) => {
       const compilerTurn = opts.autoCheck !== false && /^(edit|write|multiedit)$/.test(input.tool)
         ? (before ? before.compilerTurn : compilerBeforeSeen ? null : broken.turn(input.sessionID)) : null;
       pending.delete(key);
+      if (before?.dollars != null && args) args.newString = before.dollars;
       if (input.tool === 'design' && canvasDue.has(input.sessionID)) {
         const action = args?.action;
         const result = String(output.output || '');
@@ -804,6 +942,29 @@ export const CzekGuard = async (ctx, options) => {
         if (currentTurn) broken.record(input.sessionID, checked, compilerTurn);
         if (rep) note = appendGuardNote(note, rep);
       }
+      if (desk) {
+        const sid = input.sessionID;
+        const tell = (kind, text, about) => { // každé upozornění jednou za chat
+          if (!text || desk.told.has(sid + kind)) return;
+          if (desk.told.size > 500) desk.told.clear(); desk.told.add(sid + kind);
+          glog('desktop-' + kind, `relace ${sid}: upozornění k ${about}`, { session: sid, file: about });
+          note = appendGuardNote(note, text);
+        };
+        if (file && /^(read|edit|write|multiedit)$/.test(input.tool)) {
+          const abs = path.isAbsolute(file) ? file : path.resolve(ctx?.directory || process.cwd(), file);
+          const d = desktopRoot(abs);
+          if (d) {
+            if (tools.browser && !browserAppOpen(sid)) tell('hint', hintNote(d, ctx?.directory), d.root);
+            if (input.tool !== 'read') { desk.turn.edited(sid, abs, d); tell('drag', dragNote(abs, args, d), abs); tell('port', portNote(abs, args, d), abs); }
+          }
+        } else if (input.tool === 'look' && /^Screenshot of/.test(output.output || '')) desk.turn.looked(sid);
+        else if (input.tool === 'browser' && (/(?:^|\n)Opened the desktop app /.test(output.output || '') || (browserAppOpen(sid) && /^(?:act|shot|snapshot|eval)$/.test(args?.action)))) desk.turn.looked(sid, !/(?:^|\n)Opened the desktop app /.test(output.output || ''));
+        else if (input.tool === 'bash' && before?.startedAt) {
+          const slow = tools.browser ? desk.builds.after(sid, before.typed, Date.now() - before.startedAt, { cwd: args?.workdir, dir: ctx?.directory }) : '';
+          if (slow) { glog('desktop-build', `relace ${sid}: ${slow}`, { session: sid, command: before.typed }); note = appendGuardNote(note, slow); }
+          if (tools.browser) tell('start', startNote(before.typed, { cwd: args?.workdir, dir: ctx?.directory }), before.typed);
+        }
+      }
       // rok v patičce webu (© 2025 místo aktuálního roku) – footyear.mjs
       if (opts.footYear !== false && file) {
         const abs = path.isAbsolute(file) ? file : path.resolve(ctx?.directory || process.cwd(), file);
@@ -813,6 +974,23 @@ export const CzekGuard = async (ctx, options) => {
           note = appendGuardNote(note, fy);
         }
       }
+      // až po kontrolách výše (ty potřebují celý výstup): kratší výpis a co je po úpravě v souboru (shape.mjs)
+      if (typeof output.output === 'string') {
+        if (input.tool === 'bash') {
+          const shaped = shapeShell(output.output, args?.command);
+          if (shaped != null) { if (output.output.length - shaped.length > 2000) glog('shape', `výpis zkrácen o ${output.output.length - shaped.length} znaků`, { session: input.sessionID, from: output.output.length, to: shaped.length }); output.output = shaped; }
+        } else if (/^(edit|multiedit)$/.test(input.tool)) output.output += editResult(output.metadata?.diff, file);
+      }
+      const again = sameOut?.check(input.sessionID, input.tool, output.output);
+      if (again) { glog('same-output', `relace ${input.sessionID}: ${input.tool} vrátil totéž, co je v dotazu celé (${output.output.length} znaků) → jen odkaz`, { session: input.sessionID, tool: input.tool, chars: output.output.length }); output.output = again; }
+      // třetí (šestá…) zpráva po sobě s jediným čtením → připomenout read_many; zůstane v historii, začátek dotazu se nemění
+      const before3 = stepCalls.get(input.sessionID) > 1 ? 0 : readStreak.get(input.sessionID) || 0, streak = many && tools.read_many && readOnly(input.tool, args) ? Math.max(0, before3) + 1 : 0;
+      if (streak && streak % 3 === 0) { note = appendGuardNote(note, STREAK_NOTE(streak)); readStreak.set(input.sessionID, 0); }
+      // druhá, pátá… zpráva po sobě s jedinou povedenou úpravou → připomenout, že jich jde poslat víc najednou
+      const edits = many && isEdit(input.tool) ? Math.max(0, -before3) + 1 : 0;
+      if (edits % 3 === 2) { note = appendGuardNote(note, EDIT_STREAK_NOTE(edits, process.env.CZEK_EDIT_MANY !== '0' && /^(?:opencode-omniroute|bench)$/.test(lastModel.get(input.sessionID)?.providerID || ''))); readStreak.set(input.sessionID, 0); }
+      if (before?.backup) note = appendGuardNote(note, `The previous version was saved as ${before.backup}. Tell the user that the old file was replaced and where the copy is.`);
+      if (before?.editFix && input.tool === 'edit') note = appendGuardNote(note, before.editFix);
       if (note) glog('note', `poznámka modelu k ${input.tool}: ${note.replace(/<\/?system-reminder>/g, '').trim()}`, { session: input.sessionID, tool: input.tool, note });
       if (note && typeof output.output === 'string') output.output += note;
     },
@@ -821,6 +999,7 @@ export const CzekGuard = async (ctx, options) => {
     event: async ({ event }) => {
       if (event?.type === 'message.updated') {
         const m = event.properties?.info;
+        snaps?.info(m);
         // uživatel zmáčkl Stop (zastavení, které neudělal guard sám) → smyčka /ralph končí
         if (m?.role === 'assistant' && m.error?.name === 'MessageAbortedError' && ralph.has(m.sessionID) && !aborted.has(m.sessionID) && !zenAborted.has(m.sessionID) && !loopNudge.has(m.sessionID)) {
           ralph.delete(m.sessionID);
@@ -828,13 +1007,17 @@ export const CzekGuard = async (ctx, options) => {
         }
         // Zen selhal (limit, chyba, utnutý stream; ne zastavení uživatelem) → po doběhnutí pokračovat na tieru Max
         if (m?.role === 'assistant' && m.sessionID && m.providerID === 'opencode' && m.error && (m.error.name !== 'MessageAbortedError' || zenAborted.has(m.sessionID))) {
+          // přerušení od guardu (watchdog, retry) nese jen text přerušení → uložený důvod a chlazení nechat
+          const ours = m.error.name === 'MessageAbortedError';
           if (!zenFail.has(m.sessionID)) glog('zen-fail', `free model Zen ${m.modelID} v relaci ${m.sessionID} selhal: ${m.error?.data?.message || m.error?.name}`, { session: m.sessionID, model: m.modelID, error: m.error });
-          zenFail.set(m.sessionID, String(m.error?.data?.message || m.error?.name || 'error').replace(/\s+/g, ' ').slice(0, 200));
+          if (!ours || !zenFail.has(m.sessionID)) zenFail.set(m.sessionID, String(m.error?.data?.message || m.error?.name || 'error').replace(/\s+/g, ' ').slice(0, 200));
           if (nativeRoute.get(m.sessionID)?.modelID === m.modelID) nativeTiers.failed(m.modelID);
           if (zenFail.size > 200) zenFail.delete(zenFail.keys().next().value);
         }
         if (m?.role === 'assistant' && m.sessionID && m.finish && !m.error) {
           resumeCount.delete(m.sessionID);
+          // povedená odpověď vzniklá po chybě validace → opakovat už není co (jinak by idle poslal TOOLVAL_TEXT zbytečně)
+          if (!(m.time?.created < toolvalSeen.get(m.sessionID))) toolvalSeen.delete(m.sessionID);
           // m.time.completed - m.time.created includes tool execution time (e.g. cargo build / tests).
           // Never penalize a model for a step that succeeded — clear any stale cooldown instead.
           if (m.providerID === 'opencode' && nativeRoute.get(m.sessionID)?.modelID === m.modelID) {
@@ -871,18 +1054,19 @@ export const CzekGuard = async (ctx, options) => {
         }
         return;
       }
+      if (event?.type === 'session.deleted') { const id = event.properties?.info?.id || event.properties?.sessionID; if (id) snaps?.idle(id); return; }
       if (event?.type === 'session.status') {
         const id = event.properties?.sessionID;
         const st = event.properties?.status;
         if (st?.type === 'busy') armZenWatch(id);
-        if (st?.type === 'idle') clearZenWatch(id);
+        if (st?.type === 'idle') { clearZenWatch(id); snaps?.idle(id); }
         // relace zastavená kvůli smyčce → jen naše výzva, žádná další „pokračování“
         if (st?.type === 'idle' && loopNudge.has(id)) { aborted.delete(id); partsOf.delete(id); sendLoopNudge(id); lastAsst.delete(id); return; }
         const overflowIdle = st?.type === 'idle' && toCompact.has(id);
         if (st?.type === 'idle') {
           const la = lastAsst.get(id);
           lastAsst.delete(id);
-          const contBefore = (continued.get(id) || []).length;
+          const contBefore = continued.get(id); // autoContinue při odeslání vytvoří nové pole (délka se po vypadnutí starých záznamů lišit nemusí)
           let savedAs = null;
           const zenWhy = zenFail.get(id);
           zenFail.delete(id); zenAborted.delete(id);
@@ -912,6 +1096,8 @@ export const CzekGuard = async (ctx, options) => {
             else if (ralph.has(id) && !la.summary) ralphNext(id, la, rec && rec.messageID === la.id ? [...rec.texts.values()].join(' ') : '');
             // úkol od uživatele, celé kolo bez nástroje, odpověď „hotovo/tady to máš“ nebo kód v chatu (ne otázka, ne odmítnutí)
             else if (text != null && ask?.action && !ask.tool && !ask.sent && la.agent !== 'plan' && PROMISE.test(text) && !REFUSE.test(text) && !/\?\s*$/.test(text.trim())) { ask.sent = true; autoContinue(id, la, 'promised'); }
+            // dostal úkol, nic nezměnil a ptá se, jestli smí začít („Máš k tomu poznámku, nebo jedu?“) → jednou za zadání: ano
+            else if (text != null && ask?.action && !ask.wrote && !ask.plan && !ask.risky && !ask.startSent && !la.summary && la.agent !== 'plan' && opts.asksToStart !== false && asksToStart(text)) { ask.startSent = true; autoContinue(id, la, 'start'); }
             // po práci s nástroji oznámil další krok („Let me run…“) a skončil → pokračovat (stačí strop 2× za 10 min)
             else if (text != null && ask?.tool && la.agent !== 'plan' && announcesNext(text)) autoContinue(id, la, 'announced');
             // kus práce přehodil na uživatele („pro stručnost…“, „you can add the remaining pages“) → jednou za zadání dodělat
@@ -919,14 +1105,21 @@ export const CzekGuard = async (ctx, options) => {
             // projekt nejde přeložit a model se uživatele neptá → pokračovat
             else if (text != null && broken.count(id) > 0 && !/\?\s*$/.test(text.trim())) autoContinue(id, la, 'broken');
             // nic z výše uvedeného nezasáhlo a model se neptá → vyzkoušet hotovou stránku
-            if (!ralph.has(id) && !la.summary && la.agent !== 'plan' && (continued.get(id) || []).length === contBefore && !/\?\s*$/.test(rec && rec.messageID === la.id ? [...rec.texts.values()].join(' ').trim() : '')) finishWeb(id, la);
+            if (!ralph.has(id) && !la.summary && la.agent !== 'plan' && continued.get(id) === contBefore && !/\?\s*$/.test(rec && rec.messageID === la.id ? [...rec.texts.values()].join(' ').trim() : '')) {
+              // okno desktopové appky změněné a neprohlédnuté → jednou za zprávu uživatele výzva; jinak vyzkoušet stránku
+              const see = desk && tools.browser ? desk.turn.due(id, ctx?.directory) : '';
+              if (ask?.reviewed) glog('review-result', `relace ${id}: po kontrole proti zadání ${(ask.writes?.size || 0) - ask.reviewed.writes} úprav`, { session: id, writes: (ask.writes?.size || 0) - ask.reviewed.writes, calls: (ask.calls?.size || 0) - ask.reviewed.calls });
+              const review = text != null && REVIEW && reviewDue(ask);
+              if (review) finishReview(id, la, ask, see).then((sent) => { if (!sent) { if (see) { skipReview(id); autoContinue(id, { ...la, deskText: see }, 'desktop'); } else finishWeb(id, la); } });
+              else if (see) { skipReview(id); autoContinue(id, { ...la, deskText: see }, 'desktop'); } else finishWeb(id, la);
+            }
           }
           // Falešné přetečení (IT 12): kompresi guard podstoupil, ale syntetickou zprávu „media attachments“
           // vypnul (hook experimental.compaction.autocontinue výše — dočasný limit poskytovatele). Pokud relace
           // zůstala stát bez toho, že by model po kompresi reálně odpověděl (marker smaže message.updated níže),
           // OpenCode sám nepokračuje → guard pošle pokračování se shrnutím (autoContinue sám hlídá max 2×/10 min).
           const cb = compactionBlocked.get(id);
-          if (cb && Date.now() - cb < 600000 && !overflowIdle && (continued.get(id) || []).length === contBefore) {
+          if (cb && Date.now() - cb < 600000 && !overflowIdle && continued.get(id) === contBefore) {
             compactionBlocked.delete(id);
             autoContinue(id, la || {}, 'compaction');
           }
@@ -971,12 +1164,13 @@ export const CzekGuard = async (ctx, options) => {
         return;
       }
       if (event?.type !== 'message.part.updated') return;
-      const p = event.properties?.part;
+      let p = event.properties?.part;
+      snaps?.part(p);
       // text a uvažování poslední odpovědi (kvůli TOOL_AS_TEXT); text celý kvůli stránce vypsané do chatu (rescue.mjs)
       if (p?.sessionID && p.messageID && (p.type === 'text' || p.type === 'reasoning' || p.type === 'tool')) {
         let rec = partsOf.get(p.sessionID);
         if (!rec || rec.messageID !== p.messageID) { rec = { messageID: p.messageID, texts: new Map(), tool: false }; partsOf.set(p.sessionID, rec); }
-        if (p.type === 'tool') { rec.tool = true; const a = askOf.get(p.sessionID); if (a) a.tool = true; }
+        if (p.type === 'tool') { rec.tool = true; const a = askOf.get(p.sessionID); if (a) { a.tool = true; if (p.state?.status === 'completed') { (a.calls ??= new Set()).add(p.callID); if (WRITES.test(p.tool)) { a.wrote = true; (a.writes ??= new Set()).add(p.callID); if (isCode(p.state.input?.filePath)) a.test = null; } else if (p.tool === 'bash') { const t = testRun(p.state.input?.command, p.state.output, p.state.metadata?.exit); if (t !== undefined) a.test = t; } } } }
         else if (typeof p.text === 'string') rec.texts.set(p.id, p.text.slice(p.type === 'text' ? -300000 : -4000));
         if (partsOf.size > 200) partsOf.delete(partsOf.keys().next().value);
       }
@@ -987,6 +1181,15 @@ export const CzekGuard = async (ctx, options) => {
         } else if (w && (p.state?.status === 'completed' || p.state?.status === 'error')) {
           w.tools.delete(p.callID);
           armZenWatch(p.sessionID);
+        }
+      }
+      // OpenCode si uložil argumenty se zdvojenými $ (stav běžícího nástroje) → v historii vrátit text modelu
+      const d = p?.type === 'tool' && /^(?:completed|error)$/.test(p.state?.status) ? dollars.get(pendingKey(p.sessionID, p.callID)) : null;
+      if (d) {
+        dollars.delete(pendingKey(p.sessionID, p.callID));
+        if (p.state.input?.newString === d.to) {
+          p = { ...p, state: { ...p.state, input: { ...p.state.input, newString: d.from } } };
+          await savePart(ctx)(p).catch((e) => glog('edit-dollar-error', `text editu v historii se nepovedlo vrátit: ${e?.message || e}`, { session: p.sessionID }));
         }
       }
       if (!p || p.type !== 'tool' || p.state?.status !== 'error' || failedSeen.has(p.callID)) return;

@@ -17,7 +17,7 @@ const CONFIG = { type: 'remote', url: URL_MCP, oauth: { redirectUri: `http://127
 const WAIT_MS = 10 * 60e3;
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const page = (title, text) => `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title><body style="font:16px system-ui,sans-serif;background:#262624;color:#faf9f5;display:grid;place-content:center;min-height:90vh;margin:0;padding:24px;text-align:center"><h1 style="font-size:22px">${esc(title)}</h1><p style="color:#c2c0b6">${esc(text)}</p>`;
+const page = (title, text) => `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title><body style="font:16px system-ui,sans-serif;background:#1e1f21;color:#f4f4f2;display:grid;place-content:center;min-height:90vh;margin:0;padding:24px;text-align:center"><h1 style="font-size:22px">${esc(title)}</h1><p style="color:#c6c8ca">${esc(text)}</p>`;
 
 /**
  * @param {{ ocUrl: () => string|null, log?: Function, openUrl: (url: string) => Promise<any>, onState?: (s: object) => void }} o
@@ -29,7 +29,7 @@ function framerMcp(o) {
   const q = (dir) => (dir ? `?directory=${encodeURIComponent(dir)}` : '');
   const api = async (method, p, dir, body, ms = 20000) => {
     const base = o.ocUrl(); if (!base) throw new Error('OpenCode neběží');
-    const r = await fetch(base.replace(/\/$/, '') + p + q(dir), { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(ms) });
+    const r = await require('./ocGet').ocGet(base.replace(/\/$/, '') + p + q(dir), ms, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
     const t = await r.text(); let j = null; try { j = JSON.parse(t); } catch {}
     if (!r.ok) throw new Error(`${method} ${p}: HTTP ${r.status} ${t.slice(0, 200)}`);
     return j;

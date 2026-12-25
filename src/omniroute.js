@@ -11,7 +11,6 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
-const { npmGlobalRoots, nodeIn, fileUrl, spawnDetached, killTree } = require('./platform');
 const tiers = require('./tiers');
 const { chatUrlOf, PROVIDERS: ALL_PROVIDERS } = require('./providers');
 // Poskytovatelé bez klíče: limit je na IP adresu (Kilo ~200/h i s účtem), ve třídě ho sdílí 30 instalací najednou.
@@ -76,6 +75,21 @@ function nativeCatalogIndex(payload, prefixes) {
   return index;
 }
 
+/** Modely, které si uživatel sám vybral (tierlisty, oblíbené): „poskytovatel/model“. */
+const chosenKeys = (settings) => new Set([...Object.values(settings?.tiers || {}).flatMap((t) => t?.models || []), ...(settings?.favorites || [])].map((x) => (typeof x === 'string' ? x : x?.key)).filter(Boolean));
+/**
+ * Použitelné modely poskytovatele, které katalog OmniRoute nezná a které stojí za to: prokázaně dobré v měření
+ * (src/skill-scores.json, src/model-evidence.json) nebo vybrané uživatelem. Všechny brát nejde: 23. 12. se do čela
+ * závodu dostaly pomalé a neměřené modely a šest kroků agenta trvalo 54 s místo 23 s.
+ * Výstup: Gemini umí 65 536 tokenů, jinde opatrně 16 384 (tolik chce OpenCode); jinak by OmniRoute usekával na 8 192.
+ */
+function missingNative(known, ref, provider, models, chosen = new Set()) {
+  const good = (id) => require('./modelSkills').proven(id) || require('./providers').PROVEN.test(id);
+  return models.filter((m) => m.provider === provider && m.usable && m.tools !== false && !known.has(`${ref}/${m.id}`)
+    && (chosen.has(`${provider}/${m.id}`) || good(m.id)))
+    .map((m) => ({ ...m, maxLen: m.maxLen || (provider === 'gemini' ? 65536 : 16384) }));
+}
+
 function catalogSupportsNative(index, prefix, ref) {
   return index.get(prefix)?.has(ref) ?? true;
 }
@@ -90,8 +104,7 @@ const setLocal = (o) => Object.assign(local, o);
 function find() {
   const roots = [];
   if (process.env.ZDARMA_OMNIROUTE_ROOT) roots.push(process.env.ZDARMA_OMNIROUTE_ROOT);
-  // Windows: %APPDATA%\npm; macOS/Linux: npm root -g (Homebrew, /usr/local, ~/.npm-global).
-  roots.push(...npmGlobalRoots().map((r) => path.join(r, 'omniroute')));
+  if (process.env.APPDATA) roots.push(path.join(process.env.APPDATA, 'npm', 'node_modules', 'omniroute'));
   if (local.omniDir) roots.push(path.join(local.omniDir, 'node_modules', 'omniroute'));
   for (const root of roots) {
     const bin = path.join(root, 'bin', 'omniroute.mjs');
@@ -111,7 +124,7 @@ function findPlugin() {
   return fs.existsSync(path.join(dir, 'dist', 'index.js')) ? dir : null;
 }
 
-/** Systémový Node (OmniRoute má nativní moduly pro systémový Node, ne pro Electron). Chce >=22.22.2 <23 nebo >=24 <27. */
+/** Systémový Node (OmniRoute má nativní moduly pro systémový Node, ne pro Electron). Chce >=22.22.2 <23 nebo >=24. */
 function findNode() {
   const cands = [];
   try {
@@ -119,19 +132,34 @@ function findNode() {
     cands.push(...String(r.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
   } catch {}
   if (WIN) cands.push(path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'));
-  // Aplikace spuštěná z Finderu má PATH jen /usr/bin:/bin, takže `which node` Homebrew nevidí.
-  // Bez toho OmniRoute nenaběhne a OpenCode dostane ECONNREFUSED na portu z minula.
-  if (!WIN) cands.push('/opt/homebrew/bin/node', '/usr/local/bin/node');
   if (process.env.ZDARMA_IGNORE_SYSTEM_NODE) cands.length = 0; // test: chovat se jako PC bez Node
-  if (local.nodeDir) cands.push(nodeIn(local.nodeDir)); // přenosný Node: node.exe (Win) nebo bin/node (macOS/Linux)
+  if (local.nodeDir) cands.push(path.join(local.nodeDir, WIN ? 'node.exe' : 'node'));
+  if (local.nodeDir && !WIN) cands.push(path.join(local.nodeDir, 'bin', 'node')); // přenosný Node pro Linux (installer.installNodeLinux)
   for (const c of cands) {
     if (!fs.existsSync(c)) continue;
     const v = spawnSync(c, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout?.trim() || '';
     const [maj, min, pat] = v.replace(/^v/, '').split('.').map(Number);
-    const ok = (maj >= 24 && maj < 27) || (maj === 22 && (min > 22 || (min === 22 && pat >= 2)));
+    const ok = maj >= 24 || (maj === 22 && (min > 22 || (min === 22 && pat >= 2)));
     if (ok) return { node: c, version: v };
   }
   return null;
+}
+
+/**
+ * Jako spawnSync, ale neblokuje hlavní proces Electronu (appka i záložní proxy během spawnSync stojí).
+ * Vrací stdout ('' při stdio 'ignore'); chyba spuštění, limit času i nenulový kód se jen ohlásí prázdným/částečným výstupem.
+ */
+function runAsync(cmd, args, opts) {
+  return new Promise((resolve) => {
+    let out = '';
+    try {
+      const c = spawn(cmd, args, opts);
+      c.stdout?.setEncoding('utf8');
+      c.stdout?.on('data', (d) => { out += d; });
+      c.once('error', () => resolve(out));
+      c.once('close', () => resolve(out));
+    } catch { resolve(out); }
+  });
 }
 
 function freePort() {
@@ -193,6 +221,8 @@ function extraHeaders(prov) {
 // 2 h: rychlost modelu se tak rychle nemění a po přestávce v práci (restart Zdarmy) se pomalý model
 // jinak zapomněl a první požadavek na něj zase čekal (NVIDIA DeepSeek V4.1 Flash, 110 s → 504).
 const SPEED_WINDOW_MS = 2 * 3600 * 1000;
+// 403 „token quota is not enough“ (NewAPI/Venus): velký dotaz se nevešel do zůstatku, poskytovatel mrtvý není
+const PARTIAL_BALANCE_RE = /token quota is not enough|token remain quota/i;
 const DEAD_WINDOW_MS = 6 * 3600 * 1000; // 402/404 platí dlouho: kredit ani přístup k modelu se během práce neobjeví
 // 402 = účet bez kreditu (HuggingFace „Purchase pre-paid credits“): kredit se sám neobnoví. Po 6 h se HF vracel do
 // combo i do nabídky (sjednocený „muse-spark“ jen od HF → uživatel ho 16. 11. vybral a dostal hned 402). 3 dny.
@@ -282,8 +312,6 @@ const SLOW_SUSPECT_MS = Number(process.env.ZDARMA_PROBE_SLOW_SUSPECT_MS || 24 * 
 // Ve třídě šetří free limity sdílené na jedné IP (48 kol denně × 18 modelů = až 864 dotazů na jednu instalaci).
 const PROBE_FRESH_MS = Number(process.env.ZDARMA_PROBE_FRESH_MS || 2 * 60 * 60 * 1000);
 const PROBE_SKIP_MAX = Number(process.env.ZDARMA_PROBE_SKIP_MAX || 3);
-// jen pro měření (ramena F/G gate-safety): řádky OmniRoute se stavem 0 počítat jako selhání. Výchozí VYPNUTO.
-const probeFailOnZero = () => process.env.ZDARMA_PROBE_FAIL_ON_ZERO === '1';
 // Volání bez chatu: test připojení a výpis modelů (OmniRoute je loguje, nejsou to požadavky Zdarmy)
 // (v DB uživatele 15. 11.: 748 řádků connection-test s cestou /api/providers/test a model-sync s /api/providers/<id>/models
 // z 1 400 – všechny 200, takže by „uzdravily“ poskytovatele bez kreditu a vytlačily chat z 500 posledních)
@@ -291,7 +319,25 @@ const isTestRow = (r) => /^\/api\/providers(\/|$)/.test(String(r?.path || '')) |
 // Klíč řádku: id z OmniRoute, jinak otisk (řádky bez id se jinak nevejdou do paměti volání)
 const histKey = (r) => (r.id != null ? String(r.id) : [r.timestamp, r.provider, r.model, r.status, r.duration].join('|'));
 
+/**
+ * Jeden dotaz = jeden výsledek. OmniRoute zapíše i každý svůj vnitřní pokus a nakonec souhrn, všechny se stejným
+ * correlationId: jedno „503 high demand“ byly 3 řádky. 25. 12. 2026 tak měl gemini-3.5-flash-lite 5 chyb ze 17 (29 %),
+ * i když selhal 1 dotaz ze 13, a nejlepší model šel za „spolehlivé“. Povedl-li se některý pokus, platí ten, jinak poslední.
+ */
+function oneResult(rows) {
+  const best = new Map(), ok = (r) => Number(r.status) >= 200 && Number(r.status) < 300;
+  for (const r of rows) {
+    const k = r.call ? `${r.call}|${r.model}` : r, old = best.get(k);
+    // „0“ a rychle zrušený dotaz (499) nic neříkají, skutečný výsledek téhož dotazu má přednost
+    const says = (x) => (ok(x) ? 2 : Number(x.status) === 0 || (Number(x.status) === 499 && (Number(x.duration) || 0) < 30000) ? 0 : 1);
+    if (!old || says(r) > says(old) || (says(r) === says(old) && Date.parse(r.timestamp) > Date.parse(old.timestamp))) best.set(k, r);
+  }
+  return [...best.values()];
+}
+
 const comboName = (tierId) => COMBO + String(tierId).replace(/[^a-zA-Z0-9_-]/g, '-');
+/** Otisk zapsaného combo: všechno, co se může za běhu změnit (i kontext, popis a config, nejen pořadí). */
+const comboSig = (list, meta) => JSON.stringify({ list, strategy: meta.strategy, displayName: meta.displayName, description: meta.description, context_length: meta.context_length, config: meta.config });
 
 /** Úlohy (funkce vracející Promise) s nejvýše `n` běžícími najednou; první chyba se vyhodí až na konci. */
 async function runPool(tasks, n) {
@@ -404,13 +450,12 @@ class OmniRoute {
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.port = (await canListen(this.wantPort)) ? this.wantPort : await freePort();
     if (this.wantPort) this.wantPort = this.port; // při případném restartu držet stejný port
-    if (this.dashboard) this.preseedDashboard();
+    if (this.dashboard) await this.preseedDashboard();
     const out = fs.openSync(path.join(this.dataDir, 'zdarma-omniroute.log'), 'a');
     // --no-open --no-tray: nástěnka běží, ale OmniRoute sám neotevírá prohlížeč ani nepřidává ikonu do lišty
     const args = [inst.bin, 'serve', ...(this.dashboard ? ['--no-open', '--no-tray'] : ['--headless']), '--port', String(this.port)];
     const child = spawn(nd.node, args, {
       cwd: this.dataDir, env: this.env(), windowsHide: true, stdio: ['ignore', out, out],
-      detached: spawnDetached(), // vlastní skupina procesů, aby stop() zabil i server-ws.mjs
     });
     this.proc = child;
     fs.closeSync(out);
@@ -430,9 +475,13 @@ class OmniRoute {
       await new Promise((r) => setTimeout(r, 700));
     }
     if (!(await this.health())) { this.stop(); throw new Error('OmniRoute nenaběhl do 90 s'); }
-    this.tokenValue = this.token();
+    this.tokenValue = await this.token();
     if (!this.tokenValue) { this.stop(); throw new Error('Nepodařilo se získat přístup k OmniRoute (CLI token)'); }
     await this.api('PUT', '/api/settings', { proxyEnabled: false }).catch(() => {}); // žádné cizí proxy
+    // Odmítnutý dotaz (429, limit za minutu) vrátit hned. OmniRoute jinak drží spojení až 90 s, 5× za sebou, a potichu to
+    // zkouší znovu: závod to viděl jako mlčící model a místo náhradníka čekal (25. 12. 2026: krok 62 s, protože Gemini
+    // vyčerpal tokeny za minutu). ZDARMA_OMNI_WAIT=1 nechá čekání zapnuté.
+    if (process.env.ZDARMA_OMNI_WAIT !== '1') await this.api('PATCH', '/api/resilience', { waitForCooldown: { enabled: false } }).catch((e) => this.log('čekání na limit: ' + e.message));
     // Nástěnka na loopbacku: úvodní průvodce a přihlášení přeskočit (OmniRoute poslouchá jen na 127.0.0.1),
     // ať se uživatel dostane rovnou ke správě poskytovatelů – jako po `omniroute setup` bez hesla.
     // Vypnout rozbité no-auth poskytovatele (Cloudflare/DDG chtějí Playwright, UncloseAI zavřelo veřejnou betu).
@@ -454,12 +503,10 @@ class OmniRoute {
   }
 
   /** Před startem serveru dokončí nastavení nástěnky bez hesla pomocí oficiálního `omniroute setup --non-interactive`. */
-  preseedDashboard() {
-    try {
-      spawnSync(this.nodeBin, [this.inst.bin, 'setup', '--non-interactive'], {
-        cwd: this.dataDir, env: this.env(), windowsHide: true, stdio: 'ignore', timeout: 25000,
-      });
-    } catch {}
+  async preseedDashboard() {
+    await runAsync(this.nodeBin, [this.inst.bin, 'setup', '--non-interactive'], {
+      cwd: this.dataDir, env: this.env(), windowsHide: true, stdio: 'ignore', timeout: 25000,
+    });
   }
 
   /** Získá nebo vytvoří API klíč OmniRoute pro oficiální plugin OpenCode (uložený v DATA_DIR). */
@@ -487,11 +534,11 @@ class OmniRoute {
   }
 
   /** Lokální přístupový token – spočítá ho kód OmniRoute (HMAC machine-id + sůl v DATA_DIR). Jen v paměti. */
-  token() {
-    const mod = fileUrl(path.join(this.inst.root, 'bin', 'cli', 'utils', 'cliToken.mjs'));
+  async token() {
+    const mod = 'file:///' + path.join(this.inst.root, 'bin', 'cli', 'utils', 'cliToken.mjs').replace(/\\/g, '/');
     const code = `const m = await import(${JSON.stringify(mod)}); process.stdout.write(await m.getCliToken());`;
-    const r = spawnSync(this.nodeBin, ['--input-type=module', '-e', code], { env: this.env(), encoding: 'utf8', windowsHide: true, timeout: 30000 });
-    const t = String(r.stdout || '').trim();
+    const out = await runAsync(this.nodeBin, ['--input-type=module', '-e', code], { env: this.env(), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000 });
+    const t = out.trim();
     return /^[0-9a-f]{64}$/.test(t) ? t : null;
   }
 
@@ -534,17 +581,11 @@ class OmniRoute {
     this.proc = null;
     if (!p) return;
     // serve spouští další node (server-ws.mjs) – zabít celý strom, jinak zůstane viset
-    killTree(p);
-    // OmniRoute na SIGTERM flushuje DB a často neskončí. killTree jen signál odešle.
-    // Volající po stop() hned maže dataDir a server-ws.mjs do něj ještě zapíše → ENOTEMPTY.
-    // Krátká milost, pak SIGKILL celé skupiny, aby stop() znamenalo „už neběží“.
-    if (!WIN && p.pid) {
-      const nap = (ms) => { try { spawnSync('sleep', [String(ms / 1000)], { stdio: 'ignore' }); } catch {} };
-      nap(300);
-      try { process.kill(-p.pid, 'SIGKILL'); } catch {}
-      nap(100);
-    }
-    // Kdo stop() awaituje, počká na skutečný konec (nebo 3 s).
+    if (WIN) spawnSync('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true });
+    else try { process.kill(-p.pid); } catch { try { p.kill(); } catch {} }
+    // Child při SIGTERM flushuje stav (SQLite/JSON) – volající, který po stop() hned maže dataDir,
+    // u rmSync narazí na ENOTEMPTY (změřeno 6. 12. v testu omni-probe-pause: 2. běh v zátěži spadl).
+    // Vrací promise, která vyřeší, když child skutečně skončí (nebo po 3 s); stávající volání ji ignorují.
     return new Promise((resolve) => {
       let t = null;
       const done = () => { if (t) clearTimeout(t); resolve(); };
@@ -691,10 +732,16 @@ class OmniRoute {
     // OmniRoute can reject a model from its native provider even while our upstream cache still lists it.
     // A provider with an absent/empty live catalog can still be synchronizing. Only reconcile families with evidence.
     const nativePrefixes = new Set([...want.values()].filter((w) => w.native).map((w) => w.ref));
+    // Když katalog do 3,5 s nepřijde, platí ten z minula (i přes restart). Dřív se pak bralo, že OmniRoute umí všechno: nabídka
+    // skákala mezi 78 a 180 modely, každý skok smazal nebo založil 26 combo a 23 přepsal (20–68 s práce OmniRoute), celý den
+    // každých 5–20 minut (záznamy z 24. 12. 2026). Napoprvé se počká déle.
+    const known = this.lastCatalog || (this.lastCatalog = this.readCatalog());
     const liveCatalog = nativePrefixes.size
-      ? await this.api('GET', '/v1/models', undefined, 3500).catch(() => null)
+      ? await this.api('GET', '/v1/models', undefined, known.size ? 3500 : 15000).catch(() => null)
       : null;
     const nativeLive = nativeCatalogIndex(liveCatalog, nativePrefixes);
+    if (nativeLive.size) { await this.addMissingNative(nativeLive, want, models, settings); this.saveCatalog(nativeLive); }
+    else for (const [p, refs] of known) if (nativePrefixes.has(p)) nativeLive.set(p, refs);
     // id combo (UUID) → název: dynamický katalog pluginu posílá jako model id combo, statický název (závod modelů)
     this.comboIdName = new Map(combosNow.filter((c) => c?.id && c?.name).map((c) => [c.id, c.name]));
     const defs = [...tiers.activeTiers(settings).map((d) => d.id), 'auto'];
@@ -736,7 +783,7 @@ class OmniRoute {
     const placeCombo = (name, base, meta) => {
       const arranged = this.arrange(base);
       const list = arranged.map((x) => x.ref);
-      const sig = JSON.stringify({ list, strategy: meta.strategy, displayName: meta.displayName });
+      const sig = comboSig(list, meta);
       this.comboModels.set(name, arranged.map(({ provider, id }) => ({ provider, id })));
       const ex = combosNow.find((c) => c.name === name);
       const why = ex ? diffInOmni(ex, list, meta) : 'nové';
@@ -791,7 +838,8 @@ class OmniRoute {
         strategy: 'priority',
         displayName,
         description: 'zdarma-tier',
-        context_length: tDef ? tiers.tierContext(base.map((x) => `${x.provider}/${x.id}`), models) : 96000,
+        // ruční kontext tierlistu platí i tady (stejně jako v UI a v konfiguraci OpenCode)
+        context_length: tDef ? tDef.contextOverride || tiers.tierContext(base.map((x) => `${x.provider}/${x.id}`), models) : 96000,
         config: { maxRetries: 0 },
       });
     }
@@ -866,6 +914,9 @@ class OmniRoute {
       this.united = this.united.filter((u) => !hiddenDead.includes(u.combo));
       this.log(`OmniRoute: sjednocené modely bez živého poskytovatele skryté (${hiddenDead.length}): ${hiddenDead.slice(0, 12).join(', ')}`);
     }
+    // nová instance (restart po pádu) dostane odsunutí z veřejného tierlistu hned, ne až při dalším stažení
+    const crowd = require('./publicTier').latest();
+    if (crowd) this.crowd = new Set([...crowd].map((k) => this.matchKey(k)));
     for (const p of pending) placeCombo(...p);
     await this.importCombos(fresh, writes);
     await runPool(writes, SYNC_POOL);
@@ -918,6 +969,7 @@ class OmniRoute {
       const j = JSON.parse(fs.readFileSync(this.hashFile(), 'utf8'));
       for (const [id, h] of Object.entries(j.keyHashes || {})) if (!this.keyHashes.has(id) && /^[0-9a-f]{64}$/.test(h)) this.keyHashes.set(id, h);
       this.hangMemo = new Map(Object.entries(j.hangs || {}).filter(([, m]) => m && Number.isFinite(m.n) && Number.isFinite(m.last)));
+      this.creditMemo = new Map(Object.entries(j.credit || {}).filter(([, t]) => Number.isFinite(t)));
       // pauzy a odsunutí z kontroly zdraví přežijí restart appky (jinak by první kroky po restartu zkoušely modely,
       // které kontrola před chvílí našla mrtvé, než doběhne nová kontrola)
       const now = Date.now();
@@ -930,23 +982,24 @@ class OmniRoute {
     } catch {}
   }
 
-  saveHashes(liveIds) {
-    if (!this.keyHashesDirty && !this.slowDirty && !liveIds) return;
+  saveHashes() {
+    if (!this.keyHashesDirty && !this.slowDirty) return;
     const f = this.hashFile();
     if (!f) return;
-    if (liveIds) for (const id of [...this.keyHashes.keys()]) if (!liveIds.has(id)) this.keyHashes.delete(id);
     const now = Date.now();
     const live = (m) => Object.fromEntries([...(m || [])].filter(([, v]) => v && v.until > now));
     // on disk keep only streaks from the 2nd 429 on (n=1 is the default and would pause 20 min anyway)
     const overload = Object.fromEntries([...(this.overloadMemo || [])].filter(([, m]) => m && m.n >= 2 && now - m.last <= OVERLOAD_MEMO_MS));
-    try { fs.writeFileSync(f, JSON.stringify({ keyHashes: Object.fromEntries(this.keyHashes), hangs: Object.fromEntries(this.hangMemo || []), overload, probePaused: live(this.probePaused), probeSlow: live(this.probeSlow), slowSeen: Object.fromEntries(this.slowSeen || []) })); this.keyHashesDirty = false; this.slowDirty = false; } catch {}
+    try { fs.writeFileSync(f, JSON.stringify({ keyHashes: Object.fromEntries(this.keyHashes), hangs: Object.fromEntries(this.hangMemo || []), credit: Object.fromEntries(this.creditMemo || []), overload, probePaused: live(this.probePaused), probeSlow: live(this.probeSlow), slowSeen: Object.fromEntries(this.slowSeen || []) })); this.keyHashesDirty = false; this.slowDirty = false; } catch {}
   }
 
   /** Zapíše ověřené free modely k poskytovateli v OmniRoute, aby je jeho vlastní směrování auto/coding i combo viděly. */
-  async syncProviderModels(omniProviderId, provModels) {
+  async syncProviderModels(omniProviderId, provModels, hashKey = omniProviderId) {
     if (!this.dashboard || !Array.isArray(provModels) || !provModels.length) return;
     const sig = provModels.map((m) => m.id).sort().join('\n');
-    if (this.modelHashes.get(omniProviderId) === sig) return;
+    if (this.modelHashes.get(hashKey) === sig) return;
+    const done = new Set();
+    let failed = false;
     // Modely, které OmniRoute už má se stejnými limity, se nepošlou znovu (po restartu je paměť prázdná)
     const have = new Map();
     try {
@@ -957,13 +1010,47 @@ class OmniRoute {
       const ctx = m.context || tiers.knownContext(m) || 128000;
       const out = m.maxLen || Math.min(8192, Math.max(1024, Math.floor(ctx / 4)));
       const old = have.get(m.id);
-      if (old && old.inputTokenLimit === ctx && old.outputTokenLimit === out) continue;
+      if (old && old.inputTokenLimit === ctx && old.outputTokenLimit === out) { done.add(m.id); continue; }
       await this.api('POST', '/api/provider-models', {
         provider: omniProviderId, modelId: m.id, modelName: m.name || m.id, isFree: true,
         max_input_tokens: ctx, max_output_tokens: out,
-      }).catch(() => {});
+      }).then(() => done.add(m.id), () => { failed = true; });
     }
-    this.modelHashes.set(omniProviderId, sig);
+    if (!failed) this.modelHashes.set(hashKey, sig); // nepovedený zápis → příště znovu
+    return done;
+  }
+
+  /**
+   * Připojení s importFreeModelsOnly zná jen vlastní krátký seznam OmniRoute (23. 12. změřeno: Gemini 4 modely, Groq 4,
+   * Mistral 3, NVIDIA 1) a ostatní odmítá („not available in the active live catalog“), i když je klíč umí. Modely, které
+   * nám poskytovatel k tomuto klíči opravdu vypsal, se proto zapíšou jako vlastní; OmniRoute je ke svému seznamu přidá.
+   * CZEK_NATIVE_MODELS=0 vypne.
+   */
+  catalogFile() { return this.dataDir && path.isAbsolute(this.dataDir) && fs.existsSync(this.dataDir) ? path.join(this.dataDir, 'omni-catalog.json') : null; }
+  /** Poslední katalog nativních poskytovatelů (předpona → množina modelů), prázdný, když ještě žádný není. */
+  readCatalog() {
+    try { return new Map(Object.entries(JSON.parse(fs.readFileSync(this.catalogFile(), 'utf8'))).map(([p, l]) => [p, new Set(l)])); } catch { return new Map(); }
+  }
+  saveCatalog(index) {
+    this.lastCatalog = new Map([...index].map(([p, refs]) => [p, new Set(refs)]));
+    const text = JSON.stringify(Object.fromEntries([...index].sort().map(([p, refs]) => [p, [...refs].sort()])));
+    if (text === this.catalogText || !this.catalogFile()) return;
+    try { fs.writeFileSync(this.catalogFile(), text); this.catalogText = text; } catch { /* jen zrychlení příštího startu */ }
+  }
+
+  async addMissingNative(nativeLive, want, models, settings = {}) {
+    if (process.env.CZEK_NATIVE_MODELS === '0' || !this.dashboard) return; // bez dashboardu OmniRoute zápis modelů nemá
+    const added = [];
+    for (const w of want.values()) {
+      const known = w.native && nativeLive.get(w.ref);
+      if (!known || w.prov.p.id === 'opencode') continue; // Zen free modely jdou jen přes samotný OpenCode
+      const missing = missingNative(known, w.ref, w.prov.p.id, models, chosenKeys(settings));
+      if (!missing.length) continue;
+      const done = await this.syncProviderModels(w.native, missing, w.native + '+klíč');
+      for (const m of missing) if (!done || done.has(m.id)) known.add(`${w.ref}/${m.id}`);
+      added.push(`${w.prov.p.id} +${done ? done.size : missing.length}`);
+    }
+    if (added.length) this.log(`OmniRoute: modely z klíče, které jeho seznam neznal: ${added.join(', ')}`);
   }
 
   /** Pořadí combo: rychlé v pořadí tierlistu, pomalé za nimi (taky v pořadí tierlistu). */
@@ -987,12 +1074,14 @@ class OmniRoute {
    * platí pro všechny jeho modely, ale OmniRoute zaloguje jen první zkoušený), 404 = ten jeden model.
    * Stačí jedna taková odpověď; uzdraví se, až model/poskytovatel znovu odpoví 2xx.
    */
-  deadFrom(rows, now = Date.now(), memo = null) {
+  deadFrom(rows, now = Date.now(), memo = null, creditMemo = null) {
     const deadProviders = new Set();
     const deadModels = new Set();
     const hangs = new Map(); // klíč → { n: po sobě jdoucích „nezačal odpovídat“ (504/408/499/0 po ≥ 30 s), last, seen }
     // zapamatovaná řada z dřívějška; řádky do času „seen“ už v ní započítané jsou
     if (memo) for (const [k, m] of memo) if (m && m.n >= 2 && now - m.last <= HANG_MEMO_MS) hangs.set(k, { n: m.n, last: m.last, seen: m.last });
+    // 402 z dřívějška (řádky už z paměti i z API vypadly): klíč poskytovatele → čas posledního
+    const credit = new Map(creditMemo || []);
     const sorted = (Array.isArray(rows) ? rows : []).slice().sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
     for (const r of sorted) {
       const t = Date.parse(r?.timestamp);
@@ -1003,15 +1092,17 @@ class OmniRoute {
       const st = Number(r.status) || 0;
       if (st >= 200 && st < 300) {
         deadModels.delete(this.matchKey(key)); deadProviders.delete(prov);
+        if (credit.get(prov) <= t) credit.delete(prov);
         if (!(hangs.get(key)?.seen >= t)) hangs.delete(key); // úspěch starší než zapamatovaná řada ji neruší
         continue;
       }
       const recent = now - t <= (st === 402 ? CREDIT_WINDOW_MS : DEAD_WINDOW_MS);
-      const errTxt = String(r.error || r.error_summary || '');
       // 403 „token quota is not enough“ (NewAPI/Venus): jen jeden velký dotaz se nevešel do zbývajícího zůstatku
       // (např. zbývá $0.65, Opus chtěl $1.38) – nezabíjet celého poskytovatele na 6 h (levnější modely pořád fungují).
-      const partialBalance = st === 403 && /token quota is not enough|token remain quota/i.test(errTxt);
+      // z callHist přijde jen příznak (text chyby se neukládá), ze starších řádků API celý text
+      const partialBalance = st === 403 && (r.partialBalance === true || PARTIAL_BALANCE_RE.test(String(r.error?.message || r.error || r.error_summary || '')));
       if (partialBalance) continue; // neschovávat ani model ani poskytovatele (menší dotaz / cache / dobití projde)
+      if (st === 402) credit.set(prov, Math.max(credit.get(prov) || 0, t));
       if ([401, 402, 403].includes(st)) { if (recent && !(t < (this.keyChangedAt?.get(prov) || 0))) deadProviders.add(prov); }
       else if (st === 404 || (st === 400 && r.routeGone === true)) {
         if (recent) deadModels.add(this.matchKey(key));
@@ -1025,7 +1116,11 @@ class OmniRoute {
       }
     }
     for (const [key, h] of hangs) if (h.n >= 2 && now - h.last <= hangDeadMs(h.n)) deadModels.add(this.matchKey(key));
-    return { deadProviders, deadModels, hangs };
+    for (const [prov, t] of credit) {
+      if (now - t > CREDIT_WINDOW_MS || t < (this.keyChangedAt?.get(prov) || 0)) credit.delete(prov);
+      else deadProviders.add(prov);
+    }
+    return { deadProviders, deadModels, hangs, credit };
   }
 
   /**
@@ -1049,24 +1144,26 @@ class OmniRoute {
       const k = histKey(r);
       const error = typeof r.error === 'string' ? r.error : r.error?.message;
       const routeGone = Number(r.status) === 400 && GONE_RE.test(String(error || ''));
-      this.callHist.set(k, { id: k, timestamp: r.timestamp, provider: r.provider, model: r.model, status: r.status, duration: r.duration, routeGone });
+      const partialBalance = Number(r.status) === 403 && PARTIAL_BALANCE_RE.test(String(error || ''));
+      this.callHist.set(k, { id: k, timestamp: r.timestamp, provider: r.provider, model: r.model, status: r.status, duration: r.duration, call: r.correlationId || null, routeGone, partialBalance });
     }
     for (const [id, r] of this.callHist) if (!(now - Date.parse(r.timestamp) <= HANG_HISTORY_MS)) this.callHist.delete(id);
     const hist = [...this.callHist.values()];
     this.loadHashes();
     // řádky starší než 24 h z aktuálního dotazu (první dotaz sahá hlouběji) jdou jen do počítání řad visení
     const older = list.filter((r) => r && !isTestRow(r) && Number.isFinite(Date.parse(r.timestamp)) && !this.callHist.has(histKey(r)));
-    const dd = this.deadFrom(older.length ? [...older, ...hist] : hist, now, this.hangMemo);
+    const dd = this.deadFrom(older.length ? [...older, ...hist] : hist, now, this.hangMemo, this.creditMemo);
     this.deadProviders = dd.deadProviders;
     this.deadModels = dd.deadModels;
     // řady visení (≥ 2) na disk; úspěch nebo stáří je smaže
     const memoNow = new Map([...dd.hangs].filter(([, h]) => h.n >= 2).map(([k, h]) => [k, { n: h.n, last: h.last }]));
     if (JSON.stringify([...memoNow]) !== JSON.stringify([...(this.hangMemo || [])])) { this.hangMemo = memoNow; this.keyHashesDirty = true; this.saveHashes(); }
+    if (JSON.stringify([...dd.credit]) !== JSON.stringify([...(this.creditMemo || [])])) { this.creditMemo = dd.credit; this.keyHashesDirty = true; this.saveHashes(); }
     const per = new Map();
     const recent = new Map(); // klíč → { n, fail } za FLAKY_WINDOW_MS
     // diagnostika řádku rebalance: kolik řádků a které poskytovatele nešlo spárovat s uzlem/nativním poskytovatelem
     const diag = { fetched: list.length, tests: list.filter(isTestRow).length, window: 0, byProvider: {}, skipped: {} };
-    for (const r of hist) {
+    for (const r of oneResult(hist)) {
       const t = Date.parse(r.timestamp);
       if (!Number.isFinite(t) || now - t > SPEED_WINDOW_MS) continue;
       if (!r.model) continue; // řádek celého combo
@@ -1097,8 +1194,8 @@ class OmniRoute {
       }
       // doklad pro gating kontroly zdraví: úspěšný skutečný krok agenta = model odpovídá (kontrola ho pak nezkouší)
       if (status >= 200 && status < 300) { this.okAt.set(this.matchKey(key), Math.max(this.okAt.get(this.matchKey(key)) || 0, t)); if (!up) diag.okPairs = (diag.okPairs || 0) + 1; }
-      // 0 = „No HTTP response observed“ (prohraný závod, zrušený dotaz) → selhání jen s měřicím přepínačem
-      else if (status === 499 || status >= 500 || [401, 402, 403, 404].includes(status) || (probeFailOnZero() && status === 0)) { this.failAt.set(this.matchKey(key), Math.max(this.failAt.get(this.matchKey(key)) || 0, t)); if (!up) diag.failPairs = (diag.failPairs || 0) + 1; }
+      // 0 = „No HTTP response observed“ (prohraný závod, zrušený dotaz) → selhání to není
+      else if (status === 499 || status >= 500 || [401, 402, 403, 404].includes(status)) { this.failAt.set(this.matchKey(key), Math.max(this.failAt.get(this.matchKey(key)) || 0, t)); if (!up) diag.failPairs = (diag.failPairs || 0) + 1; }
       s.n++;
       if (status === 429) { s.n429++; s.last429 = Math.max(s.last429 || 0, t); }
       if (status >= 200 && status < 300) s.okMs.push(Number(r.duration) || 0);
@@ -1255,7 +1352,7 @@ class OmniRoute {
       const list = arranged.map((x) => x.ref);
       const meta = this.comboMeta.get(name) || { strategy: 'priority', config: { maxRetries: 0 } };
       const sig = this.applied.get(name)?.startsWith('{')
-        ? JSON.stringify({ list, strategy: meta.strategy, displayName: meta.displayName })
+        ? comboSig(list, meta)
         : list.join('\n');
       if (sig === this.applied.get(name)) continue;
       combosNow ||= (await this.api('GET', '/api/combos')).combos || [];
@@ -1314,12 +1411,14 @@ class OmniRoute {
     // stejný model u různých poskytovatelů: „nvidia/nemotron-3-ultra-550b-a55b:free“ = „nemotron-3-ultra-550b-a55b“
     const fam = (x) => String(x.id).toLowerCase().split('/').pop().replace(/:[a-z-]+$/, '');
     const out = []; const provs = new Set(); const fams = new Set();
+    // Gemini má limity na model, ne na účet: druhý Flash-Lite je nejlepší náhradník, když první vyčerpá tokeny za minutu
+    const lane = (x) => (x.provider === 'gemini' && /flash-lite/i.test(String(x.id)) ? x.ref : x.provider);
     const pick = (list, max, reliableOnly = false) => {
       for (const [reliable, newModel] of reliableOnly ? [[true, true], [true, false]] : [[true, true], [true, false], [false, true], [false, false]]) {
         for (const x of list) {
           if (out.length >= max) return;
-          if (provs.has(x.provider) || bad(x) === reliable || (newModel && fams.has(fam(x)))) continue;
-          provs.add(x.provider); fams.add(fam(x)); out.push(x.ref);
+          if (provs.has(lane(x)) || bad(x) === reliable || (newModel && fams.has(fam(x)))) continue;
+          provs.add(x.provider); provs.add(lane(x)); fams.add(fam(x)); out.push(x.ref);
         }
       }
     };
@@ -1598,6 +1697,7 @@ class OmniRoute {
       const reader = r.body?.getReader?.();
       if (!reader) { await r.arrayBuffer().catch(() => {}); return { status, ms: Date.now() - t, body: null, firstToken: true }; }
       let buf = '';
+      let finish = null;
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -1610,6 +1710,7 @@ class OmniRoute {
           if (!payload || payload === '[DONE]') continue;
           let j = null; try { j = JSON.parse(payload); } catch { continue; }
           if (j?.error) { try { reader.cancel(); } catch {} return { status: Number(j.error.code) || 502, ms: Date.now() - t, body: String(j.error.message || '').slice(0, 300) }; }
+          finish = j?.choices?.[0]?.finish_reason || finish;
           const d = j?.choices?.[0]?.delta || j?.choices?.[0]?.message || j?.delta || j;
           if (!d) continue;
           const hit = (Array.isArray(d.tool_calls) && d.tool_calls.length)
@@ -1617,7 +1718,10 @@ class OmniRoute {
           if (hit) { try { reader.cancel(); } catch {} return { status: 200, ms: Date.now() - t, body: null, firstToken: true }; }
         }
       }
-      return { status, ms: Date.now() - t, body: null, firstToken: false }; // stream skončil bez obsahu
+      // Stream skončil bez obsahu = model neodpovídá (kontrola i slowPass hodnotí stav, proto ne 200).
+      // „length“ je výjimka: skryté uvažování spotřebovalo celý strop kontroly, model žije.
+      if (finish === 'length') return { status, ms: Date.now() - t, body: null, firstToken: false };
+      return { status: 502, ms: Date.now() - t, body: 'prázdná odpověď (stream skončil bez obsahu)', firstToken: false };
     } catch { return { status: 0, ms: Date.now() - t, body: null }; } // strop před prvním tokenem
   }
 
@@ -1801,4 +1905,4 @@ class OmniRoute {
   }
 }
 
-module.exports = { OmniRoute, find, findPlugin, findNode, setLocal, splitChatUrl, comboName, PREFIX, NATIVE, isTestRow, nativeCatalogIndex, catalogSupportsNative };
+module.exports = { OmniRoute, find, findPlugin, findNode, setLocal, splitChatUrl, comboName, PREFIX, NATIVE, isTestRow, nativeCatalogIndex, catalogSupportsNative, missingNative };

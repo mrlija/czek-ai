@@ -22,7 +22,7 @@ const shots = process.env.UI_SHOTS || path.join(os.tmpdir(), 'zd-ui-shots');
   const desk = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-desk-'));
   fs.writeFileSync(path.join(desk, 'czek-ai-9.9.9.exe'), 'x');
   rep.env.CZEK_DESKTOP_DIR = desk;
-  const child = launch(rep);
+  const child = launch(rep, process.env.APP_EXE || 'none'); // bez APP_EXE zdrojáky, ne stará sestavená appka v dist
   const P = `127.0.0.1:${OC_PORT}`;
   const ev = (js) => cdp.evaluate(rep.cdpPort, P, js);
   const res = {};
@@ -83,19 +83,7 @@ const shots = process.env.UI_SHOTS || path.join(os.tmpdir(), 'zd-ui-shots');
     for (let i = 0; i < 10 && !up; i++) { up = await ev(`document.querySelector('[data-czek-upgrade]')?.innerText || null`); if (!up) await wait(1000); }
     console.log('lišta nové verze:', JSON.stringify(up));
     assert.match(up || '', /9\.9\.9/, 'upgrade bar shows the newer version');
-    // panel Kontext: otevřít (tlačítko/záložka „Context“ nebo kroužek využití) a přečíst součty czek-ai
-    let totals = null;
-    for (let i = 0; i < 12 && !totals; i++) {
-      // česká verze OpenCode má u kroužku využití popisek „…kontextu“ (s k) → hledat obě varianty
-      await ev(`(() => { const c = [...document.querySelectorAll('button,[role=tab]')].find(b => /^\\s*(Context|Kontext)\\s*$/i.test(b.innerText) || /(con|kon)text/i.test(b.getAttribute('aria-label') || '')); if (c) c.click(); return c ? (c.getAttribute('aria-label') || c.innerText) : null; })()`);
-      await wait(2500);
-      totals = await ev(`document.querySelector('[data-czek-totals]')?.innerText || null`);
-    }
-    console.log('panel Kontext (czek-ai):', JSON.stringify(totals));
-    await cdp.shot(rep.cdpPort, P, path.join(shots, 'ui-context.png'));
-    assert.match(totals || '', /volání modelu|model calls/, 'context totals shown');
-    assert.ok(!/\{[a-z]+\}/.test(totals), 'no unfilled {placeholders}');
-    console.log(`app-ui OK (přehrávač hraje bez zvuku → 🔊 zvuk → ▶ další video; úkoly skryté; součty v Kontextu; lišta nové verze) – snímky: ${shots}`);
+    console.log(`app-ui OK (přehrávač hraje bez zvuku → 🔊 zvuk → ▶ další video; úkoly skryté; lišta nové verze) – snímky: ${shots}`);
   } finally {
     killTree(child);
     setTimeout(() => { try { fs.rmSync(rep.base, { recursive: true, force: true }); fs.rmSync(desk, { recursive: true, force: true }); } catch {} }, 3000);

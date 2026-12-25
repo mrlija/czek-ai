@@ -38,6 +38,8 @@ async function init() {
   S.settings = await window.api.getSettings();
   I18N.setLang(S.settings.lang);
   I18N.apply();
+  window.api.vault('get').then((st) => renderVault(st)).catch(() => {}); // až po nastavení jazyka, jinak zůstane česky
+  window.api.keysFile().then(showKeysFile).catch(() => {});
   S.cwd = S.settings.lastCwd || '';
   $('#modeSel').value = S.settings.mode || 'ask';
   renderCwd();
@@ -869,11 +871,15 @@ const PAGES = ['wizard', 'providers', 'models', 'tiers', 'opencode', 'sites', 'c
 let setPage = 'providers';
 
 let resetLocalQwenCard = () => {};
+let wizAlone = false;
 function showPage(name) {
   setPage = PAGES.includes(name) ? name : 'providers';
-  const standalone = ['sites','craft'].includes(setPage);
+  // první spuštění: průvodce sám, bez devíti technických oddílů vlevo
+  if (setPage === 'wizard' && WIZARD.needsWizard(S.settings)) wizAlone = true; else if (setPage !== 'wizard') wizAlone = false;
+  const standalone = ['sites','craft'].includes(setPage) || wizAlone;
   $('#settingsView').classList.toggle('studio', standalone);
-  $('#settingsView .bar strong').textContent = standalone ? 'Web Studio' : t('set.presetTitle');
+  $('#settingsView .bar strong').textContent = wizAlone ? 'czek-ai' : standalone ? 'Web Studio' : t('set.presetTitle');
+  $('#closeSettings').textContent = t(wizAlone ? 'wiz.toChat' : 'set.back');
   if (setPage !== 'providers') resetLocalQwenCard();
   if (setPage !== 'sites') globalThis.window?.CzekSiteStudio?.leave();
   document.querySelectorAll('#setNav button').forEach((b) => b.classList.toggle('on', b.dataset.page === setPage));
@@ -917,6 +923,7 @@ $('#openOpencode').onclick = async () => {
   if (!r.ok) { $('#freeCount').textContent = r.error; $('#freeCount').classList.add('bad'); }
 };
 $('#closeSettings').onclick = async () => {
+  if (wizAlone && WIZARD.needsWizard(S.settings)) S.settings = await window.api.setSettings({ wizardSkip: true });
   if (document.body.classList.contains('preset-only')) {
     resetLocalQwenCard();
     globalThis.window?.CzekSiteStudio?.leave();
@@ -1241,7 +1248,6 @@ function showKeysFile(st) {
   if (st.error) txt += ' ' + st.error;
   $('#kfState').textContent = txt.trim();
 }
-window.api.keysFile().then(showKeysFile).catch(() => {});
 // klíče na více zařízeních (src/keyVault.js): jeden kód, šifrováno v appce
 function renderVault(st, msg) {
   const box = $('#vaultBox');
@@ -1282,7 +1288,6 @@ function renderVault(st, msg) {
   status.setAttribute('aria-live', 'polite');
   box.append(status);
 }
-window.api.vault('get').then((st) => renderVault(st)).catch(() => {});
 $('#wizVault')?.addEventListener('click', () => { showPage('providers'); $('#vaultSection')?.scrollIntoView({ block: 'start' }); setTimeout(() => $('#vaultBox input')?.focus(), 50); });
 window.api.onKeysChanged?.(async () => { S.settings = await window.api.getSettings(); renderProviders(); renderCustom(); renderVault(await window.api.vault('get')); });
 $('#kfPick').onclick = async () => { showKeysFile(await window.api.keysFilePick()); S.settings = await window.api.getSettings(); renderProviders(); renderCustom(); };
@@ -1368,7 +1373,9 @@ function renderWizard() {
   inp.id = 'wizKey';
   inp.placeholder = t('wiz.paste');
   inp.autocomplete = 'off';
-  const save = el('button', 'btn primary small', t('wiz.saveTest'));
+  const save = el('button', 'btn small', t('wiz.saveTest'));
+  inp.oninput = () => save.classList.toggle('primary', !!inp.value.trim()); // žlutě vždy jen další krok
+
   const res = el('div', 'test' + (wiz.msg ? ' ' + wiz.msg.cls : ''), wiz.msg?.text || '');
   save.onclick = async () => {
     const v = WIZARD.cleanKey(inp.value);
@@ -1388,7 +1395,7 @@ function renderWizard() {
     // A key save remains valid, but its result belongs only to the view that started it.
     if (view !== wiz.view) { loadModels(true); return; }
     const moved = target !== s.id ? t('wiz.moved', { name: wizDef(target)?.name || target, here: p.name }) + ' ' : '';
-    wiz.msg = r.ok ? { cls: 'ok', text: moved + t('wiz.ok', { model: r.model, s: (r.ms / 1000).toFixed(1) }) } : { cls: 'bad', text: moved + t('wiz.bad', { err: r.error }) };
+    wiz.msg = r.ok ? { cls: 'ok', text: moved + t('wiz.ok', { model: r.model, s: (r.ms / 1000).toFixed(1) }) } : { cls: r.verdict?.good ? 'ok' : 'bad', text: moved + (r.verdict?.text || t('wiz.bad', { err: r.error })) };
     loadModels(true);
     renderWizard();
   };

@@ -8,10 +8,11 @@ const crypto = require('crypto');
 const { PROVIDERS } = require('./providers');
 const chatProviders = require('./chatProviders');
 const CONNECTIONS = [...PROVIDERS, ...chatProviders.PROVIDERS];
+const WIZARD = require('./wizard');
 const webaiProviders = require('./webai/providers'); // registry služeb Web AI (src/webai/providers.js)
 const keysync = require('./keysync');
 const sync = require('./sync');
-const { profile } = require('./profile');
+const { profile, accountName } = require('./profile');
 const { backupProject } = require('./projectBackup');
 
 const MENU_KEYS = ['wizard', 'keys', 'models', 'omni', 'reload', 'skills', 'shareStats', 'publicTier', 'bench', 'fullLog', 'monitor', 'design', 'openLogs', 'selfReport', 'caveman', 'bypass', 'presets', 'teacherDefault', 'zen', 'race', 'allSkills', 'about', 'quit', 'classicLayout', 'claudeLook', 'reloadPage', 'zoomIn', 'zoomOut', 'zoomReset', 'fullscreen', 'devtools'].map((k) => 'menu.' + k);
@@ -20,6 +21,7 @@ const EVERY = 5 * 60e3;
 function createPanel(app) {
   const S = () => app.settings();
   let running = null;
+  const tested = new Map(), saved = new Map(); // výsledky zkoušek klíčů a kdy se klíč uložil (id poskytovatele)
   let last = { at: 0, error: '', summary: '' };
   let ghReady = null;
   // testy: místní repozitář místo GitHubu; bez něj se z dočasného profilu na GitHub nikdy nesahá
@@ -32,8 +34,9 @@ function createPanel(app) {
   }
   const originsFile = () => path.join(app.dataDir(), 'sync-origins.json');
 
+  // běží na pozadí; při prvním spuštění OpenCode odpoví i za 40 s
   async function api(p) {
-    const r = await fetch(app.origin() + p, { signal: AbortSignal.timeout(30000) });
+    const r = await require('./ocGet').ocGet(app.origin() + p, 120000);
     if (!r.ok) throw new Error(`OpenCode ${r.status} ${p}`);
     return r.json();
   }
@@ -72,7 +75,8 @@ function createPanel(app) {
         last = { at: Date.now(), error: '', summary: `↓ ${r.pulled} · ↑ ${r.pushed}${r.keys ? ` · klíče +${r.keys}` : ''}${r.failed ? ` · ${r.failed} se nepřeneslo` : ''}` };
         app.log(`[sync] ${last.summary}`);
       } catch (e) {
-        last = { at: Date.now(), error: e.message, summary: '' };
+        const slow = app.I18N.lang === 'en' ? 'OpenCode is not responding yet, try again in a moment.' : 'OpenCode ještě neodpovídá, zkus to za chvíli.';
+        last = { at: Date.now(), error: e.name === 'TimeoutError' ? slow : e.message, summary: '' };
         app.log(`[sync] selhala: ${e.message}`);
       } finally { running = null; }
     })();
@@ -112,7 +116,7 @@ function createPanel(app) {
 
   function menuItems() {
     const all = app.menu().items.flatMap((m) => m.submenu.items);
-    return Object.fromEntries(MENU_KEYS.map((k) => [k, all.find((i) => i.label === app.I18N.t(k))]).filter(([, i]) => i));
+    return Object.fromEntries(MENU_KEYS.map((k) => [k, all.find((i) => i.label === app.I18N.t(k) && i.visible !== false)]).filter(([, i]) => i));
   }
 
   const PROVIDER_GUIDES = {
@@ -222,19 +226,28 @@ function createPanel(app) {
     } catch { return false; }
   }
 
+  // Nastavení se otevře hned: GitHub, seznam projektů a fotka účtu dostanou WAIT ms, zbytek doběhne na pozadí
+  // (partial = ještě něco chybí, okno se zeptá znovu). Těsně po startu odpovídaly i přes 10 s.
+  const WAIT = 500;
+  let me = null, list = null, loading = null;
+  const load = () => loading || (loading = Promise.all([
+    (async () => { if (ghReady !== true) ghReady = testUrl ? true : offline ? false : await sync.github.ready(); })(),
+    projects().then((l) => { list = l; }),
+    profile(S()).then((p) => { me = p; }),
+  ]).finally(() => { loading = null; }));
+
   async function state() {
-    if (ghReady !== true) ghReady = testUrl ? true : offline ? false : await sync.github.ready();
     // nejdřív všechno, na co se čeká: stav synchronizace se musí číst až úplně nakonec, jinak pozdní odpověď ukáže starý
-    const list = await projects();
-    const me = await profile(S());
+    const partial = await Promise.race([load().then(() => false), new Promise((r) => setTimeout(r, WAIT, true))]);
     const s = S();
     const flmRunning = !s.providers?.freellmapi?.key && await freellmapiAlive();
     const flmGw = typeof app.freellmStatus === 'function'
       ? await app.freellmStatus().catch(() => null)
       : { installed: false, running: flmRunning, managed: false, port: 31415 };
+    const bad = app.badKeys?.() || { at: 0, ids: [] };
     const en = app.I18N.lang === 'en';
     return {
-      profile: me, modelTiers: app.modelTiers?.() || [],
+      partial, profile: { ...(me || { auto: accountName(), picture: '' }), name: s.profileName || accountName(), custom: s.profileName || '' }, modelTiers: app.modelTiers?.() || [],
       lang: app.I18N.lang,
       version: app.version(),
       pendingUpdate: typeof app.pendingUpdate === 'function' ? app.pendingUpdate() : null,
@@ -260,6 +273,7 @@ function createPanel(app) {
             autoStart: s.providers?.freellmapi?.autoStart === true || (!!s.providers?.freellmapi?.key && s.providers?.freellmapi?.autoStart !== false),
           } : null,
           explicit: !!p.keyEnv,
+          test: s.providers?.[p.id]?.key ? tested.get(p.id) || (bad.ids.includes(p.id) && !(saved.get(p.id) > bad.at) ? { kind: 'bad', good: false, text: app.I18N.t('keytest.last') } : null) : null,
         };
       }),
       // Web AI (fáze 4): hlavní přepínač + přepínače služeb a jejich poslední stav z enginu ( stavů nezná,
@@ -276,15 +290,23 @@ function createPanel(app) {
         };
       })(),
       sync: { enabled: !!s.sync?.enabled, keys: s.sync?.keys !== false, ready: ghReady, repo: s.sync?.repo || '', device: device(), running: !!running, ...last },
-      projects: { auto: !!s.projectsAuto, list },
+      projects: { auto: !!s.projectsAuto, list: list || [], loading: !list },
     };
   }
 
+  const tx = (en, cs) => (app.I18N.lang === 'en' ? en : cs);
   async function handle(op, arg) {
     try {
-      let message = '';
+      let message = '', keyFor = '';
       if (op === 'checkUpdate') return await app.checkUpdate();
     if (op === 'applyUpdate') return typeof app.applyUpdate === 'function' ? app.applyUpdate() : { ok: false };
+      // účty s předplatným (ChatGPT, GitHub Copilot…): přihlašuje OpenCode v prohlížeči uživatele, src/ocAccounts.js
+      if (op === 'usage') return await app.usage();
+      if (op === 'accounts') return app.accounts ? await app.accounts.state() : { ready: false, list: [] };
+      if (op === 'accountLogin') { await app.accounts.login(String(arg)); return await app.accounts.state(); }
+      if (op === 'accountCode') { await app.accounts.submit(String(arg?.id), arg?.code); return await app.accounts.state(); }
+      if (op === 'accountLogout') { await app.accounts.logout(String(arg)); return await app.accounts.state(); }
+      if (op === 'accountCancel') { app.accounts.cancel(); return await app.accounts.state(); }
       if (op === 'localAiStatus') return await app.localAiStatus();
       if (op === 'localAiAction') {
         if (!['install', 'plan', 'start', 'stop'].includes(arg?.op)) return { error: 'Invalid Local AI action.' };
@@ -302,15 +324,27 @@ function createPanel(app) {
       if (op === 'profileName') {
         S().profileName = String(arg || '').trim().slice(0, 40);
         app.saveSettings();
+      } else if (op === 'settingsOpen') {
+        app.panelOpen?.(arg === true);
+        return {};
       } else if (op === 'menu') {
         const item = menuItems()[arg];
         if (!item) return { error: 'neznámá volba' };
         const w = app.win();
         item.click(undefined, w, w.webContents);
+        for (let i = 0; i < 8 && !app.restartHeld?.(); i++) await new Promise((r) => setTimeout(r, 60));
+        if (app.restartHeld?.()) message = tx('The change applies when you close the settings.', 'Změna začne platit, až nastavení zavřeš.');
       } else if (op === 'key') {
-        const p = CONNECTIONS.find((x) => x.id === arg?.id);
+        let p = CONNECTIONS.find((x) => x.id === arg?.id);
         const key = app.cleanKey(String(arg?.key || ''));
         if (!p || !key) return { error: 'prázdný klíč' };
+        if (!p.keyEnv && !p.gateway && p.id !== 'freellmapi') {
+          const wrong = WIZARD.notKey(key); // odkaz, e-mail nebo kus klíče
+          if (wrong) return { error: app.I18N.t('wiz.notKey.' + wrong) };
+          const owner = WIZARD.ownerOf(key), real = owner && owner !== p.id && CONNECTIONS.find((x) => x.id === owner);
+          if (real) { message = app.I18N.t('wiz.moved', { name: real.name, here: p.name }); p = real; } // klíč jiné služby patří k ní
+          tested.delete(p.id); saved.set(p.id, Date.now()); keyFor = p.id;
+        }
         if (p.keyEnv) {
           await chatProviders.validate(p, key);
           message = app.I18N.lang === 'en'
@@ -333,6 +367,13 @@ function createPanel(app) {
         S().providers[p.id] = { ...S().providers[p.id], key, enabled: true };
         if (!p.keyEnv) app.keysChanged();
         app.saveSettings();
+      } else if (op === 'keyTest') {
+        const id = String(arg || '');
+        if (!S().providers?.[id]?.key || !app.testKey) return {};
+        const r = await Promise.race([app.testKey(id), new Promise((ok) => setTimeout(ok, 60000, null))]);
+        const v = r?.verdict || { kind: 'down', good: false, text: app.I18N.t('keytest.down') };
+        tested.set(id, { kind: v.kind, good: v.good, text: v.text });
+        return { test: tested.get(id) };
       } else if (op === 'disconnectChatProvider') {
         if (!chatProviders.sourceFor(arg)) return { error: 'Invalid connection.' };
         delete S().providers[arg];
@@ -363,6 +404,10 @@ function createPanel(app) {
       } else if (op === 'keyUrl') {
         const p = CONNECTIONS.find((x) => x.id === arg);
         if (p?.keyUrl) app.openUrl(p.keyUrl);
+      } else if (op === 'colorScheme') {
+        S().colorScheme = ['dark', 'light'].includes(arg) ? arg : 'system';
+        app.saveSettings();
+        app.nativeTheme.themeSource = S().colorScheme;
       } else if (op === 'lang') {
         S().lang = arg === 'en' ? 'en' : 'cs';
         app.I18N.setLang(S().lang);
@@ -392,33 +437,40 @@ function createPanel(app) {
         app.saveSettings();
         app.webaiChanged?.(w);
         message = w.enabled
-          ? 'Web AI zapnuto: trasa /czek/webai běží ihned, nástroj web_ai se v okně OpenCode objeví po jeho restartu. Prompty jdou na web služby – viz varování výše.'
-          : 'Web AI vypnuto – žádný provoz ven.';
+          ? tx('Web AI is on. The agent gets the web_ai tool when you close the settings. Your prompts go to the web services, see the warning above.', 'Web AI je zapnuté. Agent dostane nástroj web_ai, až nastavení zavřeš. Zadání jde na web služby, viz varování výše.')
+          : tx('Web AI is off, nothing is sent out.', 'Web AI je vypnuté, nic neodchází ven.');
       } else if (op === 'webaiLogin') {
         // Web AI (fáze 4): tlačítko Přihlásit – stránku služby otevře panel Prohlížeč (stejný trvalý profil jako
         // vestavěný prohlížeč Web AI), přihlášení dělá jen uživatel; appka se sama nepřihlašuje (tvrdé pravidlo).
         const a = webaiProviders.get(String(arg?.service || ''));
-        if (!a) return { error: 'neznámá služba' };
+        if (!a) return { error: tx('Unknown service.', 'Neznámá služba.') };
         const shown = await app.webaiLogin(a.url);
         message = shown
-          ? 'Panel Prohlížeč je otevřený na ' + a.url + ' – přihlas se ručně (appka se sama nepřihlašuje). Po přihlášení můžeš službu otestovat tlačítkem Vyzkoušet.'
-          : 'Stránka služby ' + a.url + ' se načte v prohlížeči appky; panel se v okně neotevře (okno je skryté). Přihlášení dělá jen uživatel.';
+          ? tx(`The Browser panel is open at ${a.url}. Sign in there yourself, then press Try.`, `Panel Prohlížeč je otevřený na ${a.url}. Přihlas se tam a pak zmáčkni Vyzkoušet.`)
+          : tx(`${a.url} is loading in the app's browser. Sign in there yourself.`, `Stránka ${a.url} se načítá v prohlížeči appky. Přihlásit se musíš ty.`);
       } else if (op === 'webaiTry') {
         // Web AI (fáze 4): tlačítko Vyzkoušet – malý testovací dotaz přes frontu služby (kontrola tajemství,
         // stavy enginu, success-rate pro Monitor). Bez zapnutého Web AI žádný provoz ven.
         const ctl = app.webai?.();
         if (!ctl) {
-          message = 'Web AI není zapnuto – nejdřív zapni hlavní přepínač výše (výchozí stav je VYPNUTO). Žádný dotaz se neposlal.';
+          message = tx('Web AI is off. Turn on the main switch above first. Nothing was sent.', 'Web AI je vypnuté. Nejdřív zapni hlavní přepínač nahoře. Nic se neposlalo.');
         } else {
           const id = String(arg?.service || '');
+          const name = (webaiProviders.list().find((p) => p.id === id)?.title || id).split(' (')[0];
           const r = await ctl.call('ask', { service: id, prompt: 'odpověz slovem ok' });
           message = r.ok
-            ? 'Zkouška služby ' + id + ' proběhla: odpověď ' + String(r.text || '').length + ' znaků za ' + ((r.ms || 0) / 1000).toFixed(1) + ' s (stav: ' + r.status + ').'
-            : 'Zkouška služby ' + id + ' selhala (' + r.status + '): ' + r.text;
+            ? tx(`${name} works: it answered in ${((r.ms || 0) / 1000).toFixed(1)} s.`, `${name} funguje: odpověď přišla za ${((r.ms || 0) / 1000).toFixed(1)} s.`)
+            : ({
+              'login-required': tx(`${name}: you are not signed in. Press Log in, sign in on the page, then try again.`, `${name}: chybí přihlášení. Zmáčkni Přihlásit, přihlas se na stránce a zkus to znovu.`),
+              captcha: tx(`${name}: the page wants to check that you are human. Open it with Log in and confirm it there.`, `${name}: stránka si chce ověřit, že jsi člověk. Otevři ji tlačítkem Přihlásit a potvrď to tam.`),
+              limit: tx(`${name}: the free limit is used up for now.`, `${name}: limit zdarma je teď vyčerpaný.`),
+              'stale-selectors': tx(`${name}: the page has changed and the app cannot find where to write.`, `${name}: stránka se změnila a appka na ní nenašla pole pro zprávu.`),
+              timeout: tx(`${name}: no answer arrived in time.`, `${name}: odpověď nepřišla včas.`),
+            }[r.status] || tx(`${name} did not answer (${r.status}): `, `${name} neodpověděl (${r.status}): `) + (r.text || ''));
         }
       } else if (op !== 'get') return { error: 'neznámý požadavek' };
       const st = await state();
-      return op === 'get' ? st : { state: st, message };
+      return op === 'get' ? st : { state: st, message, ...(keyFor ? { keyFor } : {}) };
     } catch (e) {
       return { error: e.message };
     }

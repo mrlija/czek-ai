@@ -6,6 +6,7 @@
 // Snímky jdou do dočasného profilu (aby test nepřepisoval sledované důkazy); pro evidence: FIGCRAFT_SHOT_OUT=<adresář>.
 //   OPENCODE_BIN=<opencode> [FIGCRAFT_WEB=<rozbalené figcraft-web-0.19.0>] [FIGCRAFT_SHOT_OUT=<adresář>] node test/app-design.js
 'use strict';
+if (process.env.APP_EXE === 'none') delete process.env.APP_EXE; // „none“ = ze zdrojáků, jako u ostatních testů
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -41,7 +42,8 @@ const readLog = () => { for (const f of ['zdarma.log', 'czek-ai.log']) { const p
 const evAt = (part, expr) => Promise.race([cdp.evaluate(CDP, part, expr), wait(10000).then(() => ({ err: 'cdp timeout' }))]).catch((e) => ({ err: e.message }));
 
 (async () => {
-  const child = spawn(require('electron'), require('./electron-args').srcArgs(['.', '--password-store=basic', `--remote-debugging-port=${CDP}`]), { cwd: root, env, stdio: 'ignore', detached: process.platform !== 'win32' });
+  const flags = ['--password-store=basic', `--remote-debugging-port=${CDP}`]; // APP_EXE = sestavená appka místo zdrojáků
+  const child = spawn(process.env.APP_EXE || require('electron'), process.env.APP_EXE ? flags : require('./electron-args').srcArgs(['.', ...flags]), { cwd: root, env, stdio: 'ignore', detached: process.platform !== 'win32' });
   let exited = null;
   child.on('exit', (c, s) => { exited = { c, s }; });
   try {

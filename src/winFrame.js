@@ -9,13 +9,13 @@ const STRIP = 34;         // pruh nad obsahem u vlastních oken appky (nastaven�
 const on = () => process.platform === 'win32' && process.env.CZEK_FRAME !== '1';
 
 const RGB = /^rgba?\(\s*(\d{1,3})(?:\.\d+)?[\s,]+(\d{1,3})(?:\.\d+)?[\s,]+(\d{1,3})/;
-/** „rgb(31, 30, 29)“ → { color: '#1f1e1d', symbolColor } ; nic jiného než barva neprojde (hodnota jde ze stránky). */
+/** „rgb(30, 31, 33)“ → { color: '#1e1f21', symbolColor } ; nic jiného než barva neprojde (hodnota jde ze stránky). */
 function overlayOf(css, height = HEIGHT) {
   const m = RGB.exec(String(css || '').slice(0, 80));
   if (!m) return null;
   const c = m.slice(1, 4).map((n) => Math.min(255, Number(n)));
   const light = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) > 140;
-  return { color: '#' + c.map((n) => n.toString(16).padStart(2, '0')).join(''), symbolColor: light ? '#33322f' : '#d6d4cc', height };
+  return { color: '#' + c.map((n) => n.toString(16).padStart(2, '0')).join(''), symbolColor: light ? '#36393e' : '#c6c8ca', height };
 }
 
 /** Volby pro new BrowserWindow. */
@@ -44,7 +44,6 @@ header :is(button, a, input, select, [role="button"]), [data-czek-hdr], [data-po
 [data-czek-settings] [data-column] { padding-top: 12px !important; }
 html:not(.czek-br-open):not(.czek-fc-open) body header:not(main header) { padding-right: var(--czek-wc); box-sizing: border-box; }
 /* Docked panels span full height to the top edge (no black strip). Reserve --czek-wc on the right so close × sits left of Windows − □ ×. */
-[data-czek-br], [data-czek-fc] { top: 0 !important; }
 [data-czek-br] .br-bar, [data-czek-fc] .fc-bar { height: ${HEIGHT}px !important; flex: 0 0 ${HEIGHT}px !important; box-sizing: border-box; padding-right: calc(var(--czek-wc, 144px) + 10px) !important; -webkit-app-region: drag; }
 [data-czek-br] .br-bar :is(button, input), [data-czek-fc] .fc-bar button { -webkit-app-region: no-drag !important; app-region: no-drag !important; }
 `;

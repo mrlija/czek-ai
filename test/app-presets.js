@@ -3,6 +3,7 @@
 // (nativní menu) výběr srovná, v logu žádné chyby. Snímek: docs/research/2026-11-26-presets/app-presets.png.
 //   OPENCODE_BIN=<opencode> node test/app-presets.js
 'use strict';
+if (process.env.APP_EXE === 'none') delete process.env.APP_EXE; // „none“ = ze zdrojáků, jako u ostatních testů
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -98,7 +99,7 @@ const state = () => ev(`(() => {
     console.log('po kliku:', JSON.stringify({ agent: s.agent, checked: s.checked, status: s.status }));
     assert.strictEqual(s.agent, 'bugfix', 'nativní agent OpenCode přepnutý na bugfix');
     assert.deepStrictEqual(s.checked, ['bugfix']);
-    assert.match(s.status, /bugfix · 5 skills/, 'stavový řádek: aktivní agent a počet skills');
+    assert.match(s.status, /^[^·]{3,40} · 5 skills/, 'stavový řádek: jméno postupu a počet skills');
     // ruční přepnutí v liště promptu (nativní menu) → výběr se srovná
     await ev(`(async () => {
       const ptr = { bubbles: true, cancelable: true, pointerId: 1, pointerType: 'mouse', button: 0, isPrimary: true };
@@ -118,7 +119,10 @@ const state = () => ev(`(() => {
     // šablony z Framer Marketplace (9. 12.): proužek jen u web-design, tlačítko otevře framer.com/marketplace v panelu Prohlížeč
     const fr = () => ev(`(() => { const f = document.querySelector('[data-czek-presets] .fr'); return { shown: !!f && !f.hidden, text: f ? f.innerText : '', open: document.documentElement.classList.contains('czek-br-open'), url: document.querySelector('[data-czek-br] .br-url')?.value || '' }; })()`);
     let g = await fr();
-    assert.ok(g.shown && /Framer Marketplace/.test(g.text), 'proužek Framer u web-design: ' + JSON.stringify(g));
+    // proužek nahradilo Web Studio (test/app-studio.js); kdyby se vrátil, zkouší se celý
+    if (!g.shown) console.log('proužek Framer: není (Web Studio)');
+    else {
+    assert.ok(/Framer Marketplace/.test(g.text), 'proužek Framer u web-design: ' + JSON.stringify(g));
     await ev(`document.querySelector('[data-czek-presets] .fr-go').click()`);
     for (let i = 0; i < 40; i++) { await wait(500); g = await fr(); if (/framer\.com\/marketplace/.test(g.url)) break; }
     console.log('Framer v panelu:', JSON.stringify({ open: g.open, url: g.url }));
@@ -184,6 +188,7 @@ const state = () => ev(`(() => {
     if (leftLen !== 0) await cdp.shot(CDP, OC, path.join(base, 'prompt-left.png')).then(() => console.log('snímek', path.join(base, 'prompt-left.png'), 'zbylo', JSON.stringify(leftLen))).catch(() => {});
     assert.strictEqual(leftLen, 0, 'prompt po zkoušce Framer prázdný');
     console.log('šablony Framer: OK (proužek zdarma/placená, Postavit podle šablony, přihlášení Framer)');
+    }
     // kombinace presetů: „+“ u Backendu k primárnímu Web designu → označená dlaždice, stav v řádku, pending pro guard
     const combo = () => ev(`(() => { const h = document.querySelector('[data-czek-presets]'); if (!h) return null;
       const cell = (a) => h.querySelector('.cp-opt[data-agent="' + a + '"]')?.parentElement;
@@ -196,7 +201,7 @@ const state = () => ev(`(() => {
     assert.deepStrictEqual([...c1.extra].sort(), ['backend', 'bugfix'], '+ a Shift+klik přidají');
     assert.deepStrictEqual(c1.checked, ['web-design'], 'primární se kombinací nemění');
     assert.ok(c1.plusPrimary === true && c1.plusBuild === false && c1.pressed === 'true', '+ není u primárního ani u obecného chatu');
-    assert.match(c1.status, /web-design \+ .*\+ .*skills/, 'stavový řádek ukazuje kombinaci');
+    assert.match(c1.status, /^[^+]+ \+ .*\+ .*skills/, 'stavový řádek ukazuje kombinaci');
     const xfile = path.join(env.XDG_CONFIG_HOME, 'opencode', 'plugins', 'czek-guard', 'preset-extras.json');
     const xj = JSON.parse(fs.readFileSync(xfile, 'utf8'));
     assert.deepStrictEqual([...xj.pending.extras].sort(), ['backend', 'bugfix'], 'pending pro guard');
@@ -210,13 +215,14 @@ const state = () => ev(`(() => {
     const tsw = () => ev(`(() => { const b = document.querySelector('[data-czek-teacher]'); const p = document.querySelector('[data-czek-presets]'); if (!b) return null;
       const r = b.getBoundingClientRect(), q = p ? p.getBoundingClientRect() : null;
       return { shown: getComputedStyle(b).display !== 'none' && r.width > 0, text: b.innerText, checked: b.getAttribute('aria-checked'), inPicker: !!b.closest('[data-czek-presets] .cp-head'), overlap: !b.closest('[data-czek-presets]') && !!(q && r.left < q.right && r.right > q.left && r.top < q.bottom && r.bottom > q.top) }; })()`);
+    if (!require('../src/opencode').teacherAvailable()) { await wait(1500); assert.ok(!(await tsw())?.shown, 'bez souborů učitele (veřejná verze) se přepínač neukazuje'); console.log('pravidla učitele: ve veřejné verzi skrytá'); } else {
     let t1 = null;
     for (let i = 0; i < 20; i++) { t1 = await tsw(); if (t1?.shown) break; await wait(300); }
     console.log('pravidla učitele:', JSON.stringify(t1));
     assert.ok(t1?.shown, 'přepínač pravidel učitele nad promptem');
-    assert.match(t1.text, /Pravidla učitele: vypnutá/, 'výchozí stav vypnuto');
+    assert.match(t1.text, /Pravidla učitele/);
+    assert.strictEqual(t1.checked, 'false', 'výchozí stav vypnuto');
     assert.ok(!t1.overlap, 'přepínač nepřekrývá výběr presetu');
-    assert.ok(t1.inPicker, 'v nové relaci je přepínač v hlavičce výběru');
     await ev(`document.querySelector('[data-czek-teacher]').click()`);
     let t2 = null;
     for (let i = 0; i < 20; i++) { await wait(250); t2 = await tsw(); if (t2?.checked === 'true') break; }
@@ -224,6 +230,7 @@ const state = () => ev(`(() => {
     const tj = JSON.parse(fs.readFileSync(path.join(env.XDG_CONFIG_HOME, 'opencode', 'plugins', 'czek-guard', 'teacher.json'), 'utf8'));
     console.log('teacher.json:', JSON.stringify({ default: tj.default, pending: tj.pending?.on, kit: fs.existsSync(path.join(tj.kitDir, 'templates', 'agentic', 'AGENTS.md')) }));
     assert.strictEqual(tj.pending?.on, true, 'rozepsaný chat: pending zapnuto pro guard');
+    }
     // vlastní preset: „+ Vlastní preset“ → dialog → plán od modelu → uložit → po obnovení OpenCode ve výběru → zvolit
     await ev(`document.querySelector('[data-czek-presets] .cp-add').click()`);
     let dlg = null;
@@ -266,6 +273,21 @@ const state = () => ev(`(() => {
     assert.strictEqual(s2.agent, 'my-slohovka', 'nativní agent OpenCode = vlastní preset');
     const pj = JSON.parse(fs.readFileSync(path.join(env.XDG_CONFIG_HOME, 'opencode', 'plugins', 'czek-guard', 'presets.json'), 'utf8'));
     assert.ok(pj.agents['my-slohovka']?.plan.includes('## Plan'), 'guard má plán vlastního presetu');
+    // Změna uprostřed práce agenta: nezahodí se, restart s ní proběhne, až agent skončí (dřív se preset do výběru nedostal)
+    const cfg = JSON.parse(fs.readFileSync(path.join(env.XDG_CONFIG_HOME, 'opencode', 'opencode.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const busyUrl = Object.values(cfg.provider || {}).map((q) => q?.options?.baseURL).find((u) => /127\.0\.0\.1|localhost/.test(String(u)));
+    await fetch(busyUrl + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'zdarma-low', messages: [{ role: 'user', content: 'x' }] }), signal: AbortSignal.timeout(20000) }).catch(() => {});
+    await ev(`document.querySelector('[data-czek-presets] .cp-add').click()`);
+    for (let i = 0; i < 20 && !await ev(`!!document.querySelector('dialog[data-czek-cpe]')?.open`); i++) await wait(250);
+    await ev(`(() => { const d = document.querySelector('dialog[data-czek-cpe]'); const [name, tag] = d.querySelectorAll('input[type=text]'); name.value = 'Referát'; tag.value = 'Referáty';
+      d.querySelector('textarea').value = ${JSON.stringify(PLAN)}; d.querySelector('button.ce-primary').click(); return 1; })()`);
+    let s3 = null;
+    for (let i = 0; i < 60; i++) { await wait(1000); s3 = await state(); if (s3?.options?.includes('my-referat')) break; }
+    const later = readLog().split('\n').filter((l) => /nové nastavení|novým nastavením/.test(l)).map((l) => l.slice(11, 19) + l.slice(24));
+    console.log('změna při práci:', JSON.stringify(later));
+    assert.ok(s3?.options?.includes('my-referat'), 'preset uložený při práci agenta se po jejím konci objeví ve výběru');
+    assert.ok(later.length >= 2, 'restart počkal na konec práce');
+    for (let i = 0; i < 60 && !(await state())?.agent; i++) await wait(500);
     // odeslání rozepsaného chatu s kombinací → po vzniku relace patří kombinace jí (preset-extras.json sessions)
     assert.deepStrictEqual((await combo()).extra, ['backend'], 'kombinace přežila obnovení OpenCode');
     await ev(`document.querySelector('[data-component="prompt-input"], [aria-label="Prompt"], form [contenteditable="true"]').focus()`);

@@ -6,6 +6,7 @@ const COACHING = require('./coaching');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 
 // Stejně jako OpenCode: globální konfigurace v $XDG_CONFIG_HOME/opencode, jinak ~/.config/opencode.
 // (OPENCODE_CONFIG_DIR je u OpenCode jen další vrstva navíc, nenahrazuje globální konfiguraci.)
@@ -87,68 +88,38 @@ const VISION_RE = '/^(zdarma-|auto\\/)/';
 const WARM_HOLD_MARK = '/*czek-warm-hold*/';
 const NO_DEP_SHIM = `${NO_DEP_MARK} const tool = Object.assign((def) => def, { schema: { string() { const s = { optional: () => s, describe: () => s }; return s; } } });`;
 
-/** Nainstaluje oficiální @omniroute/opencode-plugin do <CONFIG_DIR>/plugins/omniroute (jako `omniroute setup opencode`). */
-function installOmniPlugin(pluginSrc) {
-  const src = pluginSrc || require('./omniroute').findPlugin();
-  if (!src) throw new Error('Oficiální plugin @omniroute/opencode-plugin nebyl v instalaci OmniRoute nalezen.');
-  const target = PLUGIN_DIR();
-  const srcPkg = path.join(src, 'package.json');
-  const dstPkg = path.join(target, 'package.json');
-  const dstEntry = path.join(target, 'dist', 'index.js');
-  let same = false;
-  try {
-    same = fs.existsSync(dstEntry)
-      && JSON.parse(fs.readFileSync(srcPkg, 'utf8')).version === JSON.parse(fs.readFileSync(dstPkg, 'utf8')).version
-      && fs.readFileSync(dstEntry, 'utf8').includes('/*zdarma-combo-display*/')
-      && fs.readFileSync(dstEntry, 'utf8').includes(AUTO_MARK)
-      && fs.readFileSync(dstEntry, 'utf8').includes(NO_DEP_MARK)
-      && fs.readFileSync(dstEntry, 'utf8').includes(VISION_MARK)
-      && fs.readFileSync(dstEntry, 'utf8').includes(WARM_HOLD_MARK);
-  } catch {}
-  if (!same) {
-    fs.mkdirSync(target, { recursive: true });
-    fs.copyFileSync(srcPkg, dstPkg);
-    fs.cpSync(path.join(src, 'dist'), path.join(target, 'dist'), { recursive: true });
-    // Zachovat combo.displayName (přehled poskytovatelů u sjednoceného modelu) jako popisek v OpenCode
-    // a nechat combo projít i při zúžení raw modelů přes visibleModels.
-    let code = fs.readFileSync(dstEntry, 'utf8');
-    code = code
-      .replace(
-        'name: combo.name && combo.name.trim().length > 0 ? combo.name : combo.id,',
-        'name: /*zdarma-combo-display*/ (combo.displayName && combo.displayName.trim()) || (combo.name && combo.name.trim()) || combo.id,',
-      )
-      .replace(
+// Úpravy kopie pluginu: [jméno, co hledat, čím nahradit]. Co se v jeho nové verzi nenajde, vypíše se do logu (dřív úprava tiše
+// zmizela a kvůli chybějící značce se celý plugin kopíroval při každém zápisu konfigurace).
+const PLUGIN_PATCHES = () => [
+  ['combo-label',
+    'name: combo.name && combo.name.trim().length > 0 ? combo.name : combo.id,',
+    'name: /*zdarma-combo-display*/ (combo.displayName && combo.displayName.trim()) || (combo.name && combo.name.trim()) || combo.id,'],
+  ['combo-label-compression',
         'const displayName = hasMembers && compressionSuffix ? `${friendlyName} ${compressionSuffix}` : friendlyName;',
-        'const labelBase = (combo.displayName && combo.displayName.trim()) || friendlyName; const displayName = hasMembers && compressionSuffix ? `${labelBase} ${compressionSuffix}` : labelBase;',
-      )
-      .replace(
-        'function passesComboAllowlist(combo, visible) {\n  if (!visible) return true;',
-        'function passesComboAllowlist(combo, visible) {\n  if (!visible || combo?.id) return true;',
-      )
-      // auto/* s kontextem největšího kandidáta → strop AUTO_CONTEXT (viz nahoře)
-      .replace(
-        '      return models;\n    }\n  };\n}\nfunction createOmniRouteFetchInterceptor(',
-        () => '      return czekClampAuto(models);\n    }\n  };\n}\n' + AUTO_CLAMP_FN + 'function createOmniRouteFetchInterceptor(',
-      )
-      .replace(
-        '    options: { baseURL, apiKey },\n    models\n  };',
-        '    options: { baseURL, apiKey },\n    models: czekClampAuto(models)\n  };',
-      )
-      // Plugin bez závislosti na @opencode-ai/plugin (viz NO_DEP_MARK): import nahradit náhradou, nástroj
-      // omniroute_sync_models (jediné použití) a jeho dva příkazy neregistrovat.
-      .replace('import { tool } from "@opencode-ai/plugin";', () => NO_DEP_SHIM)
-      // obrázky u tier combo – statický katalog (config shim) i dynamický (hook models), viz VISION_MARK
-      .replace(
+        'const labelBase = (combo.displayName && combo.displayName.trim()) || friendlyName; const displayName = hasMembers && compressionSuffix ? `${labelBase} ${compressionSuffix}` : labelBase;'],
+  ['combo-visible',
+    'function passesComboAllowlist(combo, visible) {\n  if (!visible) return true;',
+    'function passesComboAllowlist(combo, visible) {\n  if (!visible || combo?.id) return true;'],
+  // auto/* s kontextem největšího kandidáta → strop AUTO_CONTEXT (viz nahoře)
+  ['auto-clamp',
+    '      return models;\n    }\n  };\n}\nfunction createOmniRouteFetchInterceptor(',
+    () => '      return czekClampAuto(models);\n    }\n  };\n}\n' + AUTO_CLAMP_FN + 'function createOmniRouteFetchInterceptor('],
+  ['auto-clamp-static',
+    '    options: { baseURL, apiKey },\n    models\n  };',
+    '    options: { baseURL, apiKey },\n    models: czekClampAuto(models)\n  };'],
+  // Plugin bez závislosti na @opencode-ai/plugin (viz NO_DEP_MARK): import nahradit náhradou, nástroj
+  // omniroute_sync_models (jediné použití) a jeho dva příkazy neregistrovat.
+  ['no-dep', 'import { tool } from "@opencode-ai/plugin";', () => NO_DEP_SHIM],
+  // obrázky u tier combo – statický katalog (config shim) i dynamický (hook models), viz VISION_MARK
+  ['vision-static',
         '      const key = buildComboKey(combo, usedComboKeys, opts.omnirouteProviderId).split("/").pop();',
-        () => `      ${VISION_MARK} if (${VISION_RE}.test(String(combo.name || ""))) { entry.attachment = true; entry.modalities = { input: [...new Set([...((entry.modalities && entry.modalities.input) || ["text"]), "image"])], output: (entry.modalities && entry.modalities.output) || ["text"] }; }\n      const key = buildComboKey(combo, usedComboKeys, opts.omnirouteProviderId).split("/").pop();`,
-      )
-      .replace(
+        () => `      ${VISION_MARK} if (${VISION_RE}.test(String(combo.name || ""))) { entry.attachment = true; entry.modalities = { input: [...new Set([...((entry.modalities && entry.modalities.input) || ["text"]), "image"])], output: (entry.modalities && entry.modalities.output) || ["text"] }; }\n      const key = buildComboKey(combo, usedComboKeys, opts.omnirouteProviderId).split("/").pop();`],
+  ['vision-dynamic',
         '  const comboApiBlock = (() => {',
-        () => `  ${VISION_MARK} if (${VISION_RE}.test(String(combo.name || ""))) { capabilities.attachment = true; capabilities.input.image = true; }\n  const comboApiBlock = (() => {`,
-      )
-      // Warm snapshot do úspěšného refreshe (viz WARM_HOLD_MARK): při selhání pozadí (modelsFetchThrew) a
-      // přítomné diskové snapshoty nestorovat cache prázdným lokálním výsledkem, ale daty ze snapshotu.
-      .replace(
+        () => `  ${VISION_MARK} if (${VISION_RE}.test(String(combo.name || ""))) { capabilities.attachment = true; capabilities.input.image = true; }\n  const comboApiBlock = (() => {`],
+  // Warm snapshot do úspěšného refreshe (viz WARM_HOLD_MARK): při selhání pozadí (modelsFetchThrew) a
+  // přítomné diskové snapshoty nestorovat cache prázdným lokálním výsledkem, ale daty ze snapshotu.
+  ['warm-hold',
         '        cache.set(cacheKey, {\n          rawModels: localRawModels,\n          rawCombos: localRawCombos,\n          rawEnrichment: localRawEnrichment,\n          rawCompressionCombos: localRawCompressionCombos,\n          rawConnections: localRawConnections,\n          expiresAt: now() + resolved.modelCacheTtl\n        });',
         () => `        ${WARM_HOLD_MARK} cache.set(cacheKey, modelsFetchThrew && warmSnapshot ? {
           rawModels: warmSnapshot.rawModels,
@@ -164,9 +135,62 @@ function installOmniPlugin(pluginSrc) {
           rawCompressionCombos: localRawCompressionCombos,
           rawConnections: localRawConnections,
           expiresAt: now() + resolved.modelCacheTtl
-        });`,
-      )
-      .replace(/config: configWithSyncCommand,\s*tool: \{\s*omniroute_sync_models: syncTool\s*\}/, 'config: baseConfigHook');    fs.writeFileSync(dstEntry, code, 'utf8');
+        });`],
+  ['no-sync-tool', /config: configWithSyncCommand,\s*tool: \{\s*omniroute_sync_models: syncTool\s*\}/, 'config: baseConfigHook'],
+  // Gemini: ze schémat se maže klíč `ref` (odkaz ve schématu), ale i PARAMETR jménem ref → nástroj browser neměl čím ukázat na prvek
+  ['gemini-ref', '    if (GEMINI_SCHEMA_KEYS_TO_REMOVE.has(key)) {\n      delete schema[key];', '    if (GEMINI_SCHEMA_KEYS_TO_REMOVE.has(key) && !(key === "ref" && isRecord2(schema[key]))) {\n      delete schema[key];'],
+  // Seznam modelů patří jedné složce. OpenCode drží načtené nastavení v paměti a objekt `provider` z něj dává všem složkám
+  // společný; plugin do něj zapisoval, takže první nepovedený (prázdný) seznam zůstal napořád: příště ho pokládal za nastavený
+  // uživatelem („already set by user“) a modely už nenačetl ani po obnovení složky. 24. 12. 2026: 1718 marných obnovení za
+  // 4 hodiny, pomohl jen restart appky. Plugin teď pracuje s vlastní kopií.
+  ['own-provider', '    const existingProviders = input2.provider;\n', '    /*czek-own-provider*/ if (input2.provider) input2.provider = { ...input2.provider };\n    const existingProviders = input2.provider;\n'],
+  // Ve startovní špičce OmniRoute odpoví na /v1/models jednou 503 a za vteřinu už normálně. Plugin se neptal znovu: složka zůstala
+  // jen s tiery a pro příští start se neuložilo nic (25. 12. 2026, app-models-restart)
+  ['models-retry', '            localRawModels = await fetcher(baseURL, apiKey, 3e4);\n', `            for (let try2 = 0; ; try2++) {
+              try { localRawModels = await fetcher(baseURL, apiKey, 3e4); break; } catch (e2) {
+                if (try2 >= 3 || !/ 50[234]\\b/.test(String(e2?.message))) throw e2;
+                await new Promise((r) => setTimeout(r, 700 * (try2 + 1)));
+              }
+            }
+`],
+  // Uložený seznam modelů nepřepsat horším: když OmniRoute zrovna neodpoví na combo, další start by neměl tiery zdarma-*
+  ['keep-snapshot', '    const file2 = diskSnapshotPath(providerId);\n    await mkdir(', () => `    const file2 = diskSnapshotPath(providerId);
+    if (!entry.rawModels?.length) return;
+    if (!entry.rawCombos?.length) { try { if (JSON.parse(await readFile(file2, "utf8")).rawCombos?.length) return; } catch {} }
+    await mkdir(`],
+  // Izolované profily a testy nastavují XDG_DATA_HOME (stejně jako OpenCode i DATA_DIR() výše); bez toho plugin zapisoval
+  // do ~/.local/share/opencode/plugins uživatele a přepisoval mu otisk adresy/klíče pro rychlý start (25. 12. 2026).
+  ['xdg-data-dir',
+    '  const dir = process.env.OPENCODE_DATA_DIR ?? path.join(os.homedir(), ".local/share/opencode");',
+    '  const dir = process.env.OPENCODE_DATA_DIR ?? (process.env.XDG_DATA_HOME ? path.join(process.env.XDG_DATA_HOME, "opencode") : path.join(os.homedir(), ".local/share/opencode"));'],
+];
+
+/** Nainstaluje oficiální @omniroute/opencode-plugin do <CONFIG_DIR>/plugins/omniroute (jako `omniroute setup opencode`). */
+function installOmniPlugin(pluginSrc) {
+  const src = pluginSrc || require('./omniroute').findPlugin();
+  if (!src) throw new Error('Oficiální plugin @omniroute/opencode-plugin nebyl v instalaci OmniRoute nalezen.');
+  const target = PLUGIN_DIR();
+  const srcPkg = path.join(src, 'package.json');
+  const dstPkg = path.join(target, 'package.json');
+  const dstEntry = path.join(target, 'dist', 'index.js');
+  const patches = PLUGIN_PATCHES(), stamp = `/*czek-patches:${crypto.createHash('sha1').update(patches.map(([, a, b]) => `${a}\0${typeof b === 'function' ? b() : b}`).join('\0')).digest('hex').slice(0, 12)}*/`;
+  let same = false;
+  try {
+    same = fs.existsSync(dstEntry)
+      && JSON.parse(fs.readFileSync(srcPkg, 'utf8')).version === JSON.parse(fs.readFileSync(dstPkg, 'utf8')).version
+      && fs.readFileSync(dstEntry, 'utf8').includes(stamp);
+  } catch {}
+  if (!same) {
+    fs.mkdirSync(target, { recursive: true });
+    fs.copyFileSync(srcPkg, dstPkg);
+    fs.cpSync(path.join(src, 'dist'), path.join(target, 'dist'), { recursive: true });
+    // Zachovat combo.displayName (přehled poskytovatelů u sjednoceného modelu) jako popisek v OpenCode
+    // a nechat combo projít i při zúžení raw modelů přes visibleModels.
+    let code = fs.readFileSync(dstEntry, 'utf8');
+    const missed = [];
+    for (const [name, from, to] of patches) { const next = code.replace(from, to); if (next === code) missed.push(name); code = next; }
+    installOmniPlugin.missed = missed;
+    fs.writeFileSync(dstEntry, `${code}\n${stamp}\n`, 'utf8');
   }
   return dstEntry.replace(/\\/g, '/');
 }
@@ -178,11 +202,33 @@ function clearOmniPluginCache() {
   }
 }
 
-/** Existuje disková cache katalogu pluginu OmniRoute? Z ní plugin warm-startuje instanci, takže u ní
- *  není třeba čekat, než OmniRoute /v1/models odpoví (IT 52: 2. start mohl otevřít okno dřív). */
-function omniPluginCacheExists() {
+/** Otisk (baseURL, apiKey) shodný s `diskSnapshotIdentityFingerprint` v `@omniroute/opencode-plugin`. */
+function omniSnapshotFingerprint(baseURL, apiKey) {
+  let norm = String(baseURL || '').replace(/\/+$/, '');
+  try {
+    const u = new URL(String(baseURL));
+    u.hash = '';
+    u.pathname = u.pathname.replace(/\/+$/, '') || '/';
+    norm = u.toString();
+  } catch {}
+  return crypto.createHash('sha256').update(JSON.stringify([norm, apiKey, apiKey])).digest('hex');
+}
+
+/** Existuje platná disková cache katalogu pluginu OmniRoute (včetně modelů, combo a volitelně shody otisku
+ *  adresy/klíče)? Z ní plugin warm-startuje instanci; při neshodě otisku nebo prázdném souboru ji plugin zahodí
+ *  a rychlý start před naběhnutím OmniRoute by otevřel okno s 0 modely (25. 12. 2026). */
+function omniPluginCacheExists(baseURL, apiKey) {
+  const fp = baseURL && apiKey ? omniSnapshotFingerprint(baseURL, apiKey) : null;
   for (const id of ['opencode-omniroute', 'omniroute']) {
-    try { if (fs.existsSync(path.join(DATA_DIR(), 'plugins', `omniroute-${id}.json`))) return true; } catch {}
+    try {
+      const f = path.join(DATA_DIR(), 'plugins', `omniroute-${id}.json`);
+      if (!fs.existsSync(f)) continue;
+      const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+      if (!j || j.v !== 2 || !Array.isArray(j.rawModels) || !j.rawModels.length) continue;
+      if (!Array.isArray(j.rawCombos) || !j.rawCombos.length) continue;
+      if (fp && j.identityFingerprint !== fp) continue;
+      return true;
+    } catch {}
   }
   return false;
 }
@@ -235,7 +281,7 @@ function tierEntries(tierList, models) {
     out[t.id] = {
       name: `${t.name} · ${what}${t.desc && !t.custom ? ` · ${t.desc}` : ''}`,
       tool_call: true,
-      limit: { context: ctx, output: t.id === 'unfiltered' ? 2048 : 8192 },
+      limit: { context: ctx, output: t.id === 'unfiltered' ? 2048 : COMBO_OUTPUT }, // jako s OmniRoute; nižší strop modelu hlídá proxy.js
     };
   }
   return out;
@@ -293,7 +339,7 @@ function providerBlock(port, models, o = {}) {
     models: {
       ...tierEntries(o.tiers, models),
       ...unitedEntries(models, o),
-      auto: { name: I18N.t('tier.auto'), tool_call: true, limit: { context: 96000, output: 8192 } },
+      auto: { name: I18N.t('tier.auto'), tool_call: true, limit: { context: 96000, output: COMBO_OUTPUT } },
       ...(onlyTiers ? {} : modelEntries(models)),
     },
   };
@@ -418,39 +464,8 @@ function applyFullAuto(cfg, on, todo = false) {
   } else if (isOurs) delete cfg.permission;
 }
 
-// Je domovská složka (nebo něco nad ní) git repozitář? Pak je pro OpenCode „projektem“ celý domov
-// a před i po každém kroku agenta dělá snímek (git add + write-tree) přes AppData, Stažené, Videa…
-// Živý záznam 8. 11. 13:20: ~4 s na snímek, 12–13 s mrtvého času na krok při 7–25 s práce modelu.
-function homeInGit(home = os.homedir()) {
-  for (let d = path.resolve(home); ; d = path.dirname(d)) {
-    if (fs.existsSync(path.join(d, '.git'))) return d;
-    if (path.dirname(d) === d) return null;
-  }
-}
-// Složka projektu (např. Documents\claude code), která je sama git repo a obsahuje vnořené .git repozitáře:
-// OpenCode pak při KAŽDÉM kroku volá `git add` přes všechny vnořené repozitáře a selhává s exitCode=128
-// (22. 12. 2026: 703× selhání = 3,17 hod. mrtvého času, ~30,7 s na snímek × 2–3 za krok).
-function hasEmbeddedGitRepos(dir, maxDepth = 2) {
-  if (!dir) return false;
-  let root;
-  try { root = path.resolve(dir); if (!fs.existsSync(path.join(root, '.git'))) return false; } catch { return false; }
-  const walk = (cur, depth) => {
-    if (depth > maxDepth) return false;
-    let entries;
-    try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { return false; }
-    for (const ent of entries) {
-      if (!ent.isDirectory() || ent.name === '.git' || ent.name === 'node_modules' || ent.name === 'target' || ent.name === 'dist') continue;
-      const sub = path.join(cur, ent.name);
-      try { if (fs.existsSync(path.join(sub, '.git'))) return true; } catch {}
-      if (depth < maxDepth && walk(sub, depth + 1)) return true;
-    }
-    return false;
-  };
-  return walk(root, 1);
-}
-function dirNeedsNoSnapshot(dir, home = os.homedir()) {
-  return !!(homeInGit(home) || hasEmbeddedGitRepos(dir));
-}
+// Kde snímky složky zdržují a proč: src/guard/big-dir.cjs (stejné pravidlo má i czek-guard, pro každou otevřenou složku)
+const { homeInGit, hasEmbeddedGitRepos, dirNeedsNoSnapshot } = require('./guard/big-dir.cjs');
 // Pokyny pro agenta, které OpenCode přidá do systémového promptu (konfigurace "instructions").
 // Každý bod je z živého záznamu 8. 11.: `npm run tauri dev` v popředí 2× po 124 s utnuté a procesy
 // visely dál; edit „Could not find oldString“; agent v nadřazené složce s 8 projekty; smyčky.
@@ -507,9 +522,11 @@ ${KILL_TIP}
 - For verbose builds or tests, redirect output to a local log with \`> build.log 2>&1\` so the shell still returns the command's status. Inspect the log with \`tail -40 build.log\` in a separate command; every line you print stays in the conversation. Never sleep longer than 60 s in one command.
 - Fix compile/test errors in batches, not one at a time: get the full error list once, fix every error you see (several edit calls in one response), then re-run the check.
 - Copy oldString exactly from what you read; fix all errors of one region in one edit. If an edit fails, read the file again instead of guessing.
+- Facts from the task and its files (dates, versions, paths, numbers) beat what you remember or assume.
 - Work inside the project folder; with several projects in the working directory, cd into the one the user means.
 - Don't guess documentation URLs (each wrong guess is a 404 and a wasted step). Exact docs for installed versions are in the project: \`node_modules/<package>/\` (README, \`*.d.ts\` types, JSON schemas), Tauri config \`node_modules/@tauri-apps/cli/config.schema.json\` and \`src-tauri/gen/schemas/\`, Rust crates \`~/.cargo/registry/src/*/<crate>-<version>/\`. Search them with grep; fetch a URL only if the user gave it or a file links to it. Unsure of an API? Read its source there.
 - Never delete user files or reinstall everything to get past an error.
+- When you finish something the user opens or runs (app, page, document), end your reply with its full path.
 - For an app with a window, "it built and the process started" is not "it works". A blank or black window means a JavaScript error at startup. Read it without relaunching: after \`npm run build\`, run \`node <app-debugging skill folder>/scripts/cdp-console.cjs --dist ./dist\` (load the app-debugging skill for the path) — it prints the exception. Fix that error first, then check again until the page has content.
 - Dependencies: add with the package manager (\`cargo add <crate>\`, \`npm install <pkg>\`), never write versions from memory.
 - Frameworks: use the official scaffolder with its no-prompt flags (\`npm create tauri-app@latest app -- --template vanilla --manager npm --yes\`, \`cargo tauri init --ci\`; a prompt would hang the shell) and keep its layout (\`src-tauri/\`). Do not hand-write \`tauri.conf.json\` or icons, and do not create copies in other folders.
@@ -646,7 +663,10 @@ function applyTeacher(cfg, on, state) {
 // Chytré zkracování kontextu: hotový plugin Dynamic Context Pruning (@tarquinen/opencode-dcp, AGPL-3.0,
 // instaluje si ho OpenCode sám z npm; verze je připnutá). Průběžně zahazuje zastaralé a duplicitní výstupy
 // nástrojů, takže kontext neroste na 150k tokenů a přepnutí na model s menším kontextem neselže.
-// o.dcp === false ho odebere.
+// Od 24. 12. 2026 vypnutý (o.dcp === true ho vrátí; settings.dcp): jeho práci dělá czek-guard sám (trim.mjs, same-output.mjs)
+// a shrnutí historie src/localSummary.js. Skutečné chaty 24. 11.–22. 12.: nástroj compress 110×, z toho 50 chyb, medián úspory
+// vstupu 0, 28,5 minuty čekání. Každý krok stál 0,27 s (přepočet tokenů celé historie) a ~4 300 znaků pokynů. Srovnání
+// test/bench-context.js: stejný počet zkrácení i přečtených souborů, o 4 % méně odeslaného textu bez něj.
 const DCP = '@tarquinen/opencode-dcp@3.2.0';
 function applyDcp(cfg, on) {
   const isDcp = (p) => String(Array.isArray(p) ? p[0] : p).includes('opencode-dcp');
@@ -733,6 +753,25 @@ function applyGuard(cfg, on, zenTiers, zenTierAliases) {
 // každou operaci MCP dostane jen 2 (mcp_search + mcp_execute, src/guard/codemode.mjs) a píše krátký JS.
 // Bez přesunu: servery s OAuth (objekt oauth nebo uložené přihlášení OpenCode v mcp-auth.json) – přihlašování
 // umí jen OpenCode; servery, které si uživatel vypnul sám. Vypnutí (on=false) vrátí servery do původního stavu.
+// OpenCode při každém načtení okna 4–7× skládá katalog všech 324 poskytovatelů z models.dev. Změřeno 23. 12. 2026: 1,1–1,3 s
+// čistého výpočtu na jeden dotaz a server mezitím neodpovídá nikomu (dlouhý chat se otevřel až za 25 s, panel ukázal
+// „Zatím žádné chaty“, v logu 123× „renderer neodpovídá při načítání“). Zůstanou poskytovatelé, ke kterým má smysl se
+// připojit, a všechno, co má uživatel v konfiguraci nebo přihlášené. Vlastní seznam uživatele se nemění.
+// CZEK_LEAN_CATALOG=0 vypne.
+const LEAN_MARK = 'czek-ai-short-list';
+const LEAN = ['opencode', 'opencode-go', 'opencode-omniroute', 'omniroute', 'openai', 'anthropic', 'google', 'github-copilot', 'xai', 'poe', 'gitlab', 'openrouter', 'groq', 'mistral', 'cerebras',
+  'deepseek', 'zai', 'zai-coding-plan', 'moonshotai', 'kimi-for-coding', 'minimax', 'minimax-coding-plan', 'alibaba', 'alibaba-coding-plan', 'huggingface', 'nvidia', 'togetherai', 'fireworks-ai', 'deepinfra',
+  'baseten', 'novita-ai', 'siliconflow', 'vercel', 'cloudflare-workers-ai', 'cloudflare-ai-gateway', 'azure', 'amazon-bedrock', 'google-vertex', 'google-vertex-anthropic', 'cohere', 'perplexity', 'github-models',
+  'ollama-cloud', 'lmstudio', 'digitalocean', 'snowflake-cortex', 'requesty', 'nebius', 'sambanova', 'orcarouter'];
+function applyLeanCatalog(cfg) {
+  const ours = Array.isArray(cfg.enabled_providers) && cfg.enabled_providers.includes(LEAN_MARK);
+  if (cfg.enabled_providers && !ours) return;
+  if (process.env.CZEK_LEAN_CATALOG === '0') { delete cfg.enabled_providers; return; }
+  let signed = [];
+  try { signed = Object.keys(JSON.parse(fs.readFileSync(AUTH_FILE(), 'utf8'))); } catch {}
+  cfg.enabled_providers = [LEAN_MARK, ...new Set([...LEAN, ...Object.keys(cfg.provider || {}), ...signed])];
+}
+
 // Framer MCP (src/framerMcp.js): po přihlášení Framer účtem zůstane v konfiguraci i pro další starty. Objekt oauth
 // ho drží mimo Code Mode (OAuth umí jen OpenCode). Vlastní záznam uživatele „framer“ s jinou adresou se nemění.
 function applyFramer(cfg, on) {
@@ -851,6 +890,30 @@ function writeExtrasState(state, on = true) {
  * Sloučí blok do existující konfigurace (ostatní obsah zachová, zálohu uloží jako .bak).
  * @returns {{file: string, changed: boolean}}
  */
+// OpenCode před prvním pluginem nainstaluje do složky s nastavením balíček @opencode-ai/plugin z npm (62 MB) a čeká na něj: na nové
+// instalaci 10–60 s po otevření okna bez modelů, ve škole i déle (změřeno 25. 12. 2026). Pluginy czek-ai ho nepotřebují (schémata
+// nástrojů si umí sestavit samy, src/guard/search.mjs). Instalaci OpenCode přeskočí, když je tu node_modules a zámek, který balíček
+// uvádí. Jakmile si uživatel přidá vlastní plugin nebo nástroj, zámek zmizí a OpenCode balíček nainstaluje. CZEK_PLUGIN_NPM=1 = postaru.
+function skipPluginInstall(cfg) {
+  const at = (f) => path.join(CONFIG_DIR(), f), mark = at('opencode.zdarma-deps'), mine = fs.existsSync(mark);
+  const ours = (p) => /[\\/]plugins[\\/](?:czek-guard|omniroute)[\\/]/.test(String(Array.isArray(p) ? p[0] : p));
+  const scripts = (d) => { try { return fs.readdirSync(at(d)).some((f) => /\.[cm]?[jt]s$/.test(f)); } catch { return false; } };
+  const needs = () => { try { return /from\s*["']@opencode-ai\/plugin["']/.test(fs.readFileSync(path.join(PLUGIN_DIR(), 'dist', 'index.js'), 'utf8')); } catch { return false; } }; // nová verze pluginu OmniRoute, kde úprava NO_DEP nesedí
+  const own = (Array.isArray(cfg.plugin) ? cfg.plugin : []).some((p) => !ours(p)) || needs() || ['plugin', 'plugins', 'tool', 'tools'].some(scripts);
+  try {
+    if (mine && (own || process.env.CZEK_PLUGIN_NPM === '1')) {
+      for (const f of ['package-lock.json', 'package.json', 'opencode.zdarma-deps']) fs.rmSync(at(f), { force: true });
+      try { fs.rmdirSync(at('node_modules')); } catch { /* není prázdná → něco už v ní je, nechat */ }
+    }
+    if (mine || own || process.env.CZEK_PLUGIN_NPM === '1' || ['node_modules', 'package.json', 'package-lock.json'].some((f) => fs.existsSync(at(f)))) return;
+    const dependencies = { '@opencode-ai/plugin': '*' };
+    fs.mkdirSync(at('node_modules'), { recursive: true });
+    fs.writeFileSync(at('package.json'), JSON.stringify({ dependencies }, null, 2) + '\n');
+    fs.writeFileSync(at('package-lock.json'), JSON.stringify({ name: 'opencode', lockfileVersion: 3, requires: true, packages: { '': { dependencies } } }, null, 2) + '\n');
+    fs.writeFileSync(mark, 'Balíček @opencode-ai/plugin czek-ai nepotřebuje. Smaž tenhle soubor i package-lock.json, když ho chceš.\n');
+  } catch { /* jen zrychlení prvního startu */ }
+}
+
 function writeConfig(port, models, o = {}) {
   const file = CONFIG_FILE();
   const cfg = readConfig();
@@ -927,11 +990,13 @@ function writeConfig(port, models, o = {}) {
   } else {
     const block = providerBlock(port, models, o);
     cfg.provider = { ...(cfg.provider || {}), zdarma: block };
+    // Zbytek po režimu s OmniRoute, který teď neběží: plugin by nabízel modely, které neodpoví, a výchozí model by mířil na ně.
+    if (Array.isArray(cfg.plugin)) cfg.plugin = cfg.plugin.filter((p) => !(Array.isArray(p) && p[1]?.providerId === 'omniroute'));
     // Výchozí model: tierlist Max – nejsilnější modely první, po vyčerpání záložní High → Mid → Low
     // (pro názvy relací Low). Přepíše jen prázdnou hodnotu nebo model Zdarmy, který už v nabídce není
     // (např. dřívější zdarma/auto); vlastní volbu uživatele nechá. o.migrateDefault: jednorázově přepnout
     // dřívější výchozí zdarma/high (nastavila ho Zdarma do 0.9.1, ne uživatel) na Max.
-    const stale = (v) => !v || (/^zdarma\//.test(v) && !(v.slice(7) in block.models));
+    const stale = (v) => !v || /^opencode-omniroute\//.test(v) || (/^zdarma\//.test(v) && !(v.slice(7) in block.models));
     const first = Object.keys(block.models)[0];
     const best = 'max' in block.models ? 'zdarma/max' : 'high' in block.models ? 'zdarma/high' : `zdarma/${first || 'auto'}`;
     if (stale(cfg.model) || (o.migrateDefault && cfg.model === 'zdarma/high')) cfg.model = best;
@@ -945,7 +1010,7 @@ function writeConfig(port, models, o = {}) {
     // Kontroloví subagenti na silných modelech Zdarmy (silný = Max, alt = High; jinak totéž)
     const strong = 'max' in block.models ? 'zdarma/max' : best;
     applyReviewers(cfg, o.reviewer !== false, strong, 'high' in block.models ? 'zdarma/high' : strong);
-    if ('max' in block.models && !cfg.agent?.compaction?.model) {
+    if ('max' in block.models && stale(cfg.agent?.compaction?.model)) {
       cfg.agent = { ...(cfg.agent || {}), compaction: { ...(cfg.agent?.compaction || {}), model: 'zdarma/max' } };
     }
   }
@@ -970,7 +1035,7 @@ function writeConfig(port, models, o = {}) {
   // pravidla učitele (přepínač po relacích čte guard) – jen s guardem; o.teacher === false = vypnuto
   applyTeacher(cfg, o.guard !== false && o.teacher !== false, o.teacherState);
   applyCommands(cfg, o.commands !== false, { guard: o.guard !== false }); // /ralph, /unlazy, režimy (src/commands.js)
-  applyDcp(cfg, o.dcp !== false);
+  applyDcp(cfg, o.dcp === true && process.env.CZEK_DCP !== '0'); // stahuje se z npm (~80 s při prvním startu)
   applyTodo(cfg, o.todo === true);
   // Pokyny pro agenta (soubor vedle konfigurace, cesta v "instructions"); o.agentTips === false = vypnuto
   const tips = AGENT_TIPS_FILE();
@@ -985,7 +1050,8 @@ function writeConfig(port, models, o = {}) {
     fs.mkdirSync(CONFIG_DIR(), { recursive: true });
     let cur = null;
     try { cur = fs.readFileSync(tips, 'utf8'); } catch {}
-    if (cur !== AGENT_TIPS) fs.writeFileSync(tips, AGENT_TIPS);
+    const text = o.reviewer === false ? AGENT_TIPS.replace(/^- The task tool has a read-only "reviewer".*\n/m, '') : AGENT_TIPS;
+    if (cur !== text) fs.writeFileSync(tips, text);
     list.push(tips);
   }
   // počítač a uživatel (o.sysInfo z main.js; bez něj, např. v testech, nic)
@@ -1036,6 +1102,8 @@ function writeConfig(port, models, o = {}) {
       if (Array.isArray(cfg.enabled_providers)) cfg.enabled_providers.push(id);
     } else if (cfg.provider) delete cfg.provider[id];
   }
+  // v záložním režimu jen obnovit náš seznam z minula: chyběl by v něm poskytovatel zdarma a OpenCode by zůstal bez modelů
+  if ((o.omniUrl && o.omniKey) || cfg.enabled_providers?.includes?.(LEAN_MARK)) applyLeanCatalog(cfg);
   if (cfg.provider && !Object.keys(cfg.provider).length) delete cfg.provider;
   if (o.localProvider) {
     // Let OpenCode compact with the session model when our generated cloud default was installed.
@@ -1046,6 +1114,7 @@ function writeConfig(port, models, o = {}) {
   }
   const restored = readConfig.restored;
   readConfig.restored = null;
+  skipPluginInstall(cfg);
   const changed = JSON.stringify(cfg) !== before || !!restored;
   if (changed) {
     fs.mkdirSync(CONFIG_DIR(), { recursive: true });
@@ -1065,4 +1134,4 @@ function isConfigured(port, omniUrl) {
   } catch { return false; }
 }
 
-module.exports = { applyCodeMode, applyFramer, CODEMODE_FILE, PRESET_MARK, presetsData, applyPresets, writeExtrasState, customPresets, CUSTOM_ID, applyZen, ZEN_CHUNK_MS, applyTeacher, writeTeacherState, TEACHER_DIR, TEACHER_MARK, teacherAvailable, AUTO_CONTEXT, COMBO_OUTPUT, DEFAULT_MODEL, SMALL_MODEL, writeConfig, isConfigured, installOmniPlugin, writeOmniAuth, clearOmniPluginCache, omniPluginCacheExists, providerBlock, modelEntries, tierEntries, unitedEntries, leanVisible, provenModelKeys, CONFIG_FILE, AUTH_FILE, PLUGIN_DIR, FULL_AUTO, PERM_BACKUP, homeInGit, hasEmbeddedGitRepos, dirNeedsNoSnapshot, SNAP_MARK, AGENT_TIPS, AGENT_TIPS_FILE, GUARD_DIR, ROUTED_FILE, CAVEMAN_FILE, cavemanInstructions, METHOD_FILE, methodInstructions, SYSTEM_FILE, systemContext };
+module.exports = { parseJsonc, installOmniPlugin, applyCodeMode, applyFramer, CODEMODE_FILE, PRESET_MARK, presetsData, applyPresets, writeExtrasState, customPresets, CUSTOM_ID, applyZen, ZEN_CHUNK_MS, applyTeacher, writeTeacherState, TEACHER_DIR, TEACHER_MARK, teacherAvailable, AUTO_CONTEXT, COMBO_OUTPUT, DEFAULT_MODEL, SMALL_MODEL, writeConfig, isConfigured, writeOmniAuth, clearOmniPluginCache, omniPluginCacheExists, omniSnapshotFingerprint, providerBlock, modelEntries, tierEntries, unitedEntries, leanVisible, provenModelKeys, CONFIG_FILE, AUTH_FILE, PLUGIN_DIR, FULL_AUTO, PERM_BACKUP, homeInGit, hasEmbeddedGitRepos, dirNeedsNoSnapshot, SNAP_MARK, AGENT_TIPS, AGENT_TIPS_FILE, GUARD_DIR, ROUTED_FILE, CAVEMAN_FILE, cavemanInstructions, METHOD_FILE, methodInstructions, SYSTEM_FILE, systemContext };

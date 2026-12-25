@@ -1,7 +1,7 @@
 {
   "name": "czek-ai",
   "productName": "czek-ai",
-  "version": "0.15.132",
+  "version": "0.15.141",
   "description": "czek-ai (Czech AI · čekaj) – kódovací agent (OpenCode + OmniRoute) nad free modely z mnoha poskytovatelů",
   "main": "src/main.js",
   "author": "Lukas Vitek",
@@ -34,6 +34,7 @@
     "files": [
       "src/**/*",
       "package.json",
+      "THIRD-PARTY-NOTICES.md",
       "node_modules/marked/**/*"
     ],
     "directories": {
@@ -49,7 +50,7 @@
           ]
         }
       ],
-      "icon": "build/icon.png",
+      "icon": "build/icon.ico",
       "artifactName": "czek-ai-${version}-portable.${ext}"
     },
     "mac": {

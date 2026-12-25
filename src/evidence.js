@@ -18,8 +18,7 @@ const SLOW_S = 600;
 // (IT 38: rank 1 26/27 + rank 11 1/1 ze stejného modelu → po normalizaci jeden záznam 27/28).
 // ultra: slug `nemotron-3-ultra-550b` = `nemotron-3-ultra-550b-a55b` — v OmniRoute (kilo-ref snapshot 15:26 UTC,
 // 433 id) je jediné 550b id a v katalogu kilo (14:50 UTC) jediné 550b id `nvidia/nemotron-3-ultra-550b-a55b:free`
-// (dva/* jsou cizí provider). Alias jen pro doložené dvojice; nemotron-3-5-lightning vs nemotron-3.5-lightning-30b-a3b
-// zatím oddělené (není doloženo, že je to tentýž model — kilo katalog píše jen nemotron-3.5-lightning).
+// (dva/* jsou cizí provider). Alias jen pro doložené dvojice.
 // glm: OmniRoute v /v1/models sanitizuje tečky na pomlčky (F22, IT 46) — tečková id se routuje na cizího providera
 // (401 bigmodel), pomlčkové 200 na zai; registr zai i listopadové běhy mají tečkované id, bench skrz OmniRoute
 // pomlčkové → tentýž model (probe-zai-route.js: zai/glm-4.5-flash 200/455 ms, glm-4-5-flash 200/1 778 ms).
@@ -30,6 +29,16 @@ const ALIASES = {
   // IT 79: táž sanitizace i u 4.7 — archiv IT46-run2 napsal pomlčkové id, jeho vlastní chyba jmenuje
   // zai/glm-4.7-flash (tečkované) → tentýž model, jinak by timeout F23 připisoval smyšlený klíč
   'glm-4-7-flash': 'glm-4.7-flash',
+  // 25. 12. 2026: OpenRouter popisuje nemotron-3.5-lightning jako 30B model se 3B aktivními = nemotron-3.5-lightning-30b-a3b
+  // u NVIDIE a Requesty; pomlčkové id je zase jen přepis OmniRoute. Dřív tři záznamy jednoho modelu, žádný neměl dost běhů.
+  'nemotron-3-5-lightning': 'nemotron-3.5-lightning',
+  'nemotron-3.5-lightning-30b-a3b': 'nemotron-3.5-lightning',
+  'nemotron-3-5-lightning-30b-a3b': 'nemotron-3.5-lightning',
+  'nemotron-3-5-super-vl': 'nemotron-3.5-super-vl',
+  'nemotron-3.5-super-vl-120b-a12b': 'nemotron-3.5-super-vl',
+  // Google vrací u obou jmen modelVersion druhého z nich (ověřeno 25. 12. 2026)
+  'gemini-4-helium': 'gemini-helium',
+  'gemini-3.5-flash': 'gemini-3.6-flash',
 };
 
 /** Klíč modelu: poslední část id bez cesty poskytovatele a bez přípony :free (stejný model u Kilo, OpenRouteru…). */
@@ -70,7 +79,7 @@ function recordsFrom(r, source = '') {
   const slow = !!r.success && wallS != null && wallS > SLOW_S;
   const base = { ok: !!r.success && !slow, wallS, fixture: r.fixture, at: r.at, source };
   if (slow) base.slow = true;
-  if (r.model) return [{ key: modelKey(r.model), ...base, kind: 'solo' }];
+  if (r.model) return [{ key: modelKey(r.model), ...base, ...(Number(r.steps) > 0 ? { steps: Number(r.steps) } : {}), kind: 'solo' }];
   // bench-czek: model, který vyhrál většinu kroků závodu, nese výsledek celé úlohy
   const w = Object.entries(r.raceWinners || {}).sort((a, b) => b[1] - a[1]);
   const steps = w.reduce((s, [, n]) => s + n, 0);
@@ -85,7 +94,7 @@ function summarize(records) {
     const id = `${x.key}|${x.fixture}|${x.at}|${x.source}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    (models[x.key] ||= []).push({ ok: x.ok, wallS: x.wallS, fixture: x.fixture, at: x.at, source: x.source, ...(x.kind ? { kind: x.kind } : {}), ...(x.slow ? { slow: true } : {}) });
+    (models[x.key] ||= []).push({ ok: x.ok, wallS: x.wallS, fixture: x.fixture, at: x.at, source: x.source, ...(x.kind ? { kind: x.kind } : {}), ...(x.steps ? { steps: x.steps } : {}), ...(x.slow ? { slow: true } : {}) });
   }
   for (const k of Object.keys(models)) models[k].sort((a, b) => a.at.localeCompare(b.at));
   return models;
@@ -128,11 +137,40 @@ function evidenceRows(models, now, { maxAgeDays = MAX_AGE_DAYS, slowS = SLOW_S, 
 function proven(models, now = Date.now(), { minRate = MIN_RATE, minRuns = 1, minFixtures = 1, ...options } = {}) {
   const breadth = x => Math.min(x.fixtures, BROAD);
   const expected = x => (x.medianS ?? 1e6) / x.rate;
+  // Samostatné běhy: rychlost proti ostatním na STEJNÉ úloze děleno jistotou. Dřív rozhodoval jen počet běhů (6 z 6 před
+  // 5 z 5) a medián přes různé úlohy znevýhodnil model, který měl víc běhů té dlouhé.
+  const speed = options.solo ? ratios(models, now, 'wallS', options.maxAgeDays) : {};
+  const worth = x => (speed[x.key] ?? 1) / x.confidence;
   const rows = evidenceRows(models, now, options).filter(x => x.runs >= minRuns && x.fixtures >= minFixtures && x.rate >= minRate);
   rows.sort((a, b) => breadth(b) - breadth(a)
-    || (options.solo ? b.confidence - a.confidence : 0)
+    || (options.solo ? worth(a) - worth(b) : 0)
     || expected(a) - expected(b) || a.key.localeCompare(b.key));
   return Object.fromEntries(rows.map((x, i) => [x.key, { rank: i, ...x }]));
+}
+
+/**
+ * Kolik kroků model na úkol potřebuje proti ostatním: { klíč: poměr }, 1 = běžně, 0,3 = třetina. Jen úspěšné běhy
+ * jednoho modelu, každá úloha zvlášť vůči svému mediánu. 25. 12. 2026 (stejné zadání, 29 testů): particle-1 7 kroků,
+ * qwen4-35b 19, Gemini Flash-Lite 27–33. Závod z toho a z právě naměřené rychlosti odhaduje, kdo úkol dokončí dřív.
+ */
+const efforts = (models, now = Date.now(), maxAgeDays = MAX_AGE_DAYS) => ratios(models, now, 'steps', maxAgeDays);
+
+/** Poměr pole (steps, wallS) proti mediánu ostatních modelů na téže úloze, průměr přes úlohy: { klíč: poměr }. */
+function ratios(models, now, field, maxAgeDays = MAX_AGE_DAYS) {
+  const byFixture = new Map(), since = now - maxAgeDays * DAY_MS;
+  for (const [key, runs] of Object.entries(models || {})) for (const r of Array.isArray(runs) ? runs : []) {
+    const at = measuredAt(r);
+    if (!r.ok || !(r[field] > 0) || runKind(r) !== 'solo' || !(at >= since && at <= now)) continue;
+    const f = byFixture.get(r.fixture) || byFixture.set(r.fixture, new Map()).get(r.fixture);
+    f.set(key, [...(f.get(key) || []), r[field]]);
+  }
+  const out = {};
+  for (const per of byFixture.values()) {
+    if (per.size < 3) continue; // z jednoho nebo dvou modelů není proti čemu srovnávat
+    const own = [...per].map(([k, a]) => [k, median(a)]), mid = median(own.map(([, v]) => v));
+    for (const [k, v] of own) (out[k] ||= []).push(v / mid);
+  }
+  return Object.fromEntries(Object.entries(out).map(([k, a]) => [k, +(a.reduce((x, y) => x + y, 0) / a.length).toFixed(2)]));
 }
 
 function qualityReport(models, now = Date.now()) {
@@ -164,12 +202,13 @@ function matcher(models, now, options) {
   let p = live ? null : proven(models, now, options);
   let seen = -Infinity;
   let next = Infinity;
+  let eff = null, bad = null;
   const snapshot = () => {
     if (!live) return p;
     const time = Date.now();
     if (!Number.isFinite(time)) return {};
     if (!p || time < seen || time >= next) {
-      p = proven(models, time, options);
+      p = proven(models, time, options); eff = bad = null;
       next = nextEvidenceChange(models, time);
     }
     seen = time;
@@ -183,6 +222,10 @@ function matcher(models, now, options) {
     test: (text) => keyOf(snapshot(), text) != null,
     rank: (text) => { const p = snapshot(); const k = keyOf(p, text); return k == null ? Infinity : p[k].rank; },
     list: snapshot,
+    /** Sám na úlohách agenta vždycky selhal (aspoň jeden čerstvý běh, žádný úspěch). Neměřený model = false. */
+    failed: (id) => { snapshot(); bad ||= new Set(evidenceRows(models, live ? Date.now() : now, { solo: true, slowS: Infinity }).filter((x) => !x.ok).map((x) => x.key)); return bad.has(modelKey(id)); },
+    /** Poměr počtu kroků proti ostatním (efforts výš), neměřený = null. */
+    effort: (id) => { snapshot(); eff ||= efforts(models, live ? Date.now() : now); return eff[modelKey(id)] ?? null; },
   };
 }
 
@@ -191,4 +234,4 @@ function load(file = process.env.CZEK_EVIDENCE_FILE || require('path').join(__di
   try { return JSON.parse(require('fs').readFileSync(file, 'utf8')).models || {}; } catch { return {}; }
 }
 
-module.exports = { MAX_AGE_DAYS, MIN_RATE, BROAD, SLOW_S, modelKey, recordsFrom, summarize, proven, matcher, load, QUALITY, qualityReport };
+module.exports = { efforts, MAX_AGE_DAYS, MIN_RATE, BROAD, SLOW_S, modelKey, recordsFrom, summarize, proven, matcher, load, QUALITY, qualityReport };
