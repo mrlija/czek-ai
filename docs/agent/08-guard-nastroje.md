@@ -2,7 +2,7 @@
 
 Plugin `CzekGuard` (`src/guard/index.mjs`) je hook-plugin OpenCode 1.19.5. Před každým voláním nástroje (`tool.execute.before`) může upravit argumenty, přepsat příkaz nebo volání zablokovat výjimkou. Po úspěšném volání (`tool.execute.after`) může zkrátit výstup, připsat poznámku pro model nebo nahradit výstup odkazem; neúspěšná volání zachytí hook `event`. Před krokem modelu (`experimental.chat.messages.transform`) doplní tip k neúspěšnému editu a zapamatuje si, co model v historii vidí. Zásahy tvoří moduly v `src/guard/`; z vnějších závislostí používají `@opencode-ai/plugin` se `zod`, `rg`, `git`, kompilátory a Git Bash.
 
-Vstup: volání nástroje od modelu (`input.tool`, `input.sessionID`, `input.callID`, `output.args`), výstup nástroje (`output.output`, `output.metadata`), historie zpráv (`output.messages`), `opts` pluginu a proměnné prostředí `CZEK_*`. czek-ai předává pluginu z voleb jen `zenTiers` a `zenTierAliases` (`src/opencode.js:726` «list.push(zenTiers?.length ? [entry,»), takže všechny volby `opts.*` v této kapitole mají v czek-ai výchozí hodnotu.
+Vstup: volání nástroje od modelu (`input.tool`, `input.sessionID`, `input.callID`, `output.args`), výstup nástroje (`output.output`, `output.metadata`), historie zpráv (`output.messages`), `opts` pluginu a proměnné prostředí `CZEK_*`. czek-ai předává pluginu z voleb jen `zenTiers` a `zenTierAliases` (`src/opencode.js:746` «list.push(zenTiers?.length ? [entry,»), takže všechny volby `opts.*` v této kapitole mají v czek-ai výchozí hodnotu.
 
 Výstup: upravené `output.args`, vyhozená výjimka (volání se neprovede a model dostane text jako chybu nástroje), upravený `output.output`, upravená historie zpráv a soubory `.czek/zaloha/*`, `<tmp>/czek-out/out-*.log`, `<tmp>/czek-run/*`.
 
@@ -27,9 +27,9 @@ Sousední kapitoly: `05-opencode-nastroje.md` (nástroje OpenCode), `06-guard-ri
 | `SameOutput.s` | sessionID → `{whole: Map(výstup → popis), told: Set}` | `src/guard/same-output.mjs:18` «this.s.set(sid, { whole, told:» | nad 100 relací první vložená |
 | `BlindWrites.hist` | sessionID → pole zpráv | `src/guard/blind-write.mjs:25` «see(sid, messages) { this.hist.delete(sid)» | nad 40 relací nejdéle neobnovená |
 | `BlindWrites.asked` | `Set` `sessionID\|cesta` | `src/guard/blind-write.mjs:42` «this.asked.add(key)» | nad 200; klíč se odebere při druhém zápisu |
-| `CompilerEvidence` | sessionID → Map(kontrola → `{errors, sequence}`) | `src/guard/autocheck.mjs:328` «scopes.set(checker, { errors, sequence });» | `clear()`; `turn()` vrací objekt relace, po `clear()` nový |
-| `history` (autocheck) | identita kontroly → `{sig, n}` | `src/guard/autocheck.mjs:290` «history.set(root, { sig, n });» | bez limitu |
-| `queues`, `currentBatches` | identita kontroly → dávka | `src/guard/autocheck.mjs:298` «const queues = new Map();» | `queues` při spuštění kontroly, `currentBatches` po jejím doběhnutí, není-li novější |
+| `CompilerEvidence` | sessionID → Map(kontrola → `{errors, sequence}`) | `src/guard/autocheck.mjs:336` «scopes.set(checker, { errors, sequence });» | `clear()`; `turn()` vrací objekt relace, po `clear()` nový |
+| `history` (autocheck) | identita kontroly → `{sig, n}` | `src/guard/autocheck.mjs:298` «history.set(root, { sig, n });» | bez limitu |
+| `queues`, `currentBatches` | identita kontroly → dávka | `src/guard/autocheck.mjs:306` «const queues = new Map();» | `queues` při spuštění kontroly, `currentBatches` po jejím doběhnutí, není-li novější |
 | `cache` (desktop) | složka → `{at, r}` | `src/guard/desktop.mjs:31` «cache.set(from, { at: Date.now(), r });» | platnost 30 s; nad 300 nejstarší |
 
 ## 2. Hook `experimental.chat.messages.transform` (před krokem modelu)
@@ -403,7 +403,7 @@ czek-ai: you changed the window of a desktop app (SOUBOR), but nobody has looked
 ```
 Když `tauri.conf.json` obsahuje `remote-debugging-port` (`src/guard/desktop.mjs:68` «export const portLeft = (d) =>»), přidá ` Also remove remote-debugging-port from CONF: it lets any program on the computer control the app.`
 
-**`look`** (`src/guard/look.mjs:71` «const acted = o.canDrive?.() ? lookActionNote»): nezávisí na `CZEK_DESKTOP`. Když jsou nasazené nástroje prohlížeče a otázka odpovídá `ACTION_Q`, přidá se za hlavičku snímku řádek:
+**`look`** (`src/guard/look.mjs:88` «const acted = o.canDrive?.() ? lookActionNote»): nezávisí na `CZEK_DESKTOP`. Když jsou nasazené nástroje prohlížeče a otázka odpovídá `ACTION_Q`, přidá se za hlavičku snímku řádek:
 - `ACTION_Q` = `/^\s*(?:(?:please|now|then|first|try to)\s+)*(?:click|double-?click|press|tap|type|enter|drag|scroll|hover|open|close|switch|select|navigate|go to|klikn|stiskn|napi[sš]|p[rř]et[aá]hn|otev[rř]i|p[rř]epn)/iu`
 ```
 NOTE: look only takes a picture. Nothing was clicked, typed or opened, so this shows the window as it was. To operate a Tauri or Electron app use the browser tool: browser open app="<project folder or .exe>", then browser act ref=… do=click|drag|fill.
@@ -411,9 +411,9 @@ NOTE: look only takes a picture. Nothing was clicked, typed or opened, so this s
 
 ### 6.11 launch.mjs: appka a dev server na pozadí
 
-`backgroundize(command, {session, cwd, waitS})` (`src/guard/launch.mjs:209` «export function backgroundize(command, o = {}) {») vrací `{command, log, note}` nebo `null`. Vypnutí: `opts.background === false` (vypne i `releaseLocks`). Složky `czek-run` a `czek-out` povolí v `external_directory` hook `config` (`allowOwnDirs`, `src/guard/launch.mjs:157` «export function allowOwnDirs(cfg, tmp = os.tmpdir()) {»); textové pravidlo uživatele (`permission` nebo `external_directory` jako řetězec) zůstane beze změny.
+`backgroundize(command, {session, cwd, waitS})` (`src/guard/launch.mjs:244` «export function backgroundize(command, o = {}) {») vrací `{command, log, note}` nebo `null`. Vypnutí: `opts.background === false` (vypne i `releaseLocks`). Složky `czek-run` a `czek-out` povolí v `external_directory` hook `config` (`allowOwnDirs`, `src/guard/launch.mjs:173` «export function allowOwnDirs(cfg, tmp = os.tmpdir()) {»); textové pravidlo uživatele (`permission` nebo `external_directory` jako řetězec) zůstane beze změny.
 
-**Je příkaz dlouho běžící** `isLongRunning` (`src/guard/launch.mjs:194` «export function isLongRunning(command) {»):
+**Je příkaz dlouho běžící** `isLongRunning` (`src/guard/launch.mjs:229` «export function isLongRunning(command, win = WIN) {»):
 1. Prázdný nebo obsahuje `czek-run/` → ne.
 2. `findLaunch` najde `.exe` → ano.
 3. Žádný výraz z `LONG` neodpovídá → ne. `LONG`:
@@ -428,11 +428,11 @@ NOTE: look only takes a picture. Nothing was clicked, typed or opened, so this s
 4. Ne, když platí všechno: odpovídá `ONE_SHOT_CARGO`, příkaz po `trim` nekončí `&` a neodpovídá `/\b(?:tauri|server|serve|dev|watch)\b/i`. `ONE_SHOT_CARGO` = `/\bcargo\s+(?:\+\S+\s+)?run\b[^\n;&]*(?:\|\s*(?:head|tail|grep|rg|wc|jq|sed|awk|cut|sort|uniq|cat|tr|tee|python3?|node)\b|--(?:help|version)\b|-q(?:uiet)?\b[^\n;&]*--(?:\s|$)|--quiet\b[^\n;&]*--(?:\s|$))/i`
 5. Ne, když odpovídá `QUERY` = `/\s--?(?:version|help|V|h)\b|\s(?:build|test|check|clippy|fmt|install|lint)\b(?!\S)/` a není to `cargo run`. Jinak ano.
 
-**Hledání appky** `findLaunch` (`src/guard/launch.mjs:56` «export function findLaunch(command) {»): `splitCommands` dělí mimo uvozovky na `\n ; | & ( )` (`&` sousedící s `>` nedělí). V každé části po slovech (`"…"`, `'…'`, `\S+`): odstraní úvodní `^[A-Za-z_][A-Za-z0-9_]*=`; pak jedno `nohup|exec|env|time`; u `powershell|pwsh` vezme poslední argument nezačínající `-`, zkusí ho rekurzivně a jinak část přeskočí; u `cmd /c` (`//c`) odstraní dvě slova; u `start|start-process|saps|explorer(.exe)` odstraní slovo i následující prázdná slova a přepínače `-…`, `/…` nekončící `.exe`. První slovo musí končit `.exe`, jeho jméno nesmí být `bash, sh, cmd, powershell, pwsh, node, git, cargo, rustc, rustup, npm, npx, python, python3, py, pip, where, taskkill, tasklist, choco, winget, code, rg, curl, tar, 7z, ffmpeg, ffprobe, explorer` a zbytek argumentů nesmí odpovídat `QUERY`. První taková část vyhrává.
+**Hledání appky** `findLaunch` (`src/guard/launch.mjs:63` «export function findLaunch(command, win = WIN) {»): `splitCommands` dělí mimo uvozovky na `\n ; | & ( )` (`&` sousedící s `>` nedělí). V každé části po slovech (`"…"`, `'…'`, `\S+`): odstraní úvodní `^[A-Za-z_][A-Za-z0-9_]*=`; pak jedno `nohup|exec|env|time`; u `powershell|pwsh` vezme poslední argument nezačínající `-`, zkusí ho rekurzivně a jinak část přeskočí; u `cmd /c` (`//c`) odstraní dvě slova; u `start|start-process|saps|explorer(.exe)` odstraní slovo i následující prázdná slova a přepínače `-…`, `/…` nekončící `.exe`. První slovo musí končit `.exe`, jeho jméno nesmí být `bash, sh, cmd, powershell, pwsh, node, git, cargo, rustc, rustup, npm, npx, python, python3, py, pip, where, taskkill, tasklist, choco, winget, code, rg, curl, tar, 7z, ffmpeg, ffprobe, explorer` a zbytek argumentů nesmí odpovídat `QUERY`. První taková část vyhrává.
 
 **Přepis.** `sess` = prvních 10 hex znaků SHA-1 relace (`'x'` bez relace), `key` = totéž z `cwd + '|' + BODY` bez přesměrování výstupu a se zredukovanými mezerami (`npm run dev` a `npm run dev > dev.log` je tentýž server). `DIR` = `<os.tmpdir()>/czek-run`; `LOG` = `DIR/sess-key-YYYY-MM-DDTHH-MM-SS.log`; `PID` = `DIR/sess-key.pid`. `BODY`: když je nalezena appka a příkaz neodpovídá `LONG`, `launchBody` (příkaz uříznutý na konci části s appkou, bez neuzavřených `(` a koncového `&`); jinak celý příkaz bez koncového `&`. `cargoRun` = `BODY` odpovídá `cargo run`; `exe` = ne `cargoRun`, appka nalezena a `BODY` neodpovídá `LONG`. Čekání `waitS`: `cargo run` 25 s, appka 6 s, ostatní 15 s. `READY` (`grep -qiE`, u appky se nepoužije): pro `cargo run` `'Running `'`, jinak `'ready|listening|localhost:|127\.0\.0\.1:|Local:|started server|compiled'`.
 
-Výsledný skript (řádky spojené `\n`; v uvozovkách `'…'` jsou cesty, `src/guard/launch.mjs:233` «const lines = [»):
+Výsledný skript (řádky spojené `\n`; v uvozovkách `'…'` jsou cesty, `src/guard/launch.mjs:271` «const lines = launch?.open ? [»):
 ```
 <ukončení nahrazených>
 ( BODY
@@ -445,12 +445,12 @@ echo "--- posledních 60 řádků výstupu:"; tail -n 60 'LOG' 2>/dev/null
 ```
 `N` je 4 pro `cargo run`, jinak 1; u appky část `if grep …; fi;` chybí.
 
-**Co se před spuštěním ukončí.** `stop` = PID soubor téhož klíče (stejný příkaz ve stejné složce nahradí předchozí) a `lockHolders(...)`; jiný příkaz nebo jiná složka běží dál, takže backend a frontend mohou běžet zároveň. `lockHolders` (`src/guard/launch.mjs:137` «function lockHolders(command, cwd, sess) {») vrací PID soubory appek (vedle PID je soubor `.app` se složkami projektu, zapisuje se jen u `.exe`, `cargo run`, `tauri dev`, `electron` a npm skriptů, které je spouštějí):
+**Co se před spuštěním ukončí.** `stop` = PID soubor téhož klíče (stejný příkaz ve stejné složce nahradí předchozí) a `lockHolders(...)`; jiný příkaz nebo jiná složka běží dál, takže backend a frontend mohou běžet zároveň. `lockHolders` (`src/guard/launch.mjs:153` «function lockHolders(command, cwd, sess) {») vrací PID soubory appek (vedle PID je soubor `.app` se složkami projektu, zapisuje se jen u `.exe`, `cargo run`, `tauri dev`, `electron` a npm skriptů, které je spouštějí):
 1. příkaz kopíruje, přesouvá nebo maže (`FILE_OP`) něco zamykatelného (`LOCKABLE` = `.exe`, `.dll` nebo složka `target|dist|build|out|release|win-unpacked`) → všechny appky relace;
 2. příkaz sestavuje nebo spouští appku (`APP_BUILD`, `npm run build` desktopového projektu, další spuštění appky) → jen appky stejného projektu (stejná, nadřazená nebo podřízená složka; neznámá složka = raději ukončit);
 3. jinak nic: `mv poznamky.md docs/` běžící dev server nechá být.
 
-`killPids` (`src/guard/launch.mjs:184` «const killPids = (files) =>») je funkce `czek_kill` (`src/guard/launch.mjs:170` «const KILL_FN = [») a smyčka přes tyto soubory:
+`killPids` (`src/guard/launch.mjs:219` «const killPids = (files, win = WIN) =>») je funkce `czek_kill` (`src/guard/launch.mjs:186` «const KILL_FN = [») a smyčka přes tyto soubory:
 ```
 czek_kill() {
   local p="${1%%:*}" w0="${1##*:}" all chg c w
@@ -465,14 +465,14 @@ czek_kill() {
 for f in 'PID1' 'PID2' …; do [ -f "$f" ] && czek_kill "$(cat "$f")"; rm -f "$f"; done
 ```
 
-**Poznámka k výstupu** (`bg.note`, `src/guard/launch.mjs:244` «const note = `czek-guard ran this long-running»):
+**Poznámka k výstupu** (`bg.note`, `src/guard/launch.mjs:300` «const note = `czek-guard ran this long-running»):
 ```
 czek-guard ran this long-running command in the background so the bash tool does not hang until its timeout (OpenCode on Windows waits for background processes, and a timeout kills the app). It keeps running; its full output is in LOG (check with: tail -n 80 "LOG"). Running the same command in the same folder again replaces it; a desktop app is also stopped before its project is rebuilt or relaunched and before .exe/.dll or build output files are copied, moved or deleted, so they are never locked. Other dev servers keep running. Do not run it again just to see output.
 ```
 
-**Před buildem** `releaseLocks` (`src/guard/launch.mjs:249` «export function releaseLocks(command, o = {}) {»): příkaz není prázdný, neobsahuje `czek-run/` a `lockHolders` vrátí aspoň jeden existující PID soubor → vrátí `killPids` + `\n` + příkaz.
+**Před buildem** `releaseLocks` (`src/guard/launch.mjs:305` «export function releaseLocks(command, o = {}) {»): příkaz není prázdný, neobsahuje `czek-run/` a `lockHolders` vrátí aspoň jeden existující PID soubor → vrátí `killPids` + `\n` + příkaz.
 
-**Úklid** `pruneLogs` (`src/guard/launch.mjs:257` «export function pruneLogs() {»): při startu pluginu smaže v `DIR` soubory starší než 2 × 86400e3 ms.
+**Úklid** `pruneLogs` (`src/guard/launch.mjs:313` «export function pruneLogs() {»): při startu pluginu smaže v `DIR` soubory starší než 2 × 86400e3 ms.
 
 ### 6.12 search.mjs: glob a grep přes ripgrep
 
@@ -510,49 +510,49 @@ Argumenty: `pattern` (`Glob pattern to match files against`), `path` volitelné 
 
 ### 6.13 autocheck.mjs: kompilátor po editu
 
-`autoCheck(file, o)` (`src/guard/autocheck.mjs:342` «export function autoCheck(file, o = {}) {») s `structured: true` vrací `{text, errors, checker, sequence}`.
+`autoCheck(file, o)` (`src/guard/autocheck.mjs:350` «export function autoCheck(file, o = {}) {») s `structured: true` vrací `{text, errors, checker, sequence}`.
 
 1. Jméno souboru odpovídá `/^(Cargo\.toml|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|go\.mod|go\.sum|requirements\.txt|pyproject\.toml|Gemfile|Gemfile\.lock|composer\.json)$/i`: text `czek-guard: manifest changed; skipping inline check (dependency resolve is slow). The build will catch errors.`
 2. `checkerFor(file)` (`src/guard/autocheck.mjs:22` «export function checkerFor(file) {»); bez kontroly prázdný text:
    - `/\.rs$|[\\/]Cargo\.toml$/i` a nejbližší `Cargo.toml` směrem nahoru: `cargo check --color never` v jeho složce, popisek `cargo check`;
    - `/\.(ts|tsx|mts|cts)$/i`, nejbližší `tsconfig.json` a v téže složce `node_modules/typescript/bin/tsc`: `node <tsc> --noEmit --pretty false -p KOŘEN`, popisek `tsc --noEmit`.
-3. Dávka: klíč `JSON.stringify([kořen, druh])`. Každé volání přidá čekajícího a restartuje časovač 400 ms (`src/guard/autocheck.mjs:351` «const delay = o.delay ?? 400;»). Nová dávka dostane rostoucí `sequence` a je `currentBatches[klíč]`.
-4. Po časovači: kontrola se spustí jen, je-li turn aspoň jednoho čekajícího platný, s limitem 90 000 ms (`src/guard/autocheck.mjs:371` «r = await (o.run || runCheck)(c, o.timeoutMs ?? 90000)»).
+3. Dávka: klíč `JSON.stringify([kořen, druh])`. Každé volání přidá čekajícího a restartuje časovač 400 ms (`src/guard/autocheck.mjs:359` «const delay = o.delay ?? 400;»). Nová dávka dostane rostoucí `sequence` a je `currentBatches[klíč]`.
+4. Po časovači: kontrola se spustí jen, je-li turn aspoň jednoho čekajícího platný, s limitem 90 000 ms (`src/guard/autocheck.mjs:379` «r = await (o.run || runCheck)(c, o.timeoutMs ?? 90000)»).
 
 `runCheck` (`src/guard/autocheck.mjs:39` «export function runCheck(c, timeoutMs = 90000) {»): `spawn` v kořeni s `windowsHide` a `CARGO_TERM_COLOR=never`; po limitu `taskkill /pid PID /T /F` (mimo Windows `SIGKILL`) a `{timeout: true}`; chyba spuštění `null`; jinak `{out, code, signal}`. stdout a stderr se dekódují zvlášť a skládají podle doručení.
 
 **Volba textu:**
 - existuje novější dávka téhož klíče: `czek-guard: an older \`LABEL\` check was superseded by a newer check for this project. It does not verify the current state.`;
-- žádný čekající nemá platný turn (a neplatným čekajícím vždy): `czek-guard: this inline check belongs to a previous request and does not verify the current task.` (`src/guard/autocheck.mjs:375` «const obsoleteText = `czek-guard: this inline check»);
+- žádný čekající nemá platný turn (a neplatným čekajícím vždy): `czek-guard: this inline check belongs to a previous request and does not verify the current task.` (`src/guard/autocheck.mjs:383` «const obsoleteText = `czek-guard: this inline check»);
 - jinak `report(c, r)`.
 
-`errors` je číslo jen u nenahrazené, platné a konkluzivní kontroly (`src/guard/autocheck.mjs:212` «function conclusive(r) {»: není `timeout`, `code` celé číslo, `signal` prázdný, `out` řetězec), která má chyby nebo `code === 0`; jinak `null`. Jen tehdy se přidá `stuckNote`. Mezi platnými čekajícími dostane text a `errors` poslední čekající každého vlastníka; ostatní `(czek-guard grouped this with the other edits in this step; the \`LABEL\` result is on the last edit.)` (při prázdném textu nic).
+`errors` je číslo jen u nenahrazené, platné a konkluzivní kontroly (`src/guard/autocheck.mjs:220` «function conclusive(r) {»: není `timeout`, `code` celé číslo, `signal` prázdný, `out` řetězec), která má chyby nebo `code === 0`; jinak `null`. Jen tehdy se přidá `stuckNote`. Mezi platnými čekajícími dostane text a `errors` poslední čekající každého vlastníka; ostatní `(czek-guard grouped this with the other edits in this step; the \`LABEL\` result is on the last edit.)` (při prázdném textu nic).
 
-**Rozbor výstupu** `parse(kind, out)` (`src/guard/autocheck.mjs:132` «export function parse(kind, out) {»):
+**Rozbor výstupu** `parse(kind, out)` (`src/guard/autocheck.mjs:140` «export function parse(kind, out) {»):
 - `tsc`: chyby jsou řádky odpovídající `/^(error|warning|message|suggestion) TS\d+: /` nebo `/^(\S.*?)\([1-9]\d*,[1-9]\d*\): ((error|warning|message|suggestion) TS\d+: )/`, kde kategorie je `error`; varování se nepočítají.
-- `cargo`, výstup obsahuje `/^\s*--> .+:\d+:\d+\s*$/m`: `blocks()` (`src/guard/autocheck.mjs:103` «export function blocks(out) {»). Blok začíná `/^(error|warning)(\[[A-Z]\d{4}\])?: /`, končí před dalším blokem nebo řádkem `/^\s+(Checking|Compiling|Finished|Blocking|Updating|Downloaded|Downloading|Locking|Adding|Building)\b|^(For more information about|Some errors have detailed explanations)/`. Vyřadí se hlavičky `/^error: (could not compile|aborting due to)|^warning: .*generated \d+ warnings?|^warning: build failed/`. Koncové prázdné řádky pryč, každý řádek zkrácen na 240 znaků. Krátký tvar chyby je `SOUBOR:Ř:S: HLAVIČKA` (podle prvního `-->`), jinak hlavička.
+- `cargo`, výstup obsahuje `/^\s*--> .+:\d+:\d+\s*$/m`: `blocks()` (`src/guard/autocheck.mjs:111` «export function blocks(out) {»). Blok začíná `/^(error|warning)(\[[A-Z]\d{4}\])?: /`, končí před dalším blokem nebo řádkem `/^\s+(Checking|Compiling|Finished|Blocking|Updating|Downloaded|Downloading|Locking|Adding|Building)\b|^(For more information about|Some errors have detailed explanations)/`. Vyřadí se hlavičky `/^error: (could not compile|aborting due to)|^warning: .*generated \d+ warnings?|^warning: build failed/`. Koncové prázdné řádky pryč, každý řádek zkrácen na 240 znaků. Krátký tvar chyby je `SOUBOR:Ř:S: HLAVIČKA` (podle prvního `-->`), jinak hlavička.
 - `cargo` bez `-->`: chyby jsou řádky `/:\d+:\d+: error/` nebo `/^error(\[E\d+\])?:/` bez `/could not compile|aborting due to|^error: Recipe/`; varování `/:\d+:\d+: warning/`.
 
-**Zkracování** `middleExcerpt(text, limit)` (`src/guard/autocheck.mjs:89` «function middleExcerpt(text, limit) {»): prostředek nahradí ` … [omitted] … `; začátek má 2/3 zbylého místa (nahoru), konec zbytek, surrogate páry se nepůlí. Řádek chyby nad 768 znaků: rozpoznaná hlavička (nejvýš 384) a zkrácený zbytek. „Ocas“ (`src/guard/autocheck.mjs:163` «function reportTail(out, rel) {»): posledních 15 řádků po 768 znacích, při delším výstupu s prvním řádkem `… [earlier output omitted]`. Z cest se odstraní `KOŘEN` + oddělovač.
+**Zkracování** `middleExcerpt(text, limit)` (`src/guard/autocheck.mjs:97` «function middleExcerpt(text, limit) {»): prostředek nahradí ` … [omitted] … `; začátek má 2/3 zbylého místa (nahoru), konec zbytek, surrogate páry se nepůlí. Řádek chyby nad 768 znaků: rozpoznaná hlavička (nejvýš 384) a zkrácený zbytek. „Ocas“ (`src/guard/autocheck.mjs:171` «function reportTail(out, rel) {»): posledních 15 řádků po 768 znacích, při delším výstupu s prvním řádkem `… [earlier output omitted]`. Z cest se odstraní `KOŘEN` + oddělovač.
 
-**`report`** (`src/guard/autocheck.mjs:215` «export function report(c, r, maxLines = 50) {»); `L` = popisek:
+**`report`** (`src/guard/autocheck.mjs:223` «export function report(c, r, maxLines = 50) {»); `L` = popisek:
 - `r === null`: `czek-guard could not run \`L\` after this edit. No successful check was confirmed.`
 - timeout: `czek-guard tried to run \`L\` after this edit, but it did not finish in time. Run it yourself once, in the background if it is slow.`
 - bez chyb, nekonkluzivní: `czek-guard's \`L\` check after this edit did not complete (SIGNAL).` (závorka jen pro `SIG…`), případně `\nPartial output:\n` + ocas, potom `\nNo successful check was confirmed. Recheck if permitted before calling this done.`
 - bez chyb, `code !== 0`: `czek-guard ran \`L\` after this edit and it failed (exit CODE):\n` + ocas.
 - bez chyb, kód 0: `czek-guard ran \`L\` after this edit: no errors (N warnings). You do not need to run the check yourself.` (závorka jen při N > 0).
 
-S chybami: vypíše se nejvýš 50 řádků chyb a 12 288 znaků, zbytek `\n… and K more`. Detail pro `cargo` (jen 1–8 chybových bloků): nejvýš 3 první bloky, další se nepřidá, když by součet přesáhl 90 řádků; blok nad 90 řádků = prvních 59, `… [middle detail lines omitted]`, posledních 30. Uvození `\nLABEL (the note/help lines often say exactly what to change):\n`, kde `LABEL` je `Selected compiler message excerpts` (něco zkráceno) nebo `Full compiler message` / `Full compiler messages`, při méně blocích než chyb s ` for the first N`; bloky oddělí prázdný řádek. Detail pro `tsc` (nejvýš 8 chyb, `tsNestedDetails`, `src/guard/autocheck.mjs:175` «function tsNestedDetails(out, shownCount) {»): řádky `/^ {2}.*\S/` těsně pod vypsanou chybou, pro nejvýš 3 chyby, 12 řádků, 2048 znaků a 512 na řádek (uříznuto `…`); tvar `\nSelected TypeScript nested diagnostic details (bounded excerpts):\nError #I:\n…`, případně `\n  … additional detail omitted`.
+S chybami: vypíše se nejvýš 50 řádků chyb a 12 288 znaků, zbytek `\n… and K more`. Detail pro `cargo` (jen 1–8 chybových bloků): nejvýš 3 první bloky, další se nepřidá, když by součet přesáhl 90 řádků; blok nad 90 řádků = prvních 59, `… [middle detail lines omitted]`, posledních 30. Uvození `\nLABEL (the note/help lines often say exactly what to change):\n`, kde `LABEL` je `Selected compiler message excerpts` (něco zkráceno) nebo `Full compiler message` / `Full compiler messages`, při méně blocích než chyb s ` for the first N`; bloky oddělí prázdný řádek. Detail pro `tsc` (nejvýš 8 chyb, `tsNestedDetails`, `src/guard/autocheck.mjs:183` «function tsNestedDetails(out, shownCount) {»): řádky `/^ {2}.*\S/` těsně pod vypsanou chybou, pro nejvýš 3 chyby, 12 řádků, 2048 znaků a 512 na řádek (uříznuto `…`); tvar `\nSelected TypeScript nested diagnostic details (bounded excerpts):\nError #I:\n…`, případně `\n  … additional detail omitted`.
 
 Nekonkluzivní s chybami: `czek-guard's \`L\` check after this edit did not complete (SIGNAL). N error(s) observed in partial output:\n…\nThis is incomplete compiler evidence. Recheck if permitted before calling this done.`
 
 Jinak: `czek-guard ran \`L\` after this edit (CHECKNOTE). N errors remain:\n` (u jedné `1 error remains`) + řádky + more + detail + `\n` + `NEXT`. Omezený výstup (zkrácený řádek, vynechané chyby nebo zkrácený cargo detail): `CHECKNOTE` = `bounded excerpts; inspect full diagnostics if needed`, `NEXT` = `Address the shown errors, then recheck if permitted. Omitted diagnostics have not been verified as fixed.` Jinak `CHECKNOTE` = `you do not need to run it yourself`, `NEXT` = `Fix ALL of them in your next response: call the edit tool several times in that one response (one call per error), not one edit per response.`
 
-**Opakované chyby** `stuckNote` (`src/guard/autocheck.mjs:284` «export function stuckNote(root, errors, kind»): podpis jsou seřazené chybové řádky bez pozice (`cargo`: první `:Ř:S:` → `:`; `tsc`: odstraní `(Ř,S)`). Stejný neprázdný podpis zvyšuje `n`, jiný nebo čistý výsledek nastaví 1. Od `n = 4` se přidá:
+**Opakované chyby** `stuckNote` (`src/guard/autocheck.mjs:292` «export function stuckNote(root, errors, kind»): podpis jsou seřazené chybové řádky bez pozice (`cargo`: první `:Ř:S:` → `:`; `tsc`: odstraní `(Ř,S)`). Stejný neprázdný podpis zvyšuje `n`, jiný nebo čistý výsledek nastaví 1. Od `n = 4` se přidá:
 - `cargo`: `\nThe same ERRS survived your last N conclusive checks, so the current approach does not work. Do not try another small variation. Read the full compiler message (note/help), check the real signature of the API you call (crate sources are under ~/.cargo/registry/src), then change the approach: write the types out explicitly, or restructure that code.` (`ERRS` = `error has` nebo `K errors have`).
 - `tsc`: `\nThe same D appeared in your last N conclusive checks. Review the full TypeScript diagnostics, including nested messages, before trying another small variation. Check the configuration or API types and reconsider the approach.` (`D` = `diagnostic headline has` nebo `K diagnostic headlines have`).
 
-**Stav chyb** `CompilerEvidence` (`src/guard/autocheck.mjs:307` «export class CompilerEvidence {»): `record` přijme jen neprázdný `checker`, `errors ≥ 0`, kladnou `sequence`, platný turn a `sequence` vyšší než uložená; i čistý výsledek (0) se ukládá. `count(sid)` sčítá chyby, `clear(sid)` maže relaci a tím zneplatní starý turn.
+**Stav chyb** `CompilerEvidence` (`src/guard/autocheck.mjs:315` «export class CompilerEvidence {»): `record` přijme jen neprázdný `checker`, `errors ≥ 0`, kladnou `sequence`, platný turn a `sequence` vyšší než uložená; i čistý výsledek (0) se ukládá. `count(sid)` sčítá chyby, `clear(sid)` maže relaci a tím zneplatní starý turn.
 
 ### 6.14 big-dir.mjs a big-dir.cjs: vypnutí snímků složky
 
@@ -640,31 +640,31 @@ Git se volá bez obalu `Git\\cmd\\git.exe`, který jen spouští druhý proces (
 | cache složek | 30000 / 300 | ms / položky | `desktopRoot` | `src/guard/desktop.mjs:22` «hit.at < 30000» |
 | hloubka hledání kořene | 9 | úrovně | `desktopRoot` | `src/guard/desktop.mjs:24` «for (let i = 0; i < 9 && !r; i++)» |
 | `desk.told` | 500 | položky | vymaže se celé | `src/guard/index.mjs:949` «if (desk.told.size > 500) desk.told.clear();» |
-| `WAIT` appka | 6 | s | čekání na spuštění `.exe` | `src/guard/launch.mjs:231` «const waitS = o.waitS ?? (cargoRun ? 25 : exe ? 6 : 15);» |
-| `WAIT` cargo run | 25 | s | čekání na log `Running` | `src/guard/launch.mjs:231` «cargoRun ? 25» |
-| `WAIT` ostatní | 15 | s | čekání na READY | `src/guard/launch.mjs:231` «exe ? 6 : 15» |
-| sleep po READY | 4 / 1 | s | cargo / ostatní | `src/guard/launch.mjs:240` «sleep ${cargoRun ? 4 : 1}» |
-| `tail` | 60 | řádky | konec logu v odpovědi | `src/guard/launch.mjs:242` «echo "--- posledních 60 řádků výstupu:"» |
-| stáří logů | 2 × 86400e3 | ms (2 dny) | smazání v `<tmp>/czek-run` | `src/guard/launch.mjs:262` «> 2 * 86400e3» |
+| `WAIT` appka | 6 | s | čekání na spuštění `.exe` | `src/guard/launch.mjs:267` «const waitS = o.waitS ?? (cargoRun ? 25 : exe ? 6 : 15);» |
+| `WAIT` cargo run | 25 | s | čekání na log `Running` | `src/guard/launch.mjs:267` «cargoRun ? 25» |
+| `WAIT` ostatní | 15 | s | čekání na READY | `src/guard/launch.mjs:267` «exe ? 6 : 15» |
+| sleep po READY | 4 / 1 | s | cargo / ostatní | `src/guard/launch.mjs:296` «sleep ${cargoRun ? 4 : 1}» |
+| `tail` | 60 | řádky | konec logu v odpovědi | `src/guard/launch.mjs:298` «echo "--- posledních 60 řádků výstupu:"» |
+| stáří logů | 2 × 86400e3 | ms (2 dny) | smazání v `<tmp>/czek-run` | `src/guard/launch.mjs:318` «> 2 * 86400e3» |
 | `LIMIT` (search) | 100 | výsledky | nejvýš výsledků glob a grep | `src/guard/search.mjs:15` «const LIMIT = 100;» |
 | `TIME_BUDGET_MS` | 15000 | ms | strop běžného hledání | `src/guard/search.mjs:16` «const TIME_BUDGET_MS = 15000;» |
 | `HUGE_BUDGET_MS` | 8000 | ms | strop velkého kořene | `src/guard/search.mjs:17` «const HUGE_BUDGET_MS = 8000;» |
 | text grep | 2000 | znaky | zkrácení řádku nálezu | `src/guard/search.mjs:260` «if (text.length > 2000) text = text.slice(0, 2000)» |
 | pokusy importu | 3 / 1500 | počet / ms | `loadPluginApi` | `src/guard/search.mjs:166` «for (let i = 0; i < 3; i++) {» |
-| `DETAIL_MAX_ERRORS` | 8 | chyby | nad to se plné hlášky nedávají | `src/guard/autocheck.mjs:147` «const DETAIL_MAX_ERRORS = 8;» |
-| `DETAIL_BLOCKS` | 3 | bloky | kolik plných hlášek | `src/guard/autocheck.mjs:148` «const DETAIL_BLOCKS = 3;» |
-| `DETAIL_LINES` | 90 | řádky | strop plných hlášek | `src/guard/autocheck.mjs:149` «const DETAIL_LINES = 90;» |
-| `SUMMARY_LINE_UNITS` | 768 | znaky | strop jednoho řádku chyby | `src/guard/autocheck.mjs:150` «const SUMMARY_LINE_UNITS = 768;» |
-| `SUMMARY_UNITS` | 12288 | znaky | strop všech řádků chyb | `src/guard/autocheck.mjs:151` «const SUMMARY_UNITS = 12288;» |
-| `SUMMARY_LINES` | 50 | řádky | nejvýš řádků chyb | `src/guard/autocheck.mjs:152` «const SUMMARY_LINES = 50;» |
-| `TS_DETAIL_LINES` | 12 | řádky | vnořené řádky na chybu | `src/guard/autocheck.mjs:172` «const TS_DETAIL_LINES = 12;» |
-| `TS_DETAIL_UNITS` | 2048 | znaky | strop vnořených detailů na chybu | `src/guard/autocheck.mjs:173` «const TS_DETAIL_UNITS = 2048;» |
-| `TS_DETAIL_LINE_UNITS` | 512 | znaky | strop řádku vnořené chyby | `src/guard/autocheck.mjs:174` «const TS_DETAIL_LINE_UNITS = 512;» |
-| blok: zkrácení řádku | 240 | znaky | `blocks()` text bloku | `src/guard/autocheck.mjs:116` «b.lines.map((x) => middleExcerpt(x, 240))» |
-| ocas výstupu | 15 | řádky | `reportTail` | `src/guard/autocheck.mjs:166` «.slice(-15).map(l =>» |
-| `STUCK_AFTER` | 4 | kontroly | stejný podpis chyb za sebou | `src/guard/autocheck.mjs:282` «const STUCK_AFTER = 4;» |
+| `DETAIL_MAX_ERRORS` | 8 | chyby | nad to se plné hlášky nedávají | `src/guard/autocheck.mjs:155` «const DETAIL_MAX_ERRORS = 8;» |
+| `DETAIL_BLOCKS` | 3 | bloky | kolik plných hlášek | `src/guard/autocheck.mjs:156` «const DETAIL_BLOCKS = 3;» |
+| `DETAIL_LINES` | 90 | řádky | strop plných hlášek | `src/guard/autocheck.mjs:157` «const DETAIL_LINES = 90;» |
+| `SUMMARY_LINE_UNITS` | 768 | znaky | strop jednoho řádku chyby | `src/guard/autocheck.mjs:158` «const SUMMARY_LINE_UNITS = 768;» |
+| `SUMMARY_UNITS` | 12288 | znaky | strop všech řádků chyb | `src/guard/autocheck.mjs:159` «const SUMMARY_UNITS = 12288;» |
+| `SUMMARY_LINES` | 50 | řádky | nejvýš řádků chyb | `src/guard/autocheck.mjs:160` «const SUMMARY_LINES = 50;» |
+| `TS_DETAIL_LINES` | 12 | řádky | vnořené řádky na chybu | `src/guard/autocheck.mjs:180` «const TS_DETAIL_LINES = 12;» |
+| `TS_DETAIL_UNITS` | 2048 | znaky | strop vnořených detailů na chybu | `src/guard/autocheck.mjs:181` «const TS_DETAIL_UNITS = 2048;» |
+| `TS_DETAIL_LINE_UNITS` | 512 | znaky | strop řádku vnořené chyby | `src/guard/autocheck.mjs:182` «const TS_DETAIL_LINE_UNITS = 512;» |
+| blok: zkrácení řádku | 240 | znaky | `blocks()` text bloku | `src/guard/autocheck.mjs:124` «b.lines.map((x) => middleExcerpt(x, 240))» |
+| ocas výstupu | 15 | řádky | `reportTail` | `src/guard/autocheck.mjs:174` «.slice(-15).map(l =>» |
+| `STUCK_AFTER` | 4 | kontroly | stejný podpis chyb za sebou | `src/guard/autocheck.mjs:290` «const STUCK_AFTER = 4;» |
 | timeout kontroly | 90000 | ms | `runCheck` a `autoCheck` | `src/guard/autocheck.mjs:39` «export function runCheck(c, timeoutMs = 90000)» |
-| zpoždění dávky | 400 | ms | sloučení editů | `src/guard/autocheck.mjs:351` «const delay = o.delay ?? 400;» |
+| zpoždění dávky | 400 | ms | sloučení editů | `src/guard/autocheck.mjs:359` «const delay = o.delay ?? 400;» |
 | `MAX_FILES` (big-dir) | 8000 | soubory | strop počtu souborů | `src/guard/big-dir.cjs:13` «const MAX_FILES = 8000;» |
 | čas procházení | 700 | ms | `hasManyFiles` | `src/guard/big-dir.cjs:55` «function hasManyFiles(dir, max = MAX_FILES, ms = 700)» |
 | čas ls-files | 4000 | ms | `manyUnsaved` | `src/guard/big-dir.cjs:47` «function manyUnsaved(dir, max, ms = 4000)» |

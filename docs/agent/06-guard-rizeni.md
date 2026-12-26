@@ -82,7 +82,7 @@ Tabulka: mapa, co drží, kdy se maže, limit velikosti. „Limit“ = kolik pol
 Pozn.: `guardSent` se zkracuje jen v `autoContinue` (`src/guard/index.mjs:297` «if (guardSent.size > 200)»),
 ostatní zápisy do `guardSent` mapu nezkracují.
 
-`CompilerEvidence` je `Map` relace → `Map` kontroler → `{errors, sequence}` (`src/guard/autocheck.mjs:307` «export class CompilerEvidence {»). `turn(sid)` vrátí (a případně založí) vnitřní mapu, která slouží jako doklad „tohoto kola“; `current(sid, turn)` platí, jen dokud je to tatáž mapa; `clear(sid)` ji smaže; `record` přijme výsledek jen s neprázdným `checker`, celým `errors >= 0`, kladným `sequence` vyšším než uložené; `count(sid)` sčítá `errors` všech kontrolerů.
+`CompilerEvidence` je `Map` relace → `Map` kontroler → `{errors, sequence}` (`src/guard/autocheck.mjs:315` «export class CompilerEvidence {»). `turn(sid)` vrátí (a případně založí) vnitřní mapu, která slouží jako doklad „tohoto kola“; `current(sid, turn)` platí, jen dokud je to tatáž mapa; `clear(sid)` ji smaže; `record` přijme výsledek jen s neprázdným `checker`, celým `errors >= 0`, kladným `sequence` vyšším než uložené; `count(sid)` sčítá `errors` všech kontrolerů.
 
 Instance `Guard` (guard-core.mjs) drží: `calls` (max 60 záznamů), `warned` Map, `n` (počet after+fail),
 `failed` (soubor → počet nepovedených editů), `turn` (soubor → počet editů od zprávy uživatele), `edits` (max 30),
@@ -768,7 +768,7 @@ Pozn.: `search: false` vynechá jen glob a grep; `read_many` a `css_*` se regist
 | `ZDARMA_TOOL_DESC` | `src/guard/tooldesc.mjs:135` «process.env.ZDARMA_TOOL_DESC === '0'» | `0` nechá původní popisy nástrojů |
 | `ZDARMA_TOOL_SCHEMA` | `src/guard/tooldesc.mjs:134` «process.env.ZDARMA_TOOL_SCHEMA !== '0'» | `0` neupravuje schémata nástrojů |
 | `ZDARMA_CLAUDE_SKILLS` | `src/guard/presets.mjs:30` «process.env.ZDARMA_CLAUDE_SKILLS» | složka skills pro presety |
-| `CZEK_VISION_URL` | `src/guard/look.mjs:73` «process.env.CZEK_VISION_URL» | adresa popisu obrázků (look, browser, design) |
+| `CZEK_VISION_URL` | `src/guard/look.mjs:90` «process.env.CZEK_VISION_URL» | adresa popisu obrázků (look, browser, design) |
 | `CZEK_DEVICE_ID, CZEK_DEVICE_NAME` | `src/guard/origin.mjs:5` «process.env.CZEK_DEVICE_ID» | toto zařízení pro poznámku o původu |
 | `CZEK_BROWSER` | `src/guard/cdp.mjs:15` «env.CZEK_BROWSER,» | cesta k prohlížeči pro pomocný Chrome |
 | `CZEK_CLONE_BROWSER` | `src/guard/cdp.mjs:15` «CZEK_CLONE_BROWSER» | prohlížeč pro všechny nástroje (společné `findBrowser`), po `CZEK_BROWSER` |

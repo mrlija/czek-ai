@@ -132,6 +132,7 @@ function findNode() {
     cands.push(...String(r.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
   } catch {}
   if (WIN) cands.push(path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'));
+  if (process.platform === 'darwin') cands.push('/opt/homebrew/bin/node', '/usr/local/bin/node');
   if (process.env.ZDARMA_IGNORE_SYSTEM_NODE) cands.length = 0; // test: chovat se jako PC bez Node
   if (local.nodeDir) cands.push(path.join(local.nodeDir, WIN ? 'node.exe' : 'node'));
   if (local.nodeDir && !WIN) cands.push(path.join(local.nodeDir, 'bin', 'node')); // přenosný Node pro Linux (installer.installNodeLinux)

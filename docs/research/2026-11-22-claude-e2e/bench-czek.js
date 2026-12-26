@@ -59,7 +59,7 @@ const SECRET = /(sk-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9]{8,}|AIza[A-Za-z0-9_-]{8,}|
   const oc = require(path.join(repo, 'src/opencode'));
   const { serveEnv } = require(path.join(repo, 'src/opencodeServer'));
 
-  const keys = JSON.parse(fs.readFileSync(path.join(repo, 'private/keys.json'), 'utf8')).providers;
+  const keys = process.env.BENCH_NO_KEYS === '1' ? {} : JSON.parse(fs.readFileSync(process.env.CZEK_TEST_KEYS || path.join(repo, 'private/keys.json'), 'utf8')).providers;
   const settings = {
     // BENCH_NO_KEYS=1: a classmate right after install, without a single key (only keyless providers work)
     providers: Object.fromEntries(PROVIDERS.map((p) => [p.id, keys[p.id] && process.env.BENCH_NO_KEYS !== '1' ? { enabled: true, key: keys[p.id] } : {}])),

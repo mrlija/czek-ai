@@ -6,7 +6,7 @@ const path = require('path');
 const os = require('os');
 const { spawn } = require('child_process');
 const { nodeRel, nodeIn, npmGlobalRoots, fileUrl, spawnDetached, killTree, prefixDevBins, shellLabel } = require('../src/platform');
-const { findSystemGit, toolIncluded, isOpencodePage, redactOpencodeLog, opencodeBasicHeader, opencodeConnectUrl, parseSessionCookie } = require('../src/opencodeServer');
+const { findSystemGit, toolIncluded, isOpencodePage, redactOpencodeLog, serveEnv } = require('../src/opencodeServer');
 const { NODE, OC_INTEGRITY } = require('../src/installer');
 const pkg = require('../package.json');
 
@@ -132,17 +132,17 @@ if (process.platform === 'darwin' && ['/opt/homebrew/bin/node', '/usr/local/bin/
 }
 
 // Build target existuje (sestavení samotné nejde ověřit na Linuxu – dmg/zip vyžaduje macOS).
-assert.equal(pkg.scripts['dist:mac'], 'electron-builder --mac dmg --arm64');
+assert.equal(pkg.scripts['dist:mac'], 'electron-builder --mac dmg zip --arm64');
 assert.equal(pkg.build.mac.identity, '-');
 assert.equal(pkg.build.mac.hardenedRuntime, false);
 assert.equal(isOpencodePage('<title>OpenCode</title>'), true);
 assert.equal(isOpencodePage('<title data-sm>OpenCode</title>'), true);
 assert.equal(isOpencodePage('<title>Not OpenCode</title>'), false);
 assert.equal(redactOpencodeLog('server listening\nserver password secret-token-value\n'), 'server listening\nserver password <skryto>\n');
-assert.equal(Buffer.from(opencodeBasicHeader('pw:secret').authorization.slice('Basic '.length), 'base64').toString('utf8'), 'opencode:pw:secret');
-assert.equal(opencodeConnectUrl('http://127.0.0.1:4096/', 'abc'), 'http://127.0.0.1:4096/auth/connect/abc');
-assert.deepEqual(parseSessionCookie('opencode_session_4096=tok; Max-Age=2592000; Path=/; HttpOnly'), { name: 'opencode_session_4096', value: 'tok' });
-assert.equal(parseSessionCookie('other=tok'), null);
+if (process.platform === 'darwin') {
+  assert.equal(serveEnv({ SHELL: '' }).SHELL, '/bin/bash');
+  assert.equal(serveEnv({ SHELL: '/bin/zsh' }).SHELL, '/bin/zsh');
+}
 assert.ok(pkg.build.mac.target.includes('dmg'));
 assert.ok(pkg.build.mac.target.includes('zip'));
 

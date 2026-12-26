@@ -524,7 +524,7 @@ Opravy parametrů (`src/designFix.js`): `parentId`/`parent_id` → `parent`; č�
 
 Obrazovka: `ensurePanel` čeká na `window.figcraft` až 90000 ms (`designMain.js:152`). Chyba `the canvas did not start in time`.
 
-Obrázek s otázkou (`question`): screenshot se pošle vizuálnímu modelu (`CZEK_VISION_URL`) s `DESIGN_PROMPT` (`design.mjs:6`). Jen pro `action: screenshot` s neprázdnou otázkou a PNG: k `DESIGN_PROMPT` (442 znaků, začíná `You are reviewing a UI design`, končí `no preamble.`) se přidá `\n\nThe designer asks: <otázka>\nAnswer that explicitly at the end.`; `POST CZEK_VISION_URL` s `{images, prompt}`, limit 180000 ms (`src/guard/look.mjs:34` «timeoutMs = 180000»). Úspěch: `What a vision model (<model>) sees:` a text; chyba: `(vision model failed: <chyba>; if your model reads images, open the PNG with the read tool)`. Bez URL se přidá `(no vision model available; if your model reads images, open the PNG with the read tool)`.
+Obrázek s otázkou (`question`): screenshot se pošle vizuálnímu modelu (`CZEK_VISION_URL`) s `DESIGN_PROMPT` (`design.mjs:6`). Jen pro `action: screenshot` s neprázdnou otázkou a PNG: k `DESIGN_PROMPT` (442 znaků, začíná `You are reviewing a UI design`, končí `no preamble.`) se přidá `\n\nThe designer asks: <otázka>\nAnswer that explicitly at the end.`; `POST CZEK_VISION_URL` s `{images, prompt}`, limit 180000 ms (`src/guard/look.mjs:48` «timeoutMs = 180000»). Úspěch: `What a vision model (<model>) sees:` a text; chyba: `(vision model failed: <chyba>; if your model reads images, open the PNG with the read tool)`. Bez URL se přidá `(no vision model available; if your model reads images, open the PNG with the read tool)`.
 
 Serverová adresa: `CZEK_DESIGN_URL` nastaví hlavní proces po startu (`designMain.js:557`), port z `CZEK_DESIGN_PORT`, jinak náhodný. Volání `callDesign` má limit 150000 ms (`design.mjs:8`).
 
@@ -822,7 +822,7 @@ Když zadání obsahuje `localhost` nebo `server`, kontrola webu jen nepřidá h
 | start prohlížeče kontroly | 15000 | ms | | `src/guard/cdp.mjs:18` «timeoutMs = 15000» |
 | načtení stránky (kontrola) | 12000 | ms | | `src/guard/cdp.mjs:90` «async goto(url, ms = 12000)» |
 | vyhodnocení skriptu | 8000 | ms | | `src/guard/cdp.mjs:91` «async eval(js, ms = 8000)» |
-| limit popisu obrázku | 180000 | ms | | `src/guard/look.mjs:34` «timeoutMs = 180000» |
+| limit popisu obrázku | 180000 | ms | | `src/guard/look.mjs:48` «timeoutMs = 180000» |
 | opakování odeslání výzvy | 3 × 250·n | ms | | `src/guard/index.mjs:107` «if (go > 2 ||» |
 | `MARK` acceptance | `[Czek AI / acceptance review]` | | | `src/guard/acceptance.mjs:109` «const mark = '[Czek AI / acceptance review]';» |
 

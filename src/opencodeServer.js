@@ -1,7 +1,7 @@
 'use strict';
 // Spouští `opencode serve` na pozadí (bez konzolového okna). Server zároveň servíruje
 // grafické rozhraní OpenCode, které Zdarma zobrazí ve vlastním okně.
-const { spawn, execFileSync } = require('child_process');
+const { spawn, execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const net = require('net');
 const os = require('os');
@@ -18,6 +18,13 @@ const setLocalDir = (d) => { localDir = d; };
 const setLocalGitDir = (d) => { localGitDir = d; };
 
 function findOpencode() {
+  // Finderu doplňujeme Homebrew kvůli Gitu a Node. Jeho OpenCode může mít odlišné API (2.x).
+  // Na Macu proto používáme vlastní připnutou verzi nebo explicitní OPENCODE_BIN.
+  if (process.platform === 'darwin') {
+    return [process.env.OPENCODE_BIN, localDir && path.join(localDir, EXE)].find((p) => {
+      try { return p && fs.statSync(p).isFile(); } catch { return false; }
+    }) || null;
+  }
   const cands = [
     process.env.OPENCODE_BIN,
     IS_WIN && process.env.APPDATA && path.join(process.env.APPDATA, 'npm', 'node_modules', 'opencode-ai', 'bin', EXE),
@@ -44,11 +51,59 @@ function findGitBash() {
   return cands.map((p) => path.resolve(p)).find((p) => { try { return fs.statSync(p).size > 0; } catch { return false; } }) || null;
 }
 
+// Git na macOS. /usr/bin/git může být pouze stub, který bez Command Line Tools
+// otevře instalační dialog. Proto ověřujeme skutečný binární soubor a jeho verzi.
+function findSystemGit(opts = {}) {
+  const platform = opts.platform || process.platform;
+  if (platform !== 'darwin') return null;
+  const env = opts.env || process.env;
+  if (env.ZDARMA_IGNORE_SYSTEM_GIT === '1') return null;
+  const spawnFn = opts.spawnSync || spawnSync;
+  const exists = opts.exists || ((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } });
+  let clt;
+  const realClt = () => {
+    if (clt !== undefined) return clt;
+    clt = null;
+    const found = [];
+    try {
+      const r = spawnFn('xcode-select', ['-p'], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+      const dev = r && r.status === 0 ? String(r.stdout || '').trim() : '';
+      if (dev) found.push(path.join(dev, 'usr', 'bin', 'git'));
+    } catch {}
+    found.push('/Library/Developer/CommandLineTools/usr/bin/git');
+    clt = found.find((p) => exists(p)) || null;
+    return clt;
+  };
+  const versionOk = (bin) => {
+    try {
+      const r = spawnFn(bin, ['--version'], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+      return !!(r && r.status === 0 && /git version/i.test(String(r.stdout || '')));
+    } catch { return false; }
+  };
+  const cands = [...String(env.PATH || '').split(path.delimiter).filter(Boolean).map((d) => path.join(d, 'git')), '/opt/homebrew/bin/git', '/usr/local/bin/git'];
+  const seen = new Set();
+  for (const bin of cands) {
+    if (!bin || seen.has(bin)) continue;
+    seen.add(bin);
+    if (bin === '/usr/bin/git' && !realClt()) continue;
+    if (exists(bin) && versionOk(bin)) return bin;
+  }
+  const cltBin = realClt();
+  if (cltBin && !seen.has(cltBin) && versionOk(cltBin)) return cltBin;
+  return null;
+}
+
 function serveEnv(base = process.env) {
   const env = { ...base };
   if (IS_WIN && !env.SHELL) { const b = findGitBash(); if (b) env.SHELL = b; }
+  if (process.platform === 'darwin' && !env.SHELL) env.SHELL = '/bin/bash';
   if (env.XDG_DATA_HOME && !env.OPENCODE_DATA_DIR) env.OPENCODE_DATA_DIR = path.join(env.XDG_DATA_HOME, 'opencode');
   return env;
+}
+
+function toolIncluded(name, has, findGit = findSystemGit, platform = process.platform) {
+  if (name === 'git' && platform === 'darwin') return !!(typeof findGit === 'function' ? findGit() : findGit);
+  return !!has(name);
 }
 
 const freePort = () => new Promise((resolve, reject) => {
@@ -57,10 +112,13 @@ const freePort = () => new Promise((resolve, reject) => {
   s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
 });
 
+const isOpencodePage = (html) => /<title\b[^>]*>\s*OpenCode\s*<\/title>/i.test(html);
+const redactOpencodeLog = (data) => String(data).replace(/(server password[ \t]+)[^\r\n]+/gi, '$1<skryto>');
+
 async function isOpencodeAt(port) {
   try {
     const r = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1500) });
-    return r.ok && /<title>OpenCode<\/title>/i.test(await r.text());
+    return r.ok && isOpencodePage(await r.text());
   } catch { return false; }
 }
 
@@ -121,7 +179,7 @@ class OpencodeServer {
     const child = spawn(bin, ['serve', '--port', String(port), '--hostname', '127.0.0.1', ...(this.extraArgs || [])], {
       cwd: fs.existsSync(cwd) ? cwd : os.homedir(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: serveEnv(),
     });
-    const keep = (d) => { this.log.push(String(d)); if (this.log.length > 200) this.log.shift(); try { this.onOutput?.(d); } catch {} };
+    const keep = (d) => { d = redactOpencodeLog(d); this.log.push(d); if (this.log.length > 200) this.log.shift(); try { this.onOutput?.(d); } catch {} };
     child.stdout.on('data', keep);
     child.stderr.on('data', keep);
     child.on('exit', () => { if (this.child === child) { this.child = null; this.port = null; } });
@@ -172,4 +230,4 @@ class OpencodeServer {
   }
 }
 
-module.exports = { OpencodeServer, serverStatus, findOpencode, isOpencodeAt, findGitBash, serveEnv, setLocalDir, setLocalGitDir };
+module.exports = { OpencodeServer, serverStatus, isOpencodePage, redactOpencodeLog, findOpencode, isOpencodeAt, findGitBash, findSystemGit, toolIncluded, serveEnv, setLocalDir, setLocalGitDir };

@@ -4,7 +4,11 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isLongRunning, backgroundize, releaseLocks } from '../src/guard/launch.mjs';
+// Tato sada ověřuje pravidla Git Bash i na POSIX hostu.
+import * as launch from '../src/guard/launch.mjs';
+const isLongRunning = (cmd) => launch.isLongRunning(cmd, true);
+const backgroundize = (cmd, opts) => launch.backgroundize(cmd, { ...opts, win: true });
+const releaseLocks = (cmd, opts) => launch.releaseLocks(cmd, { ...opts, win: true });
 
 const LONG = [
   'cd "/c/Users/student/Documents/Claude code/musicbee clone" && npm run dev &',

@@ -170,7 +170,21 @@ async function waitForModel(url, dir, seconds = 180) {
   return false;
 }
 
-module.exports = { makeReplica, launch, freePort, killTree, waitForModel };
+// Čistý testovací profil ještě nemá žádnou relaci. Otevři prázdnou v dočasném projektu.
+async function lastOrNewSession(rep) {
+  const url = `http://127.0.0.1:${rep.ocPort}/session`;
+  const sessions = await (await fetch(url)).json();
+  if (sessions.length) return sessions.sort((a, b) => b.time.updated - a.time.updated)[0];
+  const dir = path.join(rep.base, 'projekt');
+  fs.mkdirSync(dir, { recursive: true });
+  const res = await fetch(`${url}?directory=${encodeURIComponent(dir)}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'Test' }),
+  });
+  if (!res.ok) throw new Error(`Nová relace: HTTP ${res.status}`);
+  return res.json();
+}
+
+module.exports = { lastOrNewSession, makeReplica, launch, freePort, killTree, waitForModel };
 
 if (require.main === module) {
   const rep = makeReplica();

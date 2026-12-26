@@ -9,7 +9,7 @@
 if (process.env.APP_EXE === 'none') delete process.env.APP_EXE; // „none“ = ze zdrojáků, jako u ostatních testů
 const assert = require('assert');
 const fs = require('fs'); const os = require('os'); const path = require('path'); const http = require('http'); const crypto = require('crypto'); const net = require('net');
-const { spawn, execFileSync } = require('child_process');
+const { spawn } = require('child_process');
 const cdp = require('./app-cdp');
 
 // Vlastní porty (pravidlo „vlastní porty“): dřív 4477/9383 držel pozůstalý cizí opencode → appka ho přebrala,
@@ -38,21 +38,21 @@ const rel = (v, port) => ({
   tag_name: `v${v}-alpha`, draft: false, prerelease: false, html_url: `https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v${v}-alpha`, body: NOTES,
   assets: [
     { name: `czek-ai-${v}-portable.exe`, browser_download_url: `http://127.0.0.1:${port}/portable.exe`, size: 1 },
+    { name: `czek-ai-${v}-mac-${process.arch}.zip`, browser_download_url: `http://127.0.0.1:${port}/setup.exe`, size: setupBody.length, digest: 'sha256:' + crypto.createHash('sha256').update(setupBody).digest('hex') },
     { name: `czek-ai-${v}-setup.exe`, browser_download_url: `http://127.0.0.1:${port}/setup.exe`, size: setupBody.length, digest: 'sha256:' + crypto.createHash('sha256').update(setupBody).digest('hex') },
   ],
 });
 
 async function runApp(kind, until, delay = '1500') {
   const env = { ...process.env, ZDARMA_USER_DATA: ud, XDG_CONFIG_HOME: x('config'), XDG_DATA_HOME: x('data'), XDG_STATE_HOME: x('state'), XDG_CACHE_HOME: x('cache'), ZDARMA_OC_PORT: String(OC_PORT), ZDARMA_BRIDGE_PORT: '4478', ZDARMA_HIDDEN: '1',
-    CZEK_UPDATE_KIND: kind, CZEK_UPDATE_API: `http://127.0.0.1:${gh.address().port}/api`, CZEK_UPDATE_WEB: 'http://127.0.0.1:9', CZEK_UPDATE_DELAY_MS: delay, TEMP: tmp, TMP: tmp, CZEK_DESKTOP_DIR: x('desk') };
+    CZEK_UPDATE_KIND: kind, CZEK_UPDATE_API: `http://127.0.0.1:${gh.address().port}/api`, CZEK_UPDATE_WEB: 'http://127.0.0.1:9', CZEK_UPDATE_DELAY_MS: delay, TEMP: tmp, TMP: tmp, TMPDIR: tmp, CZEK_DESKTOP_DIR: x('desk') };
   delete env.OPENCODE_CONFIG_DIR; delete env.CZEK_NO_AUTO_UPDATE;
   // detached: vlastní procesní skupina, ať kill(-pid) na Linuxu zabije celý strom (main + zygote/GPU + opencode);
   // bez toho sirotící opencode zdědil sokety mainu a držel je i po zabití (stejný pattern jako app-vault, IT 12)
   const args = ['--password-store=basic', `--remote-debugging-port=${CDP}`]; // APP_EXE = sestavená appka místo zdrojáků
-  const app = spawn(process.env.APP_EXE || require('electron'), process.env.APP_EXE ? args : require('./electron-args').srcArgs(['.', ...args]), { cwd: root, env, stdio: 'ignore', detached: process.platform === 'linux' });
+  const app = spawn(process.env.APP_EXE || require('electron'), process.env.APP_EXE ? args : require('./electron-args').srcArgs(['.', ...args]), { cwd: root, env, stdio: 'ignore', detached: process.platform !== 'win32' });
   try { return await until(); } finally {
-    try { execFileSync('taskkill', ['/pid', String(app.pid), '/T', '/F'], { stdio: 'ignore' }); }
-    catch { try { if (process.platform === 'linux') process.kill(-app.pid, 'SIGKILL'); else app.kill('SIGKILL'); } catch {} }
+    require('./app-replica').killTree(app);
     await wait(2500);
   }
 }
@@ -105,23 +105,22 @@ const card = async (re) => { let t = null; for (let i = 0; i < 150; i++) { t = a
     assert.strictEqual(settings().updateAvail.version, '9.9.9');
     console.log('ok 1: přenosná exe – karta vpravo nahoře, body z poznámek, Stáhnout; Teď ne ji schová');
 
-    // 2)+3) nainstalovaná (setup.exe) – jen Windows: na Linuxu je druh sestavení „linux“ a appka jen upozorní (scénář 1),
-    // instalátor nestahuje (src/releaseUpdate.js ASSET) → dřív tu test na Linuxu padal na „karta (setup): null“.
-    if (process.platform !== 'win32') console.log('2)+3) přeskočeno: instalátor setup.exe je jen pro Windows');
+    if (process.platform === 'linux') console.log('2)+3) Linux má jen ruční aktualizace');
     else {
+    const kind = process.platform === 'darwin' ? 'mac' : 'setup';
     // 2) nainstalovaná → stáhne a nabídne restart
     release = rel('9.9.10', port);
-    const c2 = await runApp('setup', () => card(/9\.9\.10/));
+    const c2 = await runApp(kind, () => card(/9\.9\.10/));
     console.log('karta (setup):', JSON.stringify(c2));
     assert.strictEqual(c2?.title, 'Nová czek-ai 9.9.10');
     assert.match(c2.sub, /^Stažená a připravená · teď běží/);
     assert.strictEqual(c2.go, 'Restartovat do nové verze');
-    assert.match(readLog(), /instalátor připraven .*czek-ai-9\.9\.10-setup\.exe SHA-256 OK/);
+    assert.match(readLog(), /instalátor připraven .*czek-ai-9\.9\.10-(?:setup\.exe|mac-(?:arm64|x64)\.zip) SHA-256 OK/);
     console.log('ok 2: nainstalovaná – stažení + SHA-256, karta s Restartovat');
 
     // 3) restart: updateCheckedAt je čerstvý, ale novější verze je známá → kontrola hned, karta znovu
     const hits = apiHits;
-    const c3 = await runApp('setup', () => card(/9\.9\.10/));
+    const c3 = await runApp(kind, () => card(/9\.9\.10/));
     assert.strictEqual(c3?.title, 'Nová czek-ai 9.9.10');
     assert.ok(apiHits > hits, 'po restartu se podívala hned');
     assert.strictEqual((readLog().match(/karta v okně: nová czek-ai 9\.9\.10/g) || []).length, 1, 'zápis jen jednou za verzi');

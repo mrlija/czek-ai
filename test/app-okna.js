@@ -31,7 +31,7 @@ async function session(lang) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-okna-')), x = (k) => { const d = path.join(base, k); fs.mkdirSync(d, { recursive: true }); return d; }, ud = x('userdata');
   fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ router: 'zdarma', lang, providers: {}, wizardDone: true, lastCwd: x('projekt') }));
   const env = { ...process.env, ZDARMA_USER_DATA: ud, XDG_CONFIG_HOME: x('config'), XDG_DATA_HOME: x('data'), XDG_STATE_HOME: x('state'), XDG_CACHE_HOME: x('cache'), ZDARMA_OC_PORT: String(OC_PORT), ZDARMA_BRIDGE_PORT: String(freePort()), ZDARMA_HIDDEN: '1', ZDARMA_SKIP_NET: '1', CZEK_NO_AUTO_UPDATE: '1', CZEK_KEYS_FILE: path.join(base, 'keys.json') };
-  delete env.OPENCODE_CONFIG_DIR; const child = spawn(require('electron'), require('./electron-args').srcArgs(['.', '--password-store=basic', `--remote-debugging-port=${CDP}`]), { cwd: root, env, stdio: 'ignore' });
+  delete env.OPENCODE_CONFIG_DIR; const child = spawn(require('electron'), require('./electron-args').srcArgs(['.', '--password-store=basic', `--remote-debugging-port=${CDP}`]), { cwd: root, env, stdio: 'ignore', detached: process.platform !== 'win32' });
   const ev = (t, js) => cdp.evaluate(CDP, t, js), log = () => { try { return fs.readFileSync(path.join(ud, 'zdarma.log'), 'utf8'); } catch { return ''; } }, bad = [], note = (w) => { bad.push(w); console.log('  CHYBA ' + w); };
   const until = async (t, js, label, ms) => { for (const a = Date.now(); Date.now() - a < ms; await wait(250)) { const v = await ev(t, js).catch(() => null); if (v) return v; } throw new Error('nedočkal jsem se: ' + label); };
   const main = `127.0.0.1:${OC_PORT}`, ask = (op, arg) => ev(main, `window.postMessage({czekReq:{n:${Math.floor(Math.random() * 1e6) + 1e5},op:${JSON.stringify(op)},arg:${JSON.stringify(arg)}}},location.origin)`); let n = 0;
@@ -48,7 +48,7 @@ async function session(lang) {
     const pages = PAGES.filter((p) => !only.length || only.includes(p)); if (pages.length) { await ask('page', pages[0]); await until('renderer/index.html', '!!document.querySelector("#setNav")', 'okno modelů', 30000); }
     for (const p of pages) { await ev('renderer/index.html', `document.querySelector('#setNav button[data-page="${p}"]').click()`); await wait(900); const shown = await ev('renderer/index.html', `document.querySelector('.page:not([hidden])')?.dataset.page`); if (shown !== p) { note(`${lang}/${p}: stránka se neotevřela (${shown})`); continue; } await walk('renderer/index.html', p); }
     for (const [title, item, file] of [['monitor', 'menu.monitor', 'monitor.html'], ['dovednosti', 'menu.skills', 'skills.html']]) { if (only.length && !only.includes(title)) continue; await ask('menu', item); await until(file, 'document.readyState==="complete"&&document.body.innerText.length>40', title, 30000); await wait(1500); await walk(file, title); }
-  } finally { try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { child.kill('SIGKILL'); } await wait(1500); }
+  } finally { require('./app-replica').killTree(child); await wait(1500); }
   return { n, bad };
 }
 

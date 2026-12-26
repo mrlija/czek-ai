@@ -66,6 +66,18 @@ npm run dist:setup     # instalátor bez práv správce
 Při prvním spuštění si appka stáhne OpenCode, Git Bash a OmniRoute (několik minut, OmniRoute má ~2,6 GB). Pro celou
 třídu jde připravit jedno stažení: `czek-ai.exe --priprav-tridu` (viz `share/PRECTI.txt`).
 
+## macOS Apple Silicon
+
+Balíčky pro Apple Silicon se vytvářejí příkazem `npm run dist:mac` jako DMG a ZIP. Ověřený místní build 0.15.141
+obsahuje `czek-ai-0.15.141-mac-arm64.dmg` a `czek-ai-0.15.141-mac-arm64.zip`. ZIP má SHA-256
+`f09981f74422979c0927206ce3f5c99e46574efb1f20c9ccc04d76d0a1fca61d`. Build je ad-hoc podepsaný, bez notarizace,
+proto může macOS při prvním spuštění zobrazit bezpečnostní upozornění. Příjemce musí použít vlastní potvrzení systému.
+
+Na Macu aplikace používá systémový Git, vlastní připnutý OpenCode 1.19.5 a přenosný Node podle potřeby. Ověřený
+zdrojový běh na Apple Silicon měl první start 5,1 s a první odeslání 6,8 s. Tři teplé starty měly medián 4,8 s.
+Instalace OmniRoute a kontrola zdraví probíhají odděleně a mohou trvat výrazně déle. Screen Recording, Keychain,
+Gatekeeper a skutečná odpověď modelu s viděním nebyly v automatizovaném běhu potvrzeny.
+
 ## Jak se zapojit
 
 Vylepšovat appku můžeš ty, já i učitel – klidně s pomocí AI asistenta. Jak na to, je v
@@ -75,7 +87,7 @@ Vylepšovat appku můžeš ty, já i učitel – klidně s pomocí AI asistenta.
 
 - Poctivé hodnocení po oblastech s čísly z měření: [docs/SCORECARD.md](docs/SCORECARD.md).
 - Technický přehled všech funkcí: [docs/TECHNICKY-PREHLED.md](docs/TECHNICKY-PREHLED.md).
-- Ověřeno hlavně na Windows (cílová platforma). Linux: sestavené balíčky ověřené na čistém Ubuntu 26.04 (první start, instalace, okno agenta), skutečné používání zatím málo. Mac neověřen.
+- Ověřeno hlavně na Windows (cílová platforma). Linux: sestavené balíčky ověřené na čistém Ubuntu 26.04 (první start, instalace, okno agenta), skutečné používání zatím málo. macOS Apple Silicon má ověřený zdrojový běh a lokální DMG/ZIP build, interaktivní Gatekeeper, Keychain a Screen Recording zůstávají neověřené.
 
 ### Známé problémy alpha verze
 

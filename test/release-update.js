@@ -20,6 +20,13 @@ const rel = (tag, extra = {}) => ({
 });
 
 (async () => {
+  const mixed = ['other.zip', 'czek-ai-0.15.49-mac-arm64.zip', 'czek-ai-0.15.50-mac-x64.zip', 'czek-ai-0.15.50-mac-arm64.dmg', 'czek-ai-0.15.50-mac-arm64.zip']
+    .map((name) => ({ name, browser_download_url: 'u' }));
+  const mac = (assets, arch) => pickRelease(rel('v0.15.50', { assets }), '0.15.49', 'mac', arch);
+  assert.equal(mac(mixed, 'arm64').name, mixed[4].name);
+  assert.equal(mac([...mixed].reverse(), 'x64').name, mixed[2].name);
+  assert.equal(mac(mixed.slice(0, 3), 'arm64'), null);
+  assert.equal(mac(mixed.slice(0, 4), 'arm64').name, mixed[3].name);
   // výběr
   const p = pickRelease(rel('v0.15.49-alpha'), '0.15.48');
   assert.deepStrictEqual(p && [p.version, p.name, p.sha256], ['0.15.49', 'czek-ai-0.15.49-setup.exe', sha], 'newer setup picked');
@@ -40,20 +47,20 @@ const rel = (tag, extra = {}) => ({
   assert.deepStrictEqual([pp.version, pp.name, pp.page], ['0.15.50', 'czek-ai-0.15.50-portable.exe', 'https://github.com/LukasVitek67/czek-ai-alpha/releases/tag/v0.15.50-alpha'], 'portable picked with page');
   assert.strictEqual(pickRelease(rel('v0.15.50-alpha'), '0.15.49', 'linux'), null, 'Windows-only release → nothing for Linux');
   assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-linux-x86_64.AppImage', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'linux').version, '0.15.50', 'Linux AppImage');
-  assert.strictEqual(pickRelease(rel('v0.15.50-alpha'), '0.15.49', 'mac'), null, 'Windows-only release → nothing for Mac');
-  assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.dmg', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'mac').version, '0.15.50', 'Mac dmg');
-  assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.zip', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'mac').name, 'czek-ai-0.15.50-mac-arm64.zip', 'Mac zip');
+  assert.strictEqual(pickRelease(rel('v0.15.50-alpha'), '0.15.49', 'mac', 'arm64'), null, 'Windows-only release → nothing for Mac');
+  assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.dmg', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'mac', 'arm64').version, '0.15.50', 'Mac dmg');
+  assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.zip', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'mac', 'arm64').name, 'czek-ai-0.15.50-mac-arm64.zip', 'Mac zip');
   assert.strictEqual(pickRelease({ tag_name: 'v0.15.50', assets: [
     { name: 'czek-ai-0.15.50-mac-arm64.dmg', browser_download_url: 'd', size: 1 },
     { name: 'czek-ai-0.15.50-mac-arm64.zip', browser_download_url: 'z', size: 2, digest: 'sha256:' + sha },
-  ] }, '0.15.49', 'mac').name, 'czek-ai-0.15.50-mac-arm64.zip', 'zip preferred over dmg');
+  ] }, '0.15.49', 'mac', 'arm64').name, 'czek-ai-0.15.50-mac-arm64.zip', 'zip preferred over dmg');
   assert.strictEqual(pickRelease(rel('v0.15.50', { assets: [{ name: 'czek-ai-0.15.50-mac-arm64.dmg', browser_download_url: 'u', size: 1 }] }), '0.15.49', 'nope'), null, 'unknown kind does not match dmg');
   assert.strictEqual(pickRelease(rel('v0.15.50', { html_url: 'https://evil.example/x' }), '0.15.49').page, 'https://github.com/LukasVitek67/czek-ai-alpha/releases/latest', 'only github.com pages opened');
 
   // check přes falešné fetch
   const api = (status, json) => async (url) => { assert.ok(url.includes('/releases/latest')); return { ok: status === 200, status, json: async () => json }; };
   assert.strictEqual((await check('0.15.48', { fetchFn: api(200, rel('v0.15.50-alpha')) })).version, '0.15.50');
-  await assert.rejects(check('0.15.49', { kind: 'mac', fetchFn: api(200, { tag_name: 'v0.15.50', assets: [{ name: 'czek-ai-0.15.50-mac-arm64.zip', browser_download_url: 'z', size: 2 }] }) }), /bez SHA-256/, 'mac zip without digest → not downloaded');
+  await assert.rejects(check('0.15.49', { kind: 'mac', arch: 'arm64', fetchFn: api(200, { tag_name: 'v0.15.50', assets: [{ name: 'czek-ai-0.15.50-mac-arm64.zip', browser_download_url: 'z', size: 2 }] }) }), /bez SHA-256/, 'mac zip without digest → not downloaded');
   await assert.rejects(check('0.15.48', { fetchFn: api(403, {}) }), /GitHub API 403; web: stránka vydání 403/, 'rate limit + web down → error, not crash');
 
   // záloha přes web GitHubu (API v limitu 60/h na IP): tag z přesměrování, soubory + digest z expanded_assets, velikost z HEAD

@@ -30,8 +30,7 @@ const shots = process.env.UI_SHOTS || path.join(os.tmpdir(), 'zd-ui-shots');
     let ok = false;
     for (let i = 0; i < 300 && !ok; i++) { ok = !!(await cdp.page(rep.cdpPort, P)); if (!ok) await wait(1000); }
     assert.ok(ok, 'OpenCode window did not appear');
-    const sessions = await (await fetch(`http://${P}/session`)).json();
-    const last = sessions.sort((a, b) => b.time.updated - a.time.updated)[0];
+    const last = await require('./app-replica').lastOrNewSession(rep);
     // jiný port než 4096 = jiný původ, bez localStorage uživatele → OpenCode by kreslilo nové rozvržení; appka
     // u uživatele jede v klasickém (stejně jako při prvním spuštění: newLayoutDesigns false)
     await ev(`(() => { const s = JSON.parse(localStorage.getItem('settings.v3') || '{}'); s.general = { ...(s.general || {}), newLayoutDesigns: false }; localStorage.setItem('settings.v3', JSON.stringify(s)); return 1; })()`);

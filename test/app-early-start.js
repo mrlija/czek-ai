@@ -9,13 +9,21 @@ const CDP = free(), PORT = free(), base = fs.realpathSync.native(fs.mkdtempSync(
 fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ router: 'omniroute', lang: 'cs', providers: {}, wizardDone: true }));
 const env = { ...process.env, ZDARMA_USER_DATA: ud, ZDARMA_DOCS: docs, XDG_CONFIG_HOME: x('config'), XDG_DATA_HOME: x('data'), XDG_STATE_HOME: x('state'), XDG_CACHE_HOME: x('cache'), ZDARMA_OC_PORT: String(PORT), ZDARMA_BRIDGE_PORT: String(free()), ZDARMA_HIDDEN: '1', CZEK_NO_AUTO_UPDATE: '1', CZEK_KEYS_FILE: path.join(base, 'k.json'), CZEK_RESTART_POLL_MS: '700', ELECTRON_RUN_AS_NODE: '' };
 delete env.OPENCODE_CONFIG_DIR; delete env.ELECTRON_RUN_AS_NODE; if (INSTALL) env.ZDARMA_OMNIROUTE_ROOT = path.join(base, 'neni');
+else if (process.platform === 'darwin' && env.ZDARMA_OMNIROUTE_ROOT) {
+  // Na rychlém Macu může být OmniRoute připravený dřív než 6s nabídka. Zpomalíme jen testovací vstupní soubor.
+  const delay = path.join(base, 'delay.mjs');
+  fs.writeFileSync(delay, `if (process.argv[1]?.endsWith('/omniroute.mjs') && process.argv[2] === 'serve') {
+    await new Promise(resolve => setTimeout(resolve, 20000));
+  }`);
+  env.NODE_OPTIONS = `--import=${require('url').pathToFileURL(delay).href}`;
+}
 const ev = (js, where = OC) => cdp.evaluate(CDP, where, js), until = async (js, why, s, where) => { for (const t = Date.now(); Date.now() - t < s * 1000; await wait(250)) { const v = await ev(js, where).catch(() => null); if (v) return v; } throw new Error('nedočkal jsem se: ' + why); };
 const log = () => { try { return fs.readFileSync(path.join(ud, 'zdarma.log'), 'utf8'); } catch { return ''; } }, inLog = async (re, why, s) => { for (const t = Date.now(); Date.now() - t < s * 1000; await wait(400)) if (re.test(log())) return; throw new Error('v logu není: ' + why); };
 const box = `document.querySelector('[data-component="prompt-input"],form [contenteditable=true]')`, type = (t) => ev(`(()=>{const b=${box};b.focus();document.execCommand('insertText',false,${JSON.stringify(t)})})()`), enter = () => ev(`${box}.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))`);
 const cfg = () => JSON.parse(fs.readFileSync(path.join(env.XDG_CONFIG_HOME, 'opencode', 'opencode.json'), 'utf8')), viaOmni = () => (cfg().plugin || []).some((p) => Array.isArray(p) && p[1]?.providerId === 'omniroute');
 (async () => {
   const t0 = Date.now(), at = () => ((Date.now() - t0) / 1000).toFixed(0), exe = process.env.APP_EXE && process.env.APP_EXE !== 'none' ? process.env.APP_EXE : '', args = ['--password-store=basic', `--remote-debugging-port=${CDP}`];
-  const child = spawn(exe || require('electron'), exe ? args : require('./electron-args').srcArgs(['.', ...args]), { cwd: root, env, stdio: 'ignore' });
+  const child = spawn(exe || require('electron'), exe ? args : require('./electron-args').srcArgs(['.', ...args]), { cwd: root, env, stdio: 'ignore', detached: process.platform !== 'win32' });
   try {
     await until(`!document.getElementById('early').hidden && document.getElementById('earlyGo').textContent==='Začít hned'`, 'tlačítko Začít hned v úvodním okně', 60, 'splash.html');
     if (process.env.EARLY_SHOT) await cdp.shot(CDP, 'splash.html', process.env.EARLY_SHOT);
@@ -32,6 +40,6 @@ const cfg = () => JSON.parse(fs.readFileSync(path.join(env.XDG_CONFIG_HOME, 'ope
     await until(`${box}?.getClientRects().length>0`, 'okno po přechodu', 60); assert.strictEqual(await ev('location.pathname'), chat, 'stejný chat i po přechodu'); await until(`document.body.innerText.includes('Napiš jen slovo ahoj.')`, 'zpráva v chatu zůstala', 40);
     await until(`!!document.querySelector('[data-action="prompt-model"]')`, 'modely po přechodu', 60);
     console.log(`app-early-start OK (nabídka v ${offered} s, okno s polem ${open} s, zpráva odeslaná ${sent} s, OmniRoute převzal v ${moved} s, chat i rozepsaný text zůstaly)`);
-  } catch (e) { console.error(log().split('\n').slice(-12).map((l) => l.slice(11, 220)).join('\n')); throw e; } finally { try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { child.kill('SIGKILL'); } await wait(1500); try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }); } catch { /* uklidí se příště */ } }
+  } catch (e) { console.error(log().split('\n').slice(-12).map((l) => l.slice(11, 220)).join('\n')); throw e; } finally { require('./app-replica').killTree(child); await wait(1500); try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }); } catch { /* uklidí se příště */ } }
   process.exit(0);
 })().catch((e) => { console.error('app-early-start FAILED:', e.message); process.exit(1); });

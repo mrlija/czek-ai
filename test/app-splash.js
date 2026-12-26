@@ -29,7 +29,7 @@ delete env.OPENCODE_CONFIG_DIR;
 // stáhne Node.js + OmniRoute a po instalaci OpenCode přepne na OmniRoute (~5–15 min).
 const PLUG = !!process.env.PLUG;
 if (process.env.WIZ === '1') env.ZDARMA_WIZARD = '1';
-if (PLUG) { env.ZDARMA_IGNORE_SYSTEM_GIT = '1'; env.ZDARMA_IGNORE_SYSTEM_NODE = '1'; }
+if (PLUG) { if (process.platform === 'win32') env.ZDARMA_IGNORE_SYSTEM_GIT = '1'; env.ZDARMA_IGNORE_SYSTEM_NODE = '1'; }
 if (!process.env.KEEP_PATH) env.PATH = String(process.env.PATH).split(path.delimiter).filter((d) => !fs.existsSync(path.join(d, 'opencode.exe')) && !fs.existsSync(path.join(d, 'opencode'))).join(path.delimiter);
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -82,7 +82,8 @@ async function cdp(t, method, params = {}) {
 (async () => {
   // APP_EXE=dist/win-unpacked/czek-ai.exe otestuje sestavenou aplikaci místo zdrojáků
   const exe = process.env.APP_EXE || require('electron');
-  const args = process.env.APP_EXE ? [`--remote-debugging-port=${cdpPort}`] : ['.', `--remote-debugging-port=${cdpPort}`];
+  const args = [...(process.env.APP_EXE ? [] : ['.']), `--remote-debugging-port=${cdpPort}`];
+  if (process.env.APP_EXE && process.platform === 'darwin') args.push('--use-mock-keychain');
   if (OFFLINE_MS) { while (!/:\d{2,}$/.test(env.ZDARMA_NPM_REGISTRY)) await wait(20); offline.start = Date.now(); }
   // Linux: vlastní skupina procesů, ať úklid zabije i OpenCode/OmniRoute (dřív po testu běžely dál a držely porty)
   const child = spawn(exe, process.env.APP_EXE ? args : require('./electron-args').srcArgs(args), { cwd: root, env, windowsHide: true, stdio: 'ignore', detached: process.platform !== 'win32' });
@@ -98,6 +99,17 @@ async function cdp(t, method, params = {}) {
         const st = await cdp(sp, 'Runtime.evaluate', { expression: 'JSON.stringify([...document.querySelectorAll("li")].map(l => [l.dataset.id, l.className, l.querySelector(".detail")?.textContent || "", parseFloat(l.querySelector(".bar > i")?.style.width) || 0]))', returnByValue: true }).catch(() => null);
         const steps = st?.result?.value ? JSON.parse(st.result.value) : null;
         if (steps) seen.steps = steps;
+        if (process.platform === 'darwin' && env.ZDARMA_IGNORE_SYSTEM_GIT === '1') {
+          assert.ok(!oc, 'bez Gitu nesmí běžet okno OpenCode');
+          const git = steps?.find(([id]) => id === 'git');
+          if (git?.[1] === 'error') {
+            assert.match(git[2], /xcode-select --install/);
+            const early = await cdp(sp, 'Runtime.evaluate', { expression: '!!document.querySelector("#early:not([hidden])")', returnByValue: true });
+            assert.strictEqual(early.result.value, false);
+            console.log('app-splash OK (chybí Git, agent zablokován)');
+            return;
+          }
+        }
         const off = steps?.find((s) => s[0] === 'opencode' && /Není připojení|No internet/.test(s[2]));
         if (off && !offline.sawMsg) offline.sawMsg = off[2];
         const dl = steps?.find((s) => s[0] === 'opencode' && s[1] === 'run' && /MB/.test(s[2]));
@@ -122,6 +134,7 @@ async function cdp(t, method, params = {}) {
     assert.ok(seen.splashAt && seen.splashAt < 8000, 'splash shown quickly: ' + seen.splashAt);
     assert.ok(seen.ocAt, 'OpenCode window loaded');
     assert.ok(seen.splashGoneAt, 'splash closed after OpenCode window');
+    if (process.platform === 'darwin') assert.equal(seen.steps?.find(([id]) => id === 'git')?.[1], 'done', 'ověřený systémový Git');
     if (!process.env.OPENCODE_BIN) {
       assert.match(log, /\[install\] OpenCode nainstalován/, 'auto-install in log');
       assert.ok(fs.existsSync(path.join(env.ZDARMA_USER_DATA, 'opencode-bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode')), 'binary in app data');

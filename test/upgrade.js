@@ -79,6 +79,7 @@ function macZip() {
   fs.mkdirSync(path.dirname(exe), { recursive: true });
   fs.writeFileSync(exe, 'OLD-BYTES');
   assert.equal(macBundleFromExec(exe), bundle);
+  assert.equal(macBundleFromExec(path.join(root, 'Contents', 'MacOS', 'czek-ai')), null);
   const decoy = path.join(root, 'Other.app');
   fs.mkdirSync(path.join(decoy, 'Contents', 'MacOS'), { recursive: true });
   fs.writeFileSync(path.join(decoy, 'Contents', 'MacOS', 'x'), 'DECOY');
@@ -107,7 +108,7 @@ function macZip() {
   const stage = path.join(root, 'stage');
   const newExe = path.join(stage, 'Czek.app', 'Contents', 'MacOS', 'czek-ai');
   fs.mkdirSync(path.dirname(newExe), { recursive: true });
-  fs.writeFileSync(newExe, 'NEW-BYTES');
+  fs.writeFileSync(newExe, 'NEW-BYTES', { mode: 0o755 });
   const zip = path.join(root, 'czek.zip');
   assert.equal(spawnSync('zip', ['-qr', zip, 'Czek.app'], { cwd: stage }).status, 0);
   const bin = path.join(root, 'bin');
@@ -131,6 +132,17 @@ app=$(/usr/bin/find "$dest" -maxdepth 2 -type d -name '*.app' | /usr/bin/head -n
   const script = path.join(root, 'up.sh');
   fs.writeFileSync(script, helperScriptMac({ pid: gonePid, zip, bundle, log: path.join(root, 'up.log') }));
   fs.chmodSync(script, 0o755);
+  const failedOpen = path.join(root, 'failed-open');
+  fs.mkdirSync(failedOpen);
+  fs.writeFileSync(path.join(failedOpen, 'open'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const rollback = spawnSync('/bin/sh', [script], { env: { ...process.env, PATH: `${failedOpen}:${bin}:${process.env.PATH}` }, timeout: 20000 });
+  assert.notEqual(rollback.status, 0, 'neúspěšné otevření');
+  assert.equal(fs.readFileSync(exe, 'utf8'), 'OLD-BYTES', 'po chybě otevření zpět původní aplikace');
+  const empty = path.join(root, 'empty.zip');
+  assert.equal(spawnSync('zip', ['-q', empty, 'up.sh'], { cwd: root }).status, 0);
+  const missing = spawnSync('/bin/sh', ['-c', helperScriptMac({ pid: gonePid, zip: empty, bundle, log: path.join(root, 'empty.log') })]);
+  assert.notEqual(missing.status, 0, 'archiv bez .app odmítnut');
+  assert.equal(fs.readFileSync(exe, 'utf8'), 'OLD-BYTES');
   const r = spawnSync('/bin/sh', [script], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, timeout: 20000 });
   assert.equal(r.status, 0, (r.stderr && r.stderr.toString()) || (r.stdout && r.stdout.toString()));
   assert.equal(fs.readFileSync(exe, 'utf8'), 'NEW-BYTES', 'bundle bytes changed');

@@ -27,6 +27,10 @@ Jak agent přesně funguje, od Enteru po konec: `docs/agent/00-prehled.md` a 16 
 
 ## Build a testy
 
+macOS Apple Silicon: `npm run dist:mac`, `node test/macos-platform.js`, `node test/guard-launch-posix.mjs`
+a `node test/app-update-mac.js <stary-bundle> <novy-zip>`. Zdrojový běh musí používat izolované XDG složky,
+`ZDARMA_USER_DATA`, vlastní porty a připnutý OpenCode 1.19.5. Balíčky jsou ad-hoc podepsané a bez notarizace.
+
 ```bash
 npm run dist:desktop      # build portable exe + na plochu jako czek-ai.exe
 npm run dist:setup        # instalátor bez práv správce dist/czek-ai-<verze>-setup.exe (start 2 s místo ~24 s); test: docs/research/2026-11-23-win2-install/setup-test.ps1

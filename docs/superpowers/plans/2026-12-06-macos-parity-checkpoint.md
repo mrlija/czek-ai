@@ -2,7 +2,7 @@
 
 Resume from this file plus `docs/superpowers/plans/2026-12-06-macos-parity.md`. Work is uncommitted on `main`. Do not commit unless asked. Do not edit `docs/SCORECARD.md` before task 11 has numbers from this Mac.
 
-Stopped [macOS parity core](60139cbd-9334-4da4-ac33-4a5f3353178b) mid-run. Do not resume that agent. [Darwin ripgrep install](b6d8dff8-bf67-4fc2-b55a-3b963b4aa591) finished task 8.
+Historical checkpoint. The parity implementation continued in the 26 December plan. Do not resume the stopped agent.
 
 ## Done in the working tree
 
@@ -32,5 +32,8 @@ Passed: `macos-platform`, `look-darwin`, `guard-look`, `guard-launch-posix`, `gu
 - README line 181 still says the Mac was never run and that file-swap update does not exist. Leave that until task 11 numbers make a line false. Line 95 already describes the zip swap and `look`.
 
 ## Next session
+
+The 26 December implementation produced local arm64 DMG/ZIP artifacts, source startup measurements and update
+replacement evidence. Use the newer plan and its evidence matrix for remaining manual or live-provider work.
 
 Re-run `oc-system` only with OpenCode 1.19.5 if you need a green line. Run `app-omni-start` only when `private/keys.json` and `OPENCODE_BIN` exist. Then task 11: temp profile, one right-click Open, one Screen Recording prompt, then write numbers to `docs/SCORECARD.md`.

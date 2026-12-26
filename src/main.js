@@ -79,6 +79,7 @@ let fullLog = null;
 // Okno OpenCode má vlastní relaci: úprava načítání (protocol.handle) se tak týká jen jeho, ne ostatních oken.
 const OC_PARTITION = 'persist:opencode';
 const tiers = require('./tiers');
+const { prefixDevBins } = require('./platform');
 const { Usage } = require('./usage');
 const skills = require('./skills');
 const { OmniRoute, find: findOmni, findNode, setLocal: setOmniLocal, isTestRow } = require('./omniroute');
@@ -99,7 +100,7 @@ const LIVE_FILE = () => path.join(DIAG_DIR(), 'live.jsonl');
 const FULL_FILE = () => path.join(DIAG_DIR(), 'full.jsonl');
 const liveWrite = (r) => (liveW ||= diag.jsonlWriter(LIVE_FILE(), 20 * 1024 * 1024))(r);
 const fullWrite = (r) => (fullW ||= diag.jsonlWriter(FULL_FILE(), 60 * 1024 * 1024))(r);
-const { findOpencode, findGitBash, setLocalDir: setOcLocalDir, setLocalGitDir } = require('./opencodeServer');
+const { findOpencode, findGitBash, findSystemGit, toolIncluded, setLocalDir: setOcLocalDir, setLocalGitDir } = require('./opencodeServer');
 const { installOpencode, installNode, installGit, installOmniroute, prepareClassCache, findClassCache, setClassCache, cpSyncBroken, classTar, NODE: PORTABLE_NODE } = require('./installer');
 
 const VERSION = require('../package.json').version;
@@ -611,6 +612,7 @@ async function startRace() {
     // každé hotové volání celé do úplného záznamu (dotaz, odpověď, časy, závod)
     onCall: (rec) => { chatModels.record(rec); if (callLog) callLog.record(rec); },
     vision: (images, prompt) => visionDescribe(images, prompt),
+    look: process.platform === 'darwin' ? (req) => require('./look-darwin').captureWindow(req) : null,
     brainstorm: settings.brainstorm === false ? null : { api: brainstormApi, web: brainWeb },
     rea: settings.rea === false ? null : reaManager(),
     browser: settings.browser === false ? null : browserControl(),
@@ -635,6 +637,7 @@ async function startRace() {
     panel.env(process.env); // soubor s původem chatů a ID počítače pro czek-guard
     process.env.CZEK_ROUTE_URL = raceUrl + '/czek/free-route/';
     process.env.CZEK_VISION_URL = raceUrl + '/czek/vision'; // nástroj look v czek-guard (proces OpenCode dědí prostředí)
+    if (process.platform === 'darwin') process.env.CZEK_LOOK_URL = raceUrl + '/czek/look';
     if (settings.brainstorm !== false) process.env.CZEK_BRAINSTORM_URL = raceUrl + '/czek/brainstorm'; // nástroj brainstorm
     if (settings.rea !== false) process.env.CZEK_REA_URL = raceUrl + '/czek/rea'; // příkaz rea (src/rea.js)
     if (settings.browser !== false) process.env.CZEK_BROWSER_URL = raceUrl + '/czek/browser'; // nástroje browser/browser_js (src/browserMain.js)
@@ -1548,12 +1551,12 @@ function sysInfo() {
   const pathOf = (k) => { try { return app.getPath(k); } catch { return null; } };
   sysInfoCache = {
     os: `${osName} (${os.release()}, ${os.arch()})`,
-    shell: findGitBash(),
+    shell: process.platform === 'darwin' ? '/bin/bash' : findGitBash(),
     user: os.userInfo().username,
     home: os.homedir(),
     desktop: pathOf('desktop'), documents: pathOf('documents'), downloads: pathOf('downloads'),
     locale: (app.getPreferredSystemLanguages?.() || [])[0] || app.getLocale(),
-    tools: ['node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'git', 'cargo', 'rustc', 'python', 'py', 'go', 'java', 'dotnet', 'gcc'].filter(has),
+    tools: ['node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'git', 'cargo', 'rustc', 'python', 'py', 'go', 'java', 'dotnet', 'gcc'].filter((n) => toolIncluded(n, has)),
   };
   return sysInfoCache;
 }
@@ -2787,19 +2790,19 @@ const devArgs = () => process.argv.slice(1).filter((a) => a !== '--dev-updated')
 const releaseUpdate = require('./releaseUpdate');
 // Přenosná exe a Linux (uživatel 6. 12.: „chci aby appka sama kontrolovala aktualizace, a pripadne aby na uzivatele
 // vyskocila notifikace na update“) se jen podívají a upozorní: lišta + oznámení s odkazem na stránku vydání.
-// CZEK_UPDATE_KIND=setup|portable|linux vynutí druh (testy ze zdrojáků), CZEK_UPDATE_API = jiná adresa API (testy).
+// CZEK_UPDATE_KIND=setup|portable|linux|mac vynutí druh (testy ze zdrojáků), CZEK_UPDATE_API = jiná adresa API (testy).
 const UPDATE_KIND = process.env.CZEK_NO_AUTO_UPDATE ? null : process.env.CZEK_UPDATE_KIND
-  || (!app.isPackaged ? null : process.platform === 'win32' ? (process.env.PORTABLE_EXECUTABLE_FILE ? 'portable' : 'setup') : process.platform === 'linux' ? 'linux' : null);
+  || (!app.isPackaged ? null : process.platform === 'win32' ? (process.env.PORTABLE_EXECUTABLE_FILE ? 'portable' : 'setup') : process.platform === 'linux' ? 'linux' : process.platform === 'darwin' ? 'mac' : null);
 const INSTALLED = UPDATE_KIND === 'setup';
 // Oznámení Windows patří k zástupci ze Start menu (instalátor mu dá AUMID = appId). Bez toho by po tiché instalaci
 // (appku spustí instalátor, ne zástupce) oznámení nemusela jít zobrazit.
 if (process.platform === 'win32' && app.isPackaged && !process.env.PORTABLE_EXECUTABLE_FILE) app.setAppUserModelId('cz.lukasvitek.czekai');
-let relPending = null; // { version, file } – stažený instalátor (setup)
+let relPending = null; // metadata vydání, kind a ověřený soubor (setup nebo mac ZIP)
 let relAvail = null;   // { version, page } – novější vydání ke stažení ručně (portable, linux)
 let releaseCheckInFlight;
 function releaseCheck(manual = false) {
   const kind = UPDATE_KIND || (manual && !process.env.CZEK_NO_AUTO_UPDATE && !app.isPackaged
-    ? (process.platform === 'win32' ? 'setup' : process.platform === 'linux' ? 'linux' : null) : null);
+    ? (process.platform === 'win32' ? 'setup' : process.platform === 'linux' ? 'linux' : process.platform === 'darwin' ? 'mac' : null) : null);
   if (!kind) return Promise.resolve({ status: 'unavailable' });
   if (!releaseCheckInFlight) {
     releaseCheckInFlight = runReleaseCheck(kind).finally(() => { releaseCheckInFlight = null; });
@@ -2816,20 +2819,25 @@ async function runReleaseCheck(kind) {
       if (settings.updateAvail) { delete settings.updateAvail; saveSettings(); }
       return { status: 'current' };
     }
-    if (!INSTALLED) {
+    const macZip = UPDATE_KIND === 'mac' && process.platform === 'darwin' && /\.zip$/i.test(rel.name);
+    if (!INSTALLED && !macZip) {
+      relPending = null;
       if (relAvail?.version !== rel.version) logLine('[update] nové vydání', rel.version, '(běží', VERSION + ') → jen upozornit, stránka', rel.page);
       relAvail = { version: rel.version, page: rel.page, highlights: rel.highlights || [] };
       rememberUpdate(rel);
       return { status: 'available', version: rel.version, page: rel.page };
     }
-    if (relPending?.version === rel.version) return { status: 'ready', version: rel.version };
+    relAvail = null;
+    if (relPending?.name === rel.name && relPending.sha256 === rel.sha256 && releaseUpdate.valid(relPending.file, rel)) return { status: 'ready', version: rel.version };
+    relPending = null;
     logLine('[update] nové vydání', rel.version, '(běží', VERSION + ') → stahuji', rel.name, rel.via === 'web' ? '(GitHub API v limitu → údaje z webu vydání)' : '');
-    const file = await releaseUpdate.download(rel, path.join(app.getPath('temp'), 'czek-ai-update'));
-    relPending = { version: rel.version, file, highlights: rel.highlights || [] };
+    const file = await releaseUpdate.download(rel, path.join(macZip ? DATA() : app.getPath('temp'), 'czek-ai-update'));
+    relPending = { ...rel, kind, file };
     logLine('[update] instalátor připraven', file, rel.sha256 ? 'SHA-256 OK' : '(bez SHA-256 z GitHubu, jen velikost)');
     rememberUpdate(rel);
     return { status: 'ready', version: rel.version };
   } catch (e) {
+    if (kind === 'mac') { relPending = null; relAvail = null; }
     logLine('[update] kontrola/stažení nevyšlo:', e.message);
     return { status: 'error' };
   }
@@ -2852,11 +2860,34 @@ if (UPDATE_KIND) app.whenReady().then(() => {
 });
 ipcMain.handle('app:update', () => {
   if (DEV_DIR) return devPending ? { dev: true, current: devPending.head, version: devPending.up, subject: devPending.subject.slice(0, 80) } : null;
-  if (INSTALLED) return relPending ? { release: true, current: VERSION, version: relPending.version, highlights: relPending.highlights } : null;
+  if (INSTALLED || relPending) return relPending ? { release: true, current: VERSION, version: relPending.version, highlights: relPending.highlights } : null;
   const nb = (!app.isPackaged || process.env.PORTABLE_EXECUTABLE_FILE) ? upgrade.newerBuild(DESKTOP_DIR(), VERSION) : null;
   if (nb) return { current: VERSION, version: nb.version };
   return relAvail ? { release: true, manual: true, current: VERSION, version: relAvail.version, highlights: relAvail.highlights } : null;
 });
+let installingRelease = false;
+async function installPendingRelease() {
+  const rel = relPending;
+  if (!rel || installingRelease) return false;
+  if (!releaseUpdate.valid(rel.file, rel)) { relPending = null; return false; }
+  installingRelease = true;
+  try {
+    if (rel.kind === 'mac') {
+      const bundle = app.isPackaged && devUpdate.macBundleFromExec(process.execPath);
+      if (!bundle || !rel.sha256) throw new Error('Chybí balík aplikace nebo SHA-256');
+      await devUpdate.spawnMacAppUpdate({ pid: process.pid, zip: rel.file, bundle, log: path.join(DATA(), 'zdarma.log') });
+    } else {
+      require('child_process').spawn(rel.file, releaseUpdate.installArgs(), { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    }
+    logLine('[update] tichá instalace', rel.version, rel.file);
+    setTimeout(() => app.quit(), 300);
+    return true;
+  } catch (e) {
+    installingRelease = false;
+    logLine('[update] instalaci nelze spustit:', e.message);
+    return false;
+  }
+}
 ipcMain.handle('app:upgrade', (e) => {
   if (!fromOcOrBridge(e)) return false;
   if (DEV_DIR) {
@@ -2866,13 +2897,11 @@ ipcMain.handle('app:upgrade', (e) => {
     setTimeout(() => app.quit(), 300);
     return true;
   }
-  if (INSTALLED) {
-    if (!relPending || !fs.existsSync(relPending.file)) { relPending = null; return false; }
-    logLine('[update] tichá instalace', relPending.version, relPending.file);
-    // instalátor počká na ukončení appky (electron-builder NSIS) a po instalaci ji sám spustí
-    require('child_process').spawn(relPending.file, releaseUpdate.installArgs(), { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    setTimeout(() => app.quit(), 300);
-    return true;
+  if (INSTALLED || relPending) return installPendingRelease();
+  if (process.platform === 'darwin') {
+    if (!relAvail) return false;
+    shell.openExternal(relAvail.page);
+    return 'opened';
   }
   const nb = upgrade.newerBuild(DESKTOP_DIR(), VERSION);
   if (!nb && relAvail) { shell.openExternal(relAvail.page); logLine('[update] otevřena stránka vydání', relAvail.version); return 'opened'; }
@@ -3218,14 +3247,8 @@ const panel = require('./panelMain').createPanel({
   dataDir: () => DATA(), checkUpdate: () => releaseCheck(true), panelOpen: setPanelOpen, restartHeld: () => heldRestart,
   testKey: (id) => testProvider(id), badKeys: () => ({ at: keyHealth.at, ids: keyHealth.items.filter((i) => !i.ok && keyKind(i) === 'bad').map((i) => i.provider) }),
   pendingUpdate: () => (relPending ? { version: relPending.version, ready: true } : relAvail ? { version: relAvail.version, page: relAvail.page, ready: false } : null),
-  applyUpdate: () => {
-    if (INSTALLED) {
-      if (!relPending || !fs.existsSync(relPending.file)) { relPending = null; return { ok: false }; }
-      logLine('[update] tichá instalace (z nastavení)', relPending.version, relPending.file);
-      require('child_process').spawn(relPending.file, releaseUpdate.installArgs(), { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-      setTimeout(() => app.quit(), 300);
-      return { ok: true, installing: true };
-    }
+  applyUpdate: async () => {
+    if (INSTALLED || relPending) return (await installPendingRelease()) ? { ok: true, installing: true } : { ok: false };
     if (relAvail?.page) { shell.openExternal(relAvail.page); logLine('[update] otevřena stránka vydání (z nastavení)', relAvail.version); return { ok: true, opened: true }; }
     return { ok: false };
   },
@@ -4032,7 +4055,10 @@ function setLocalToolDirs() {
 }
 const nodeMajor = (v) => Number(String(v || '').replace(/^v/, '').split('.')[0]) || 0;
 // Složka exe: u přenosné verze ta, kde leží czek-ai.exe (ne rozbalená kopie v %TEMP%).
-const CLASS_DIR = () => path.join(path.dirname(process.env.PORTABLE_EXECUTABLE_FILE || process.execPath), 'czek-ai-cache');
+const CLASS_DIR = () => {
+  const bundle = app.isPackaged && process.platform === 'darwin' && devUpdate.macBundleFromExec(process.execPath);
+  return path.join(path.dirname(bundle || process.env.PORTABLE_EXECUTABLE_FILE || process.execPath), 'czek-ai-cache');
+};
 // Nainstalovaná verze: instalátor zapsal svou složku (build/installer.nsh, UTF-16LE) → czek-ai-cache vedle setup.exe.
 function setupClassDir() {
   try {
@@ -4121,6 +4147,12 @@ async function retryOffline(step, fn) {
 /** Git Bash chybí → přenosný Git for Windows (nástroj bash v OpenCode jinak běží v PowerShellu). */
 let gitInstallPromise = null;
 async function ensureGit() {
+  if (process.platform === 'darwin') {
+    if (findSystemGit()) { splashSet('git', 'done'); return true; }
+    logLine('[install] Git na macOS nenalezen');
+    splashSet('git', 'error', I18N.t('splash.gitMacMissing'));
+    return false;
+  }
   if (process.platform !== 'win32') return true;
   if (findGitBash()) { splashSet('git', 'done'); return true; }
   if (gitInstallPromise) return gitInstallPromise;
@@ -4328,6 +4360,7 @@ app.whenReady().then(async () => {
     logLine('[dev] verze ze zdrojáků', (await devUpdate.git(DEV_DIR, ['rev-parse', '--short', 'HEAD'])).out, DEV_DIR);
   }
   loadSettings();
+  prefixDevBins(process.env);
   if (settings.colorScheme) nativeTheme.themeSource = settings.colorScheme;
   if (INSTALLED && process.platform === 'win32') {
     try {
@@ -4405,7 +4438,10 @@ app.whenReady().then(async () => {
   if (CLASSIC) { createWindow('chat'); startOmni(); startProxy({ fallbackPort: true }); return; }
   splashSet('setup', 'done');
   // OpenCode a Git Bash (stažení, když chybí) a OmniRoute (~60 s) najednou – jinak by se čekalo postupně
-  const toolsReady = Promise.all([ensureOpencode(), ensureGit()]);
+  // Bez skutečného Gitu na Macu nesmí start ani „Začít hned“ obejít chybu v úvodním okně.
+  const gitReady = ensureGit();
+  if (process.platform === 'darwin' && !(await gitReady)) return;
+  const toolsReady = Promise.all([ensureOpencode(), gitReady]);
   // agent-browser na pozadí (prohlížeč pro agenta: kontrola webu na mobilu/desktopu, klikání, chyby v konzoli)
   toolsReady.then(() => ensureAgentBrowser()).catch(() => {});
   toolsReady.then(() => ensureRemoteSkills()).catch((e) => logLine('[skills] stažení selhalo', e.message));
@@ -4429,7 +4465,8 @@ app.whenReady().then(async () => {
     else splashSet('omni', 'skip', omniState.error || I18N.t('main.omniMissing'));
   }
   if (!proxy.server) startProxy({ fallbackPort: true }); // záložní směrování (než je OmniRoute) a diagnostika
-  await toolsReady;
+  const [ocReady] = await toolsReady;
+  if (process.platform === 'darwin' && !ocReady) return;
   // Nováček bez jediného klíče z průvodce: průvodce klíči se otevře sám (bez klíčů ve škole free modely hned
   // narazí na limit na IP, docs/SCORECARD.md „Bez registrace“). Testy (ZDARMA_HIDDEN) jen se ZDARMA_WIZARD=1.
   let wizardOpened = false;

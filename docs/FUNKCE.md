@@ -1,25 +1,25 @@
 # Funkce czek-ai a jejich ověření
 
-Vytváří `node tools/funkce.mjs` ze seznamu `tools/funkce/seznam.mjs` a výsledků `tools/funkce/vysledky.json`. Verze 0.15.141, 2026-12-26 00:17.
+Vytváří `node tools/funkce.mjs` ze seznamu `tools/funkce/seznam.mjs` a výsledků `tools/funkce/vysledky.json`. Verze 0.15.141, 2026-12-26 01:56.
 
-**199 funkcí:** ok 144, omezeně 9, nelze 46. „Omezeně“ = funguje, ale služba dává jen část (limit, jiná cena), „zčásti“ = chybí část zkoušek, „nelze“ = bez účtu nebo klíče se nedá ověřit.
+**199 funkcí:** ok 139, omezeně 9, zčásti 5, nelze 46. „Omezeně“ = funguje, ale služba dává jen část (limit, jiná cena), „zčásti“ = chybí část zkoušek, „nelze“ = bez účtu nebo klíče se nedá ověřit.
 
 ## A. Instalace, start a aktualizace
 
 | č. | funkce | stav | ověření | naposled |
 |---|---|---|---|---|
 | A1 | Instalátor setup.exe a přenosná verze | ok | 0.15.139 sestavena, obsah bez klíčů, okno i monitor ze sestavené exe, SHA-256 na GitHubu sedí | 2026-12-25 14:52 |
-| A2 | Úvodní okno a stažení OpenCode při prvním startu | ok | 2/2 testů | 2026-12-25 22:08 |
+| A2 | Úvodní okno a stažení OpenCode při prvním startu | zčásti | 2/3 testů; nespuštěno: macos-platform | 2026-12-25 22:08 |
 | A3 | První spuštění: hned kam psát, vlastní složka Dokumenty\czek-ai | ok | 1/1 testů | 2026-12-26 00:10 |
 | A4 | „Začít hned“: psát ještě během instalace a prvního startu OmniRoute | ok | 1/1 testů | 2026-12-26 00:17 |
 | A5 | Instalace Gitu, Node.js a OmniRoute na pozadí | ok | 2/2 testů | 2026-12-25 21:37 |
-| A6 | Nástroj ripgrep pro hledání v projektu | ok | 2/2 testů | 2026-12-25 21:37 |
+| A6 | Nástroj ripgrep pro hledání v projektu | zčásti | 2/3 testů; nespuštěno: ripgrep-darwin | 2026-12-25 21:37 |
 | A7 | Najití a oprava OpenCode, čistý profil | ok | 4/4 testů | 2026-12-25 21:37 |
 | A8 | Server OpenCode: spuštění, vlastnictví, ukončení | ok | 8/8 testů | 2026-12-25 21:37 |
 | A9 | Rychlý start okna bez čekání na modely | ok | 3/3 testů | 2026-12-25 22:05 |
 | A10 | Složka pro třídu (instalace bez internetu) | ok | 1/1 testů; na skutečném PC 0.15.132 → 133 → 134, SHA-256 ověřen, tichá instalace | 2026-12-25 21:37 |
 | A11 | Přechod na novější exe z plochy | ok | 1/1 testů | 2026-12-25 21:37 |
-| A12 | Sama nabídne a stáhne novou verzi z GitHubu | ok | 2/2 testů | 2026-12-25 21:57 |
+| A12 | Sama nabídne a stáhne novou verzi z GitHubu | zčásti | 2/3 testů; nespuštěno: app-update-mac | 2026-12-25 21:57 |
 | A13 | Dev verze, která se aktualizuje z repozitáře | ok | 2/2 testů | 2026-12-25 21:38 |
 | A14 | Úklid starých rozbalených kopií, zámků a profilů prohlížeče | ok | 2/2 testů | 2026-12-25 21:37 |
 | A15 | O aplikaci, ukončení, otevření složky s daty | ok | 2/2 testů | 2026-12-25 21:45 |
@@ -192,8 +192,8 @@ Vytváří `node tools/funkce.mjs` ze seznamu `tools/funkce/seznam.mjs` a výsle
 | I1 | Základní nástroje OpenCode (read, write, edit, bash) přes czek-ai | ok | 6/6 testů | 2026-12-25 21:49 |
 | I2 | glob a grep: rychlé hledání | ok | 3/3 testů | 2026-12-25 21:49 |
 | I3 | read_many: víc souborů najednou | ok | 1/1 testů | 2026-12-25 21:49 |
-| I4 | bash: servery a appky na pozadí | ok | 2/2 testů | 2026-12-25 21:49 |
-| I5 | look: agent vidí okno appky | ok | 1/1 testů | 2026-12-25 21:49 |
+| I4 | bash: servery a appky na pozadí | zčásti | 2/3 testů; nespuštěno: guard-launch-posix | 2026-12-25 21:49 |
+| I5 | look: agent vidí okno appky | zčásti | 1/2 testů; nespuštěno: look-darwin | 2026-12-25 21:49 |
 | I6 | photos: volné fotky | ok | 1/1 testů | 2026-12-25 21:49 |
 | I7 | site_start: základ webu | ok | 2/2 testů | 2026-12-25 21:49 |
 | I8 | game_start: základ hry | ok | 1/1 testů | 2026-12-25 21:50 |

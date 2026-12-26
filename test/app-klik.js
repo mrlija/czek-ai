@@ -28,7 +28,7 @@ const open = async (id, left = 3) => { try { return await openOnce(id); } catch 
 const openOnce = async (id) => { await until('!!window.__czekOpenSettings', 'okno', 60000); await ev(`window.__czekOpenSettings(${JSON.stringify(id)})`); await until(`(()=>{const m=document.querySelector('[data-czek-settings] [data-main]');return !!m&&m.innerText.length>20&&!!m.querySelector('h1')})()`, 'stránka ' + id); await ev('(()=>{if(!window.__errs){window.__errs=[];addEventListener("error",e=>__errs.push(e.message));addEventListener("unhandledrejection",e=>__errs.push("promise: "+(e.reason?.message||e.reason)))}})()'); };
 
 (async () => {
-  const child = spawn(require('electron'), require('./electron-args').srcArgs(['.', '--password-store=basic', `--remote-debugging-port=${CDP}`]), { cwd: root, env, stdio: 'ignore' });
+  const child = spawn(require('electron'), require('./electron-args').srcArgs(['.', '--password-store=basic', `--remote-debugging-port=${CDP}`]), { cwd: root, env, stdio: 'ignore', detached: process.platform !== 'win32' });
   const bad = [], note = (w) => { bad.push(w); console.log('  CHYBA ' + w); }; let n = 0, skipped = 0;
   try {
     await until('!!window.__czekOpenSettings && !!document.querySelector("[data-czek-profile]")', 'okno se skriptem nastavení', 180000);
@@ -76,5 +76,5 @@ const openOnce = async (id) => { await until('!!window.__czekOpenSettings', 'okn
     const would = [...new Set(log().split('\n').filter((l) => /\[test\] místo/.test(l)).map((l) => l.replace(/^\S+ /, '').slice(0, 130)))]; console.log('co by appka otevřela:\n  ' + would.join('\n  '));
     console.log(`zkoušeno ${n}, vynecháno ${skipped}, chyb ${bad.length}`); if (bad.length) { console.log(bad.join('\n')); throw new Error('app-klik: ' + bad.length + ' chyb'); }
     console.log('app-klik OK');
-  } finally { try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { child.kill('SIGKILL'); } }
+  } finally { require('./app-replica').killTree(child); }
 })().then(() => process.exit(0), (e) => { console.error(e); process.exit(1); });

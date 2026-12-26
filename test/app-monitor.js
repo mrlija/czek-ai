@@ -23,7 +23,7 @@ const re = (k) => new RegExp(T(k).split(/\{\w+\}/).map((p) => p.replace(/[.*+?^$
   const cdpPort = await freePort(9345);
   const rep = makeReplica({ ocPort: OC_PORT, cdpPort, sessions: false, uiState: false });
   rep.env.CZEK_FULL_LOG = '1';
-  try { I18N.setLang(JSON.parse(fs.readFileSync(path.join(rep.ud, 'settings.json'), 'utf8')).lang === 'en' ? 'en' : 'cs'); } catch {}
+  // Prázdný profil dostane jazyk až při spuštění. Čteme skutečný stav okna po načtení.
   const work = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'zd-monitor-proj-')));
   const child = launch(rep);
   const u = `http://127.0.0.1:${OC_PORT}`;
@@ -53,12 +53,15 @@ const re = (k) => new RegExp(T(k).split(/\{\w+\}/).map((p) => p.replace(/[.*+?^$
         comps: [...document.querySelectorAll('#components tbody tr')].map((tr) => [...tr.cells].map((c) => c.textContent)),
         models: [...document.querySelectorAll('#models tbody tr')].map((tr) => [...tr.cells].map((c) => c.textContent)),
         calls: document.querySelectorAll('#calls tr.call').length,
+        agentCall: [...document.querySelectorAll('#calls tr.call')].some((tr) => /agent/.test(tr.cells[1].textContent)),
+        lang: document.documentElement.lang,
         alerts: [...document.querySelectorAll('#alerts li')].map((li) => li.textContent),
       }))()`).catch(() => null);
       // OmniRoute zapisuje volání se zpožděním (nejdřív stav 0) → čekat, až má model dokončené pokusy
-      if (st && st.calls > 0 && st.models.some((m) => m.length > 3 && Number(m[2]) > 0)) break;
+      if (st?.agentCall && st.models.some((m) => m.length > 3 && Number(m[2]) > 0)) break;
     }
     assert.ok(st, 'monitor window did not render');
+    I18N.setLang(st.lang.startsWith('en') ? 'en' : 'cs');
     console.log('stav:', st.sum);
     for (const c of st.comps) console.log('  ', c.join(' | ').slice(0, 160));
     console.log('modely:'); for (const m of st.models.slice(0, 5)) console.log('  ', m.slice(0, 10).join(' | ').slice(0, 200));
@@ -66,11 +69,11 @@ const re = (k) => new RegExp(T(k).split(/\{\w+\}/).map((p) => p.replace(/[.*+?^$
     const comp = (id) => st.comps.find((c) => c[0] === T('mon.c.' + id));
     for (const id of ['omniroute', 'opencode', 'race', 'calllog']) assert.strictEqual(comp(id)?.[1], T('mon.st.ok'), id + ' OK');
     assert.ok(st.models.some((m) => Number(m[2]) > 0 && /\d+ %/.test(m[3])), 'a model with finished attempts and success rate (OmniRoute call log)');
-    assert.ok(st.calls >= 1, 'call in the list');
+    assert.ok(st.agentCall, 'agent call in the list');
 
     // klik na nejnovější volání s nástroji (krok agenta) → celý obsah
     const detail = await cdp.evaluate(rep.cdpPort, 'monitor.html', `(async () => {
-      const row = [...document.querySelectorAll('#calls tr.call')].find((tr) => /agent/.test(tr.cells[1].textContent)) || document.querySelector('#calls tr.call');
+      const row = [...document.querySelectorAll('#calls tr.call')].find((tr) => /agent/.test(tr.cells[1].textContent));
       row.click();
       for (let i = 0; i < 40; i++) { await new Promise((r) => setTimeout(r, 250)); const d = document.querySelector('.detail-row .detail'); if (d && d.textContent !== ${JSON.stringify(T('mon.d.loading'))}) return d.innerText; }
       return document.querySelector('.detail-row .detail')?.innerText || '';

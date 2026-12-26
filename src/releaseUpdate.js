@@ -16,22 +16,22 @@ const API = `https://api.github.com/repos/${REPO}/releases/latest`;
 // U mac zip vyhraje nad dmg, když jsou ve vydání oba. Neznámý druh spadne na setup.exe, ať se dmg/zip nespárují omylem.
 const ASSET = { setup: /-setup\.exe$/i, portable: /-portable\.exe$/i, linux: /\.(AppImage|deb|tar\.gz)$/i, mac: /\.(dmg|zip)$/i };
 
-function pickAsset(assets, kind) {
+function pickAsset(assets, kind, arch, version) {
   const re = ASSET[kind] || ASSET.setup;
   const hits = (assets || []).filter((x) => re.test(x.name || '') && x.browser_download_url);
   if (kind === 'mac') {
-    const zip = hits.find((x) => /\.zip$/i.test(x.name || ''));
-    if (zip) return zip;
+    const base = `czek-ai-${version}-mac-${arch}`;
+    return hits.find((x) => x.name === base + '.zip') || hits.find((x) => x.name === base + '.dmg') || null;
   }
   return hits[0] || null;
 }
 
 /** Z odpovědi GitHub API (releases/latest) novější vydání než `current` se souborem pro `kind`, jinak null. */
-function pickRelease(rel, current, kind = 'setup') {
+function pickRelease(rel, current, kind = 'setup', arch = process.arch) {
   if (!rel || rel.draft || rel.prerelease) return null;
   const m = /^v?(\d+\.\d+\.\d+)/.exec(String(rel.tag_name || ''));
   if (!m || cmp(m[1], current) <= 0) return null;
-  const a = pickAsset(rel.assets, kind);
+  const a = pickAsset(rel.assets, kind, arch, m[1]);
   if (!a || !a.browser_download_url) return null;
   const sha = /^sha256:([0-9a-f]{64})$/i.exec(a.digest || '');
   const page = /^https:\/\/github\.com\//.test(rel.html_url || '') ? rel.html_url : `https://github.com/${REPO}/releases/latest`;
@@ -49,16 +49,16 @@ function highlights(body) {
     .map((x) => (x.length > 90 ? x.slice(0, 89) + '…' : x));
 }
 
-async function check(current, { fetchFn = fetch, kind = 'setup', api = process.env.CZEK_UPDATE_API || API, web = process.env.CZEK_UPDATE_WEB || WEB } = {}) {
+async function check(current, { fetchFn = fetch, kind = 'setup', arch = process.arch, api = process.env.CZEK_UPDATE_API || API, web = process.env.CZEK_UPDATE_WEB || WEB } = {}) {
   let apiErr;
   try {
     const r = await fetchFn(api, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'czek-ai' }, signal: AbortSignal.timeout(15000) });
-    if (r.ok) return requireMacSha(pickRelease(await r.json(), current, kind), kind);
+    if (r.ok) return requireMacSha(pickRelease(await r.json(), current, kind, arch), kind);
     apiErr = new Error(`GitHub API ${r.status}`);
   } catch (e) { apiErr = e; }
   // API bez přihlášení má limit 60 dotazů/h na IP – třída za jednou NAT ho vyčerpá (403). Záloha: webové stránky
   // vydání, které tenhle limit nemají (tag z přesměrování, soubory + SHA-256 ze seznamu souborů, velikost z HEAD).
-  try { return await checkWeb(current, { fetchFn, kind, web }); } catch (e) { throw new Error(`${apiErr.message}; web: ${e.message}`); }
+  try { return await checkWeb(current, { fetchFn, kind, arch, web }); } catch (e) { throw new Error(`${apiErr.message}; web: ${e.message}`); }
 }
 
 // ---- záloha přes web GitHubu ----
@@ -90,7 +90,7 @@ function assetsFromHtml(html, tag, web = WEB) {
   return out;
 }
 
-async function checkWeb(current, { fetchFn = fetch, kind = 'setup', web = WEB } = {}) {
+async function checkWeb(current, { fetchFn = fetch, kind = 'setup', arch = process.arch, web = WEB } = {}) {
   const get = (url, method = 'GET') => fetchFn(url, { method, headers: { 'user-agent': 'czek-ai' }, redirect: 'follow', signal: AbortSignal.timeout(20000) });
   const page = await get(`${web}/${REPO}/releases/latest`);
   if (!page.ok) throw new Error(`stránka vydání ${page.status}`);
@@ -104,7 +104,7 @@ async function checkWeb(current, { fetchFn = fetch, kind = 'setup', web = WEB } 
   // SHA-256 i z poznámek („<sha>  <soubor>“), kdyby seznam souborů digest neukázal
   const notes = notesFromHtml(html);
   for (const a of assets) if (!a.digest) { const m = new RegExp(`([0-9a-f]{64})\\s+${a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').exec(notes); if (m) a.digest = 'sha256:' + m[1].toLowerCase(); }
-  const rel = pickRelease({ tag_name: t, html_url: `https://github.com/${REPO}/releases/tag/${t}`, body: notes, assets }, current, kind);
+  const rel = pickRelease({ tag_name: t, html_url: `https://github.com/${REPO}/releases/tag/${t}`, body: notes, assets }, current, kind, arch);
   const macZip = !!(rel && kind === 'mac' && /\.zip$/i.test(rel.name || ''));
   if (!rel || (kind !== 'setup' && !macZip)) return rel;
   if (!rel.sha256) throw new Error('bez SHA-256 – instalátor se nestáhne');
@@ -150,4 +150,4 @@ async function download(rel, dir, { fetchFn = fetch } = {}) {
 /** Argumenty tiché instalace electron-builder NSIS: bez oken, po instalaci appku spustí. */
 const installArgs = () => ['/S', '--force-run'];
 
-module.exports = { REPO, API, WEB, ASSET, pickRelease, highlights, check, checkWeb, notesFromHtml, assetsFromHtml, download, installArgs, sha256File };
+module.exports = { REPO, API, WEB, ASSET, pickRelease, highlights, check, checkWeb, notesFromHtml, assetsFromHtml, download, valid, installArgs, sha256File };

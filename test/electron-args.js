@@ -12,6 +12,8 @@
 // vrátí NO WEBGL CONTEXT, s flagem WebGL OK). Plátno (FigCraft, eframe/wasm) WebGL potřebuje → bez flagu se
 // nespustí (test/app-design.js: „the canvas did not start in time“). Na Windows se nepřidává (return výše).
 function srcArgs(args) {
+  // Skryté testy nesmějí vyvolat systémový dialog ani používat osobní Klíčenku.
+  if (process.platform === 'darwin') return ['--use-mock-keychain', ...args];
   if (process.platform !== 'linux') return args;
   const headless = process.env.DISPLAY ? [] : ['--ozone-platform=headless', '--enable-unsafe-swiftshader'];
   return ['--no-sandbox', ...headless, ...args];

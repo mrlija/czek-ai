@@ -16,21 +16,25 @@ const base = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-class-'));
   try {
     // 1) hledání: bez manifestu ne, s manifestem ano, pořadí kandidátů platí
     const empty = path.join(base, 'empty'); fs.mkdirSync(empty);
-    const good = path.join(base, 'good'); fs.mkdirSync(path.join(good, 'files'), { recursive: true });
+    const good = path.join(base, 'czek-ai-cache'); fs.mkdirSync(path.join(good, 'files'), { recursive: true });
     fs.writeFileSync(path.join(good, 'manifest.json'), JSON.stringify({ czekai: 1 }));
     assert.strictEqual(inst.findClassCache([null, empty, path.join(base, 'nic')]), null, 'no manifest → no class folder');
     assert.strictEqual(inst.findClassCache([undefined, empty, good]), good, 'folder with manifest found');
 
     // 2) poškozený OpenCode ve složce: nepoužije se, appka zkusí registr (mrtvý) a selže s chybou, ne s rozbitou binárkou
-    const pkg = process.arch === 'x64' ? 'opencode-windows-x64' : null;
-    if (process.platform === 'win32' && pkg) {
+    if (process.platform === 'darwin') {
+      const exe = path.join(base, 'czek-ai.app', 'Contents', 'MacOS', 'czek-ai');
+      const bundle = require('../src/devUpdate').macBundleFromExec(exe);
+      assert.equal(inst.findClassCache([path.join(path.dirname(bundle), 'czek-ai-cache')]), good);
+    }
+    if (Object.hasOwn(inst.OC_INTEGRITY, `opencode-${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}@${inst.OC_VERSION}`)) {
       for (const p of Object.keys(inst.OC_INTEGRITY)) fs.writeFileSync(path.join(good, 'files', `${p.replace('@', '-')}.tgz`), 'poškozeno');
       inst.setClassCache(good);
       const out = path.join(base, 'oc-bad');
       const phases = [];
       await assert.rejects(inst.installOpencode({ dir: out, onProgress: (p) => phases.push(p.phase) }), /Automatická instalace OpenCode selhala/);
       assert.ok(!phases.includes('cache'), 'corrupt file in class folder not used');
-      assert.ok(!fs.existsSync(path.join(out, 'opencode.exe')), 'nothing installed from a corrupt file');
+      assert.ok(!fs.existsSync(path.join(out, process.platform === 'win32' ? 'opencode.exe' : 'opencode')), 'nothing installed from a corrupt file');
 
       // 3) skutečná složka (CLASS=…): OpenCode ze složky bez internetu
       if (process.env.CLASS) {

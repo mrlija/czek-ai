@@ -12,7 +12,7 @@ const ev = (js) => cdp.evaluate(CDP, OC, js), until = async (js, why, s = 60) =>
 const dirOf = (p) => Buffer.from(p.split('/')[1] || '', 'base64url').toString('utf8'), BOX = `(()=>{const p=document.querySelector('[data-component="prompt-input"],form [contenteditable=true]');return !!p&&p.getClientRects().length>0})()`;
 (async () => {
   const t0 = Date.now(), args = ['--password-store=basic', `--remote-debugging-port=${CDP}`], exe = process.env.APP_EXE && process.env.APP_EXE !== 'none' ? process.env.APP_EXE : '';
-  const child = spawn(exe || require('electron'), exe ? args : require('./electron-args').srcArgs(['.', ...args]), { cwd: root, env, stdio: 'ignore' });
+  const child = spawn(exe || require('electron'), exe ? args : require('./electron-args').srcArgs(['.', ...args]), { cwd: root, env, stdio: 'ignore', detached: process.platform !== 'win32' });
   try {
     await until(BOX, 'pole pro zprávu bez jediného kliknutí', 90); const s = ((Date.now() - t0) / 1000).toFixed(1), at = await ev('location.pathname');
     assert.strictEqual(fs.realpathSync.native(dirOf(at)), path.join(docs, 'czek-ai'), 'nový chat ve vlastní složce, ne v celých Dokumentech'); assert.match(at, /\/session$/);
@@ -28,6 +28,6 @@ const dirOf = (p) => Buffer.from(p.split('/')[1] || '', 'base64url').toString('u
     await wait(1500); await until('location.pathname !== "/" || /Nedávné projekty/.test(document.body.innerText)', 'okno s projektem', 40); const after = dirOf(await ev('location.pathname'));
     assert.notStrictEqual(after && fs.existsSync(after) ? fs.realpathSync.native(after) : after, path.join(docs, 'czek-ai'), 'uživatele s projektem appka nepřesměruje do výchozí složky');
     console.log(`app-first-chat OK (kam psát za ${s} s od spuštění; zpráva odeslaná ${early ? 'před načtením modelů' : 'po načtení modelů'} odešla sama v ${sentAfter} s; s vlastním projektem → ${after ? path.basename(after) : 'seznam projektů'})`);
-  } finally { try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { child.kill('SIGKILL'); } await wait(1500); try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }); } catch { /* zamčené */ } }
+  } finally { require('./app-replica').killTree(child); await wait(1500); try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }); } catch { /* zamčené */ } }
   process.exit(0);
 })().catch((e) => { console.error('app-first-chat FAILED:', e.message); process.exit(1); });

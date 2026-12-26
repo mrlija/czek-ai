@@ -18,7 +18,7 @@ if (process.platform === 'win32' || process.env.ZDARMA_GUARD_WIN === '1') {
   ]) assert.ok(isLongRunning(c), 'má být na pozadí: ' + c);
   for (const c of [
     'ls -la',
-    'cat ./notes.txt',
+    'cat ./notes.txt', '/usr/bin/true', '/bin/echo OK', 'open /tmp/readme.txt', 'C:/Program Files/Git/bin/bash.exe -c echo',
     './app --version',
     'npm run build',
     'cargo check',
@@ -40,7 +40,7 @@ if (process.platform === 'win32' || process.env.ZDARMA_GUARD_WIN === '1') {
   assert.equal(appName(cargoRe.exec('Running `target\\\\debug\\\\x.exe`')[1]), 'x');
 
   const opened = backgroundize('open -a /Applications/Example.app', { session: 'openpid', cwd: '/tmp' });
-  assert.ok(opened && /pgrep -x/.test(opened.command), 'open čeká na pid appky');
+  assert.ok(opened && /czek_before/.test(opened.command), 'open čeká na pid appky');
   assert.ok(!/echo "\$czek_pid" >/.test(opened.command), 'pid soubor není pid procesu open');
   assert.ok(/rm -f/.test(opened.command), 'bez pid se soubor nezapíše');
 
@@ -48,7 +48,7 @@ if (process.platform === 'win32' || process.env.ZDARMA_GUARD_WIN === '1') {
   assert.ok(r && r.log.endsWith('.log'));
   assert.ok(r.command.includes('pgrep -P'), 'ukončení potomků přes pgrep');
   assert.ok(!r.command.includes('winpid') && !r.command.includes('taskkill'), 'žádné Windows MSYS helpery');
-  assert.ok(/echo "\$czek_pid" >/.test(r.command), 'pid soubor obsahuje jen PID');
+  assert.ok(r.command.includes('czek_save "$czek_pid"') && r.command.includes('lstart='), 'PID s časem startu');
   assert.ok(/czek_i -lt 6/.test(r.command), 'appka: čeká 6 s');
   assert.strictEqual(backgroundize(r.command, { session: 'posix' }), null, 'už přepsaný příkaz se nepřepíše znovu');
 
@@ -74,6 +74,41 @@ if (process.platform === 'win32' || process.env.ZDARMA_GUARD_WIN === '1') {
   const n = fs.statSync(ticks).size;
   await new Promise((r) => setTimeout(r, 400));
   assert.equal(fs.statSync(ticks).size, n, 'po killeru už nepíše');
+  // Simulované open a ps. Jedna původní instance i cizí balík se stejným názvem musí zůstat stranou.
+  const bundle = path.join(dir, 'My Example.app');
+  const marker = path.join(dir, 'opened');
+  const fake = (name, script) => fs.writeFileSync(path.join(dir, name), '#!/bin/sh\n' + script, { mode: 0o755 });
+  fake('open', 'if [ "$MODE" = fail ]; then exit 7; fi\ntouch "$MARKER"\n');
+  fake('ps', `if [ "$1" = -p ]; then echo stamp; exit; fi
+    echo "100 ${bundle}/Contents/MacOS/Example"
+    echo "101 /other/My Example.app/Contents/MacOS/Example"
+    if [ -f "$MARKER" ] && [ "$MODE" != none ]; then
+      echo "102 ${bundle}/Contents/MacOS/Example"
+      if [ "$MODE" = many ]; then echo "103 ${bundle}/Contents/MacOS/Example"; fi
+    fi`);
+  for (const mode of ['fail', 'none', 'many', 'one']) {
+    fs.rmSync(marker, { force: true });
+    const opts = { session: sess + mode, cwd: dir, waitS: 1 };
+    const cmd = backgroundize('open -a "My Example.app"', opts);
+    const res = spawnSync('/bin/sh', ['-c', cmd.command], { cwd: dir, encoding: 'utf8', timeout: 5000,
+      env: { ...process.env, PATH: dir + ':' + process.env.PATH, MARKER: marker, MODE: mode } });
+    assert.equal(res.status, 0, res.stderr);
+    const pidFile = cmd.log.replace(/-\d{4}-.*\.log$/, '.pid');
+    if (mode === 'one') assert.equal(fs.readFileSync(pidFile, 'utf8').trim(), '102:stamp');
+    else {
+      assert.ok(!fs.existsSync(pidFile));
+      assert.match(res.stdout, mode === 'fail' ? /kódem 7/ : /jednoznačně/);
+    }
+  }
+  // Recyklované PID nesmí spustit ani pokus o ukončení. Místo kill použijeme měřicí funkci.
+  const stale = bg.log.replace(/-\d{4}-.*\.log$/, '.pid');
+  fs.writeFileSync(stale, '44444:old');
+  const staleCmd = releaseLocks('cargo build', { session: sess, cwd: dir }).replace(/\ncargo build$/, '');
+  const old = spawnSync('/bin/sh', ['-c', 'kill() { echo WRONG; }\n' + staleCmd], {
+    encoding: 'utf8', env: { ...process.env, PATH: dir + ':' + process.env.PATH },
+  });
+  assert.equal(old.status, 0);
+  assert.doesNotMatch(old.stdout, /WRONG/);
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('guard-launch-posix OK');
 }

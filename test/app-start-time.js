@@ -19,7 +19,7 @@ const base = fs.mkdtempSync(path.join(os.tmpdir(), 'zd-starttime-'));
 const x = (k) => { const d = path.join(base, k); fs.mkdirSync(d, { recursive: true }); return d; };
 const ud = x('userdata');
 let keys = {};
-try { keys = require('../private/keys.json').providers || {}; } catch {}
+try { keys = require(process.env.CZEK_TEST_KEYS ? path.resolve(process.env.CZEK_TEST_KEYS) : '../private/keys.json').providers || {}; } catch {}
 const providers = Object.fromEntries(Object.entries(keys).map(([id, k]) => [id, { enabled: true, key: k }]));
 fs.writeFileSync(path.join(ud, 'settings.json'), JSON.stringify({ router: 'omniroute', lang: 'cs', providers, wizardDone: true }));
 const env = { ...process.env, ZDARMA_USER_DATA: ud, XDG_CONFIG_HOME: x('config'), XDG_DATA_HOME: x('data'), XDG_STATE_HOME: x('state'), XDG_CACHE_HOME: x('cache'),
@@ -37,7 +37,9 @@ async function offered() {
 
 async function once(label) {
   const t0 = Date.now();
-  const child = spawn(require('electron'), require('./electron-args').srcArgs(['.', '--password-store=basic', `--remote-debugging-port=${CDP}`]), { cwd: root, env, stdio: 'ignore', detached: process.platform !== 'win32' });
+  const exe = process.env.APP_EXE && process.env.APP_EXE !== 'none' ? process.env.APP_EXE : '';
+  const args = ['--password-store=basic', `--remote-debugging-port=${CDP}`];
+  const child = spawn(exe || require('electron'), require('./electron-args').srcArgs(exe ? args : ['.', ...args]), { cwd: root, env, stdio: 'ignore', detached: process.platform !== 'win32' });
   const r = { label };
   try {
     for (let i = 0; i < 600 && r.windowS == null; i++) { if (await cdp.page(CDP, `127.0.0.1:${OC_PORT}`).catch(() => null)) r.windowS = (Date.now() - t0) / 1000; else await wait(500); }

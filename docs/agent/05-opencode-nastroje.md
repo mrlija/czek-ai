@@ -322,7 +322,7 @@ Id je `bash` (`oc:packages/opencode/src/tool/shell/id.ts:16` «export const Tool
 
 Šablona `tool/shell/shell.txt` se skládá z úvodní věty (`${intro}`), řádku `Be aware: OS: ${os}, Shell: ${shell}`, odstavce o `workdir`, věty o dočasném adresáři `<tmp>/opencode`, věty `IMPORTANT: This tool is for terminal operations…`, sekce příkazů podle shellu z `tool/shell/prompt.ts` a oddílu `# Git and GitHub`. Má přes 700 znaků. První věta pro bash: `Executes a given bash command in a persistent shell session with optional timeout, ensuring proper handling and security measures.` (`oc:packages/opencode/src/tool/shell/prompt.ts:259` «Executes a given bash command in a persistent»). Poslední řádek šablony: `- Use \`gh\` for GitHub tasks, including PRs, issues, checks, and releases; return the PR URL when done.` (`oc:packages/opencode/src/tool/shell/shell.txt:21` «for GitHub tasks, including PRs»). Do sekce se dosazuje výchozí timeout (`oc:packages/opencode/src/tool/shell/prompt.ts:97` «commands will time out after ${defaultTimeoutMs}ms»), limity výstupu a rada k řetězení příkazů (`;` s `if ($?)` pro Windows PowerShell 5.1, `&&` jinak). Úvod pro `cmd`, `pwsh` a `powershell` je `Executes a given <jméno> command with optional timeout, …`. Skutečné spouštění není trvalá relace: každé volání startuje nový proces.
 
-Výběr shellu (`Shell.acceptable`, `oc:packages/core/src/shell.ts:214` «export function acceptable(configShell?: string)»): nastavený `shell` z konfigurace, jinak proměnná `SHELL`; `fish` a `nu` se odmítnou; když nic nevyjde, na Windows první z `pwsh`, `powershell`, Git Bash, `COMSPEC` (`oc:packages/core/src/shell.ts:101` «which("pwsh"), which("powershell"), gitbash()»), na macOS `/bin/zsh`, jinde `bash` nebo `/bin/sh`. Jméno shellu je jméno souboru bez přípony malými písmeny. Výsledek výchozí volby se pamatuje v procesu. czek-ai na Windows bez `SHELL` nastaví serveru OpenCode `SHELL` na Git Bash, pokud ho najde (`src/opencodeServer.js:49` «if (IS_WIN && !env.SHELL) { const b = findGitBash»).
+Výběr shellu (`Shell.acceptable`, `oc:packages/core/src/shell.ts:214` «export function acceptable(configShell?: string)»): nastavený `shell` z konfigurace, jinak proměnná `SHELL`; `fish` a `nu` se odmítnou; když nic nevyjde, na Windows první z `pwsh`, `powershell`, Git Bash, `COMSPEC` (`oc:packages/core/src/shell.ts:101` «which("pwsh"), which("powershell"), gitbash()»), na macOS `/bin/zsh`, jinde `bash` nebo `/bin/sh`. Jméno shellu je jméno souboru bez přípony malými písmeny. Výsledek výchozí volby se pamatuje v procesu. czek-ai na Windows bez `SHELL` nastaví serveru OpenCode `SHELL` na Git Bash, pokud ho najde (`src/opencodeServer.js:98` «if (IS_WIN && !env.SHELL) { const b = findGitBash»).
 
 ### 11.3 Postup spuštění
 
@@ -465,7 +465,7 @@ Nabízí-li některý server zdroje, přibudou nástroje `list_mcp_resources`, `
 
 Úpravy nástrojů `write`, `edit` a `apply_patch` snímky nevolají; snímek zachytí změny až zpracovatel relace.
 
-czek-ai snímky vypíná, když je domovská složka (nebo něco nad ní) git repozitář, když projekt obsahuje vnořené repozitáře (do hloubky 2), nebo když má víc než 8000 neuložených souborů (`src/guard/big-dir.cjs:13` «const MAX_FILES = 8000;»). Dělá to zápisem `snapshot: false` do konfigurace (`src/opencode.js:1008` «applySnapshot(cfg, o.snapshotOff») a hookem `config` v czek-guard pro každou otevřenou složku (`src/guard/index.mjs:514` «config: async (cfg) => { allowOwnDirs(cfg); try { if (noSnapshot»).
+czek-ai snímky vypíná, když je domovská složka (nebo něco nad ní) git repozitář, když projekt obsahuje vnořené repozitáře (do hloubky 2), nebo když má víc než 8000 neuložených souborů (`src/guard/big-dir.cjs:13` «const MAX_FILES = 8000;»). Dělá to zápisem `snapshot: false` do konfigurace (`src/opencode.js:1028` «applySnapshot(cfg, o.snapshotOff») a hookem `config` v czek-guard pro každou otevřenou složku (`src/guard/index.mjs:514` «config: async (cfg) => { allowOwnDirs(cfg); try { if (noSnapshot»).
 
 ## 21. Formátování po úpravě (`format/`)
 
@@ -523,21 +523,21 @@ Zapíná se `applyFullAuto(cfg, !!o.fullAuto, o.todo === true)` (`src/opencode.j
 
 ### 23.2 Seznam úkolů a nástroje vypnuté v konfiguraci
 
-- `todowrite`: `applyTodo` nastaví `tools.todowrite = false`, pokud není `o.todo === true` (`src/opencode.js:661` «function applyTodo(cfg, on)», `src/opencode.js:663` «else t.todowrite = false;»). Klíč `tools` se převede na oprávnění `deny` (kapitola 2.3), takže se nástroj do požadavku na model neposílá.
-- `omniroute_sync_models: false` (`src/opencode.js:969` «omniroute_sync_models: false»). Nástroj z pluginu OmniRoute se tím vypne.
+- `todowrite`: `applyTodo` nastaví `tools.todowrite = false`, pokud není `o.todo === true` (`src/opencode.js:681` «function applyTodo(cfg, on)», `src/opencode.js:683` «else t.todowrite = false;»). Klíč `tools` se převede na oprávnění `deny` (kapitola 2.3), takže se nástroj do požadavku na model neposílá.
+- `omniroute_sync_models: false` (`src/opencode.js:989` «omniroute_sync_models: false»). Nástroj z pluginu OmniRoute se tím vypne.
 
 ### 23.3 Kontroloví subagenti
 
-`reviewerAgents` (`src/opencode.js:673` «function reviewerAgents(strong, alt)») vytvoří `reviewer` a `reviewer-alt` s režimem `subagent`, `steps: 12` a oprávněními `edit: deny`, `write: deny`, `bash: allow` (`src/opencode.js:676` «const permission = { edit: 'deny', write: 'deny'»). Prompt začíná `You are a strict, independent code reviewer.` a výsledek má být `PASS`, nebo `FAIL` s číslovaným seznamem. Zapíná se, pokud `o.reviewer !== false` (`src/opencode.js:968` «applyReviewers(cfg, o.reviewer !== false»); modely: výchozí a `opencode-omniroute/zdarma-high`.
+`reviewerAgents` (`src/opencode.js:693` «function reviewerAgents(strong, alt)») vytvoří `reviewer` a `reviewer-alt` s režimem `subagent`, `steps: 12` a oprávněními `edit: deny`, `write: deny`, `bash: allow` (`src/opencode.js:696` «const permission = { edit: 'deny', write: 'deny'»). Prompt začíná `You are a strict, independent code reviewer.` a výsledek má být `PASS`, nebo `FAIL` s číslovaným seznamem. Zapíná se, pokud `o.reviewer !== false` (`src/opencode.js:988` «applyReviewers(cfg, o.reviewer !== false»); modely: výchozí a `opencode-omniroute/zdarma-high`.
 
 ### 23.4 Hooky czek-guard
 
-Plugin `CzekGuard` (`src/guard/index.mjs:88` «export const CzekGuard = async (ctx, options) => {») se do OpenCode zapisuje jako plugin ze složky `plugins/czek-guard` (`src/opencode.js:567` «const GUARD_DIR = () => path.join(CONFIG_DIR()»). Obsluhuje `tool.definition`, `tool.execute.before` a `tool.execute.after`. Podrobný popis je v `08-guard-nastroje.md`; zde jen to, co mění nástroje:
+Plugin `CzekGuard` (`src/guard/index.mjs:88` «export const CzekGuard = async (ctx, options) => {») se do OpenCode zapisuje jako plugin ze složky `plugins/czek-guard` (`src/opencode.js:587` «const GUARD_DIR = () => path.join(CONFIG_DIR()»). Obsluhuje `tool.definition`, `tool.execute.before` a `tool.execute.after`. Podrobný popis je v `08-guard-nastroje.md`; zde jen to, co mění nástroje:
 
 - `before`: opraví argumenty podle aliasů a typů (`fixArgs`, `src/guard/args.mjs:21` «export function fixArgs(tool, args)»); zablokuje `bash` s prohledáním celého disku (`wholeDisk`) a příkazy, které by ukončily všechny procesy daného typu (`wideKill`); u `bash` s příkazem odpovídajícím `BUILD` nastaví timeout `BUILD_TIMEOUT` = 600 000 ms (`src/guard/index.mjs:102` «const BUILD_TIMEOUT = 600000;»); blokuje zástupný komentář místo kódu (`lazy.mjs`, dvakrát, potřetí se pustí); u `edit` opraví `oldString` podle souboru (`fixEdit`, `src/guard/edit-fix.mjs:10` «const LIMIT = 0.1;»); u `write` na cizí soubor, který model neviděl, vytvoří zálohu (`blind-write`).
 - `after`: zkrátí výstup (`g.shrink`), u `bash` tvarování výpisu (`shapeShell`, `src/guard/shape.mjs:13` «const LIMIT = 12000, VIEW_LIMIT = 24000, LINE = 1500;»), u `edit`/`multiedit` přidá `editResult` (čísla řádků po úpravě, nejvýš 1100 znaků; `src/guard/shape.mjs:54`), po úpravě spustí kontrolu kompilátoru (`autoCheck`) a u HTML audit stránky, připomíná `read_many` a jednotné úpravy (každá třetí série čtení; každá druhá úprava série, `src/guard/index.mjs:988` «if (streak && streak % 3 === 0)»).
 
-Kromě popsaných úprav přesouvá `applyCodeMode` (`src/opencode.js:765` «function applyCodeMode(cfg, on)») MCP servery z konfigurace OpenCode do czek-guard, který je nabízí jako dva nástroje `mcp_search` a `mcp_execute` (`src/guard/codemode.mjs:187` «mcp_search: plug.tool({»).
+Kromě popsaných úprav přesouvá `applyCodeMode` (`src/opencode.js:785` «function applyCodeMode(cfg, on)») MCP servery z konfigurace OpenCode do czek-guard, který je nabízí jako dva nástroje `mcp_search` a `mcp_execute` (`src/guard/codemode.mjs:187` «mcp_search: plug.tool({»).
 
 ### 23.5 Další nástroje z pluginů czek-guard
 
@@ -548,7 +548,7 @@ Přidávají se do `tools` v `src/guard/index.mjs:489` (`...(Object.keys(tools).
 | `glob`, `grep` (náhrady, `searchTools`) | `opts.search !== false` | `src/guard/index.mjs:422` «const tools = opts.search === false» |
 | `read_many` | `opts.readMany !== false` a `CZEK_READ_MANY !== '0'` | `src/guard/index.mjs:428` «const many = opts.readMany !== false» |
 | `css_inspect`, `css_find`, `css_conditions` | `opts.css !== false` | `src/guard/index.mjs:430` «if (opts.css !== false && ctx.directory)» |
-| `look` | jen Windows, `opts.look !== false` | `src/guard/index.mjs:451` «if (opts.look !== false && process.platform === 'win32')» |
+| `look` | Windows a macOS, `opts.look !== false` | registrace v `src/guard/index.mjs` |
 | `design` | `CZEK_DESIGN_URL` nebo `opts.designUrl` | `src/guard/index.mjs:456` «process.env.CZEK_DESIGN_URL || opts.designUrl» |
 | `photos`, `game_start`, `site_start` | `opts.photos !== false` | `src/guard/index.mjs:461` «if (opts.photos !== false) {» |
 | `browser`, `browser_js` | `CZEK_BROWSER_URL` nebo `opts.browserUrl` | `src/guard/index.mjs:480` «process.env.CZEK_BROWSER_URL || opts.browserUrl» |
@@ -637,7 +637,7 @@ Proxy `src/proxy.js` a závod `src/race.js` dávají modelům bez nativního vol
 | `formatter` v konfiguraci | vypnuto | `true` nebo objekt zapne formátory | `oc:packages/opencode/src/format/index.ts:120` «if (!cfg.formatter) {» |
 | `lsp` v konfiguraci | vypnuto | `true` nebo objekt zapne LSP servery a diagnostiku | `oc:packages/opencode/src/lsp/lsp.ts:151` «if (!cfg.lsp) {» |
 | `OPENCODE_CLIENT` | `cli` | klient; mimo `app`, `cli`, `desktop` vypne `question` | `oc:packages/opencode/src/effect/runtime-flags.ts:56` «Config.string("OPENCODE_CLIENT")» |
-| `SHELL` | czek-ai na Windows doplní Git Bash | shell nástroje `bash` | `src/opencodeServer.js:49` «if (IS_WIN && !env.SHELL)» |
+| `SHELL` | czek-ai na Windows doplní Git Bash | shell nástroje `bash` | `src/opencodeServer.js:98` «if (IS_WIN && !env.SHELL)» |
 | `shell` v konfiguraci | nenastaveno | přednost před `SHELL` | `oc:packages/core/src/shell.ts:215` «if (configShell) return select(configShell» |
 | `experimental.continue_loop_on_deny` | vypnuto | po odmítnutí pokračovat ve smyčce | `oc:packages/opencode/src/session/processor.ts:647` «continue_loop_on_deny !== true» |
 | `snapshot: false` v konfiguraci | zapnuto | vypne snímky | `oc:packages/opencode/src/snapshot/index.ts:169` «.snapshot !== false» |

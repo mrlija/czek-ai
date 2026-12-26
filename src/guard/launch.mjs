@@ -30,6 +30,8 @@ const LONG = [
 const NOT_APP_EXE = /^(?:bash|sh|cmd|powershell|pwsh|node|git|cargo|rustc|rustup|npm|npx|python3?|py|pip|where|taskkill|tasklist|choco|winget|code|rg|curl|tar|7z|ffmpeg|ffprobe|explorer)\.exe$/i;
 const QUERY = /\s--?(?:version|help|V|h)\b|\s(?:build|test|check|clippy|fmt|install|lint)\b(?!\S)/;
 const LAUNCHER = /^(?:start|start-process|saps|explorer(?:\.exe)?)$/i;
+// Testy Windows lze na POSIX hostu vynutit proměnnou. POSIX větev rozpoznává cesty a .app.
+const WIN = process.platform === 'win32' || process.env.ZDARMA_GUARD_WIN === '1';
 
 // Spuštění appky = .exe NA MÍSTĚ PŘÍKAZU (ne cesta k .exe kdekoli v řetězci). Živě 20. 11. (FurryBee, 0.15.21–23):
 // starý vzor bral i `cp …/FurryBee.exe "C:\…\Desktop\FurryBee.exe"` a `ls -la …FurryBee.exe` → 5× kopírování „na
@@ -51,9 +53,14 @@ function splitCommands(c) {
   return segs;
 }
 const words = (t) => [...String(t).matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
+function launchFlag(tok, win) {
+  if (!tok || /[\\/]/.test(tok.slice(1))) return false;
+  if (tok.startsWith('-')) return true;
+  return !!(win && tok.startsWith('/') && !tok.slice(1).includes('/'));
+}
 
 /** Spouští příkaz appku (.exe)? → { seg: { text, start, end }, exe } nebo null. */
-export function findLaunch(command) {
+export function findLaunch(command, win = WIN) {
   const c = String(command || '');
   for (const seg of splitCommands(c)) {
     let w = words(seg.text);
@@ -62,15 +69,24 @@ export function findLaunch(command) {
     // powershell -c "& .\X.exe" / "Start-Process X.exe" → skript uvnitř
     if (/^(?:powershell|pwsh)(?:\.exe)?$/i.test(w[0] || '')) {
       const script = w.slice(1).filter((x) => !/^-/.test(x)).pop();
-      if (script && findLaunch(script)) return { seg, exe: findLaunch(script).exe };
+      if (script && findLaunch(script, win)) return { seg, exe: findLaunch(script, win).exe };
       continue;
     }
     if (/^cmd(?:\.exe)?$/i.test(w[0] || '') && /^\/{1,2}c$/i.test(w[1] || '')) w = w.slice(2);
-    if (LAUNCHER.test(w[0] || '')) { w.shift(); while (w.length && (w[0] === '' || (/^[-/]/.test(w[0]) && !/\.exe$/i.test(w[0])))) w.shift(); }
+    const open = !win && w[0] === 'open';
+    if (LAUNCHER.test(w[0] || '') || open) {
+      w.shift(); while (w.length && (w[0] === '' || launchFlag(w[0], win))) w.shift();
+    }
     const exe = w[0] || '';
-    if (!/\.exe$/i.test(exe) || NOT_APP_EXE.test(exe.split(/[\\/]/).pop())) continue;
+    const base = exe.split(/[\\/]/).pop();
+    if (open && !/\.app$/i.test(exe)) continue;
+    const isApp = /\.exe$/i.test(exe) ? !NOT_APP_EXE.test(base)
+      : !win && !/^(?:[a-z]:|\/usr\/bin\/|\/bin\/|https?:)/i.test(exe)
+        && (exe.includes('/') || /\.app$/i.test(exe))
+        && !/^(?:bash|sh|zsh|node|git|cargo|npm|npx|python3?|open|code|rg|curl|tar|make|cat|ls|grep|sed|awk)$/i.test(base);
+    if (!isApp) continue;
     if (QUERY.test(' ' + w.slice(1).join(' '))) continue;
-    return { seg, exe };
+    return { seg, exe, open };
   }
   return null;
 }
@@ -181,7 +197,26 @@ const KILL_FN = [
   '  for c in $all; do kill -9 "$c" 2>/dev/null; done',
   '}',
 ].join('\n');
-const killPids = (files) => `${KILL_FN}\nfor f in ${[...new Set(files)].map(q).join(' ')}; do [ -f "$f" ] && czek_kill "$(cat "$f")"; rm -f "$f"; done`;
+// Starý soubor s PID sám o sobě nestačí. Po recyklaci PID ani při nedostupném ps nikoho neukončíme.
+const KILL_POSIX = [
+  'czek_stamp() { LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null; }',
+  'czek_save() {',
+  '  local stamp=$(czek_stamp "$1")',
+  '  [ -n "$stamp" ] && printf "%s:%s\\n" "$1" "$stamp" > "$2"',
+  '}',
+  'czek_tree() {',
+  '  local p="$1" c',
+  '  for c in $(pgrep -P "$p" 2>/dev/null); do czek_tree "$c"; done',
+  '  kill -TERM "$p" 2>/dev/null',
+  '}',
+  'czek_kill() {',
+  '  local p="${1%%:*}" stamp="${1#*:}"',
+  '  case "$p" in ""|0|1|*[!0-9]*) return 0;; esac',
+  '  [ -n "$stamp" ] && [ "$(czek_stamp "$p")" = "$stamp" ] || return 0',
+  '  czek_tree "$p"',
+  '}',
+].join('\n');
+const killPids = (files, win = WIN) => `${win ? KILL_FN : KILL_POSIX}\nfor f in ${[...new Set(files)].map(q).join(' ')}; do [ -f "$f" ] && czek_kill "$(cat "$f")"; rm -f "$f"; done`;
 const sh = (p) => p.replace(/\\/g, '/');
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const short = (s) => createHash('sha1').update(String(s)).digest('hex').slice(0, 10);
@@ -191,10 +226,10 @@ const short = (s) => createHash('sha1').update(String(s)).digest('hex').slice(0,
 const ONE_SHOT_CARGO = /\bcargo\s+(?:\+\S+\s+)?run\b[^\n;&]*(?:\|\s*(?:head|tail|grep|rg|wc|jq|sed|awk|cut|sort|uniq|cat|tr|tee|python3?|node)\b|--(?:help|version)\b|-q(?:uiet)?\b[^\n;&]*--(?:\s|$)|--quiet\b[^\n;&]*--(?:\s|$))/i;
 
 /** Je příkaz dlouho běžící (appka, dev server)? Krátké dotazy (--version, build, test…) ne. */
-export function isLongRunning(command) {
+export function isLongRunning(command, win = WIN) {
   const c = String(command || '');
   if (!c.trim() || /czek-run\//.test(c)) return false; // už přepsaný
-  if (findLaunch(c)) return true; // appka (.exe na místě příkazu), i když za ní model kontroluje `ps | grep`
+  if (findLaunch(c, win)) return true; // appka na místě příkazu
   if (!LONG.some((re) => re.test(c))) return false;
   if (ONE_SHOT_CARGO.test(c) && !/&\s*$/.test(c.trim()) && !/\b(?:tauri|server|serve|dev|watch)\b/i.test(c)) return false;
   if (QUERY.test(c) && !/\bcargo\s+(?:\+\S+\s+)?run\b/.test(c)) return false;
@@ -207,11 +242,12 @@ export function isLongRunning(command) {
  * @param {{session?: string, cwd?: string, waitS?: number}} o
  */
 export function backgroundize(command, o = {}) {
-  if (!isLongRunning(command)) return null;
+  const win = o.win ?? WIN;
+  if (!isLongRunning(command, win)) return null;
   const dir = DIR();
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
   const sess = short(o.session || 'x');
-  const launch = findLaunch(command);
+  const launch = findLaunch(command, win);
   // koncový & už nechceme, na pozadí jde celý příkaz; u appky jen do jejího spuštění
   const body = launch && !LONG.some((re) => re.test(command)) ? launchBody(String(command), launch) : String(command).replace(/\s*&\s*$/, '').trim();
   // klíč bez přesměrování: „npm run dev“ a „npm run dev > dev.log“ je tentýž server
@@ -230,12 +266,32 @@ export function backgroundize(command, o = {}) {
   // dev server: do adresy (ready/localhost); appka (.exe): 6 s stačí na pád při startu.
   const waitS = o.waitS ?? (cargoRun ? 25 : exe ? 6 : 15);
   const ready = cargoRun ? "'Running `'" : "'ready|listening|localhost:|127\\.0\\.0\\.1:|Local:|started server|compiled'";
-  const lines = [
-    killPids(stop),
+  // open může pouze aktivovat cizí okno. Vyžadujeme novou instanci z konkrétního balíku.
+  const bundle = launch?.open && (path.isAbsolute(launch.exe) || at) ? path.resolve(at || '/', launch.exe) : null;
+  const lines = launch?.open ? [
+    killPids(stop, win),
+    `czek_matches() { ps -axww -o pid=,comm= | awk -v prefix=${q((bundle || '') + '/Contents/MacOS/')} '$1 ~ /^[0-9]+$/ {pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, ""); if (index($0,prefix)==1 && index(substr($0,length(prefix)+1),"/")==0) print pid}'; }`,
+    'czek_before=" $(czek_matches | tr "\\n" " ") "',
+    `( ${body}`,
+    `) > ${q(log)} 2>&1 < /dev/null &`,
+    'czek_open=$!; czek_n=0; czek_rc=0; czek_hits=',
+    `while [ "$czek_n" -lt ${waitS} ]; do`,
+    '  sleep 1; czek_n=$((czek_n+1))',
+    '  if [ -n "$czek_open" ] && ! kill -0 "$czek_open" 2>/dev/null; then wait "$czek_open" || czek_rc=$?; czek_open=; [ "$czek_rc" = 0 ] || break; fi',
+    '  for p in $(czek_matches); do case "$czek_before" in *" $p "*) continue;; esac; czek_hits="$czek_hits $p"; done',
+    '  [ -z "$czek_hits" ] || break',
+    'done',
+    'set -- $czek_hits',
+    'if [ "$czek_rc" != 0 ]; then echo "[czek-guard] open skončilo s kódem $czek_rc"',
+    `elif [ "$#" = 1 ] && czek_save "$1" ${q(pidf)}; then echo "[czek-guard] běží na pozadí (PID $1)"`,
+    'else echo "[czek-guard] novou instanci nelze jednoznačně určit, automaticky ji neukončím"; fi',
+    `tail -n 60 ${q(log)}`,
+  ] : [
+    killPids(stop, win),
     `( ${body}`,
     `) > ${q(log)} 2>&1 < /dev/null &`,
     `czek_pid=$!`,
-    `echo "$czek_pid:$(cat /proc/$czek_pid/winpid 2>/dev/null)" > ${q(pidf)}`,
+    win ? `echo "$czek_pid:$(cat /proc/$czek_pid/winpid 2>/dev/null)" > ${q(pidf)}` : `czek_save "$czek_pid" ${q(pidf)}`,
     `czek_i=0; while [ $czek_i -lt ${waitS} ]; do sleep 1; czek_i=$((czek_i+1)); kill -0 $czek_pid 2>/dev/null || break;` +
       (exe ? '' : ` if grep -qiE ${ready} ${q(log)} 2>/dev/null; then sleep ${cargoRun ? 4 : 1}; break; fi;`) + ' done',
     `if kill -0 $czek_pid 2>/dev/null; then echo "[czek-guard] běží na pozadí (zůstane spuštěné) – výstup: ${log}"; else wait $czek_pid; czek_rc=$?; rm -f ${q(pidf)}; echo "[czek-guard] skončilo s kódem $czek_rc"; fi`,
@@ -250,7 +306,7 @@ export function releaseLocks(command, o = {}) {
   const c = String(command || '');
   if (!c.trim() || /czek-run\//.test(c)) return null;
   const pids = lockHolders(c, o.cwd, short(o.session || 'x')).filter((f) => fs.existsSync(f));
-  return pids.length ? `${killPids(pids)}\n${c}` : null;
+  return pids.length ? `${killPids(pids, o.win ?? WIN)}\n${c}` : null;
 }
 
 /** Staré logy (> 2 dny) pryč. */

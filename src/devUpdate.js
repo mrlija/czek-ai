@@ -105,7 +105,7 @@ function helperScriptPosix({ dir, pid, exe, args = [], log }) {
 function macBundleFromExec(execPath) {
   const parts = path.resolve(String(execPath || '')).split(path.sep);
   const i = parts.lastIndexOf('Contents');
-  if (i < 1 || parts[i + 1] !== 'MacOS') return null;
+  if (i < 1 || !parts[i - 1].endsWith('.app') || parts[i + 1] !== 'MacOS' || i + 3 !== parts.length) return null;
   return parts.slice(0, i).join(path.sep);
 }
 
@@ -119,29 +119,36 @@ function helperScriptMac({ pid, zip, bundle, log }) {
   return [
     '#!/bin/sh',
     `while kill -0 ${Number(pid)} 2>/dev/null; do sleep 1; done`,
-    `tmp=$(mktemp -d) || exit 1`,
-    `unzip -q ${q(zip)} -d "$tmp" || exit 1`,
-    `count=$(find "$tmp" -maxdepth 2 -type d -name '*.app' | wc -l | tr -d ' ')`,
-    `if [ "$count" != 1 ]; then exit 1; fi`,
-    `app=$(find "$tmp" -maxdepth 2 -type d -name '*.app' | head -n 1)`,
-    `if [ -z "$app" ]; then exit 1; fi`,
+    `tmp=$(mktemp -d ${q(path.join(path.dirname(bundle), '.czek-update.XXXXXXXX'))}) || exit 1`,
+    `trap 'if [ ! -e "$tmp/previous.app" ]; then rm -rf "$tmp"; fi' EXIT`,
+    `mkdir "$tmp/stage" || exit 1`,
+    `unzip -q ${q(zip)} -d "$tmp/stage" || exit 1`,
+    `count=$(find "$tmp/stage" -maxdepth 2 -type d -name '*.app' | wc -l | tr -d ' ')`,
+    `[ "$count" = 1 ] || exit 1`,
+    `app=$(find "$tmp/stage" -maxdepth 2 -type d -name '*.app' | head -n 1)`,
+    `[ -x "$app/Contents/MacOS/czek-ai" ] || exit 1`,
     `xattr -dr com.apple.quarantine "$app" || exit 1`,
-    `bak=${q(bundle)}.bak`,
-    `rm -rf "$bak"`,
-    `if [ -d ${q(bundle)} ]; then mv ${q(bundle)} "$bak" || exit 1; fi`,
-    `if mv "$app" ${q(bundle)}; then rm -rf "$bak"; else mv "$bak" ${q(bundle)} 2>/dev/null; exit 1; fi`,
-    `open ${q(bundle)}`,
+    `mv ${q(bundle)} "$tmp/previous.app" || exit 1`,
+    `if ! mv "$app" ${q(bundle)} || ! open ${q(bundle)}; then`,
+    `  if [ -e ${q(bundle)} ]; then mv ${q(bundle)} "$tmp/failed.app" || { trap - EXIT; exit 1; }; fi`,
+    `  mv "$tmp/previous.app" ${q(bundle)} || { trap - EXIT; exit 1; }`,
+    `  exit 1`,
+    `fi`,
+    `rm -rf "$tmp/previous.app"`,
     `echo "replaced" >> ${q(log)}`,
     '',
   ].join('\n');
 }
 
-function spawnMacAppUpdate(opts) {
-  const file = path.join(os.tmpdir(), `czek-mac-update-${Date.now()}.sh`);
-  fs.writeFileSync(file, helperScriptMac(opts));
-  fs.chmodSync(file, 0o700);
-  spawn('/bin/sh', [file], { detached: true, stdio: 'ignore' }).unref();
-  return file;
+async function spawnMacAppUpdate(opts) {
+  fs.accessSync(path.dirname(opts.bundle), fs.constants.W_OK);
+  const script = helperScriptMac(opts);
+  const child = spawn('/bin/sh', ['-c', script], { detached: true, stdio: 'ignore' });
+  await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('spawn', resolve);
+  });
+  child.unref();
 }
 
 function spawnHelper(opts) {

@@ -84,8 +84,7 @@ function startProxy(getTarget) {
       if (p) ocAt = s(); else await wait(1000);
     }
     assert.ok(ocAt, 'OpenCode window did not appear');
-    const sessions = await (await fetch(`http://127.0.0.1:${OC_PORT}/session`)).json();
-    const last = sessions.sort((a, b) => b.time.updated - a.time.updated)[0];
+    const last = await require('./app-replica').lastOrNewSession(rep);
     dir = last.directory;
     await wait(6000); // web po startu ještě sám přechází na poslední projekt / přenačítá se
     const openLast = () => cdp.evaluate(rep.cdpPort, `127.0.0.1:${OC_PORT}`, `location.href = '/${b64(dir)}/session/${last.id}'; 1`);

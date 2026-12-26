@@ -93,7 +93,11 @@ const ev = (js) => cdp.evaluate(CDP, 'index.html', js);
     const saved = JSON.parse(fs.readFileSync(path.join(ud, 'settings.json'), 'utf8'));
     assert.ok(saved.providers.nvidia?.key, 'key stored in settings.json');
     // šifruje safeStorage (Windows DPAPI); na Linuxu s --password-store=basic appka ukládá bez šifrování (stávající chování)
-    if (process.platform === 'win32') assert.ok(!JSON.stringify(saved).includes(FAKE), 'key is not stored as plain text');
+    if (process.platform === 'darwin' && !saved.providers.nvidia.key.startsWith('enc:')) {
+      assert.match(fs.readFileSync(path.join(ud, 'zdarma.log'), 'utf8'), /safeStorage není k dispozici/);
+      console.log('Keychain BLOCKED (safeStorage není k dispozici)');
+    } else if (process.platform !== 'linux') assert.ok(!JSON.stringify(saved).includes(FAKE), 'key is not stored as plain text');
+    if (process.platform === 'darwin') console.log('Šifrování se zkušební Klíčenkou, systémová Klíčenka neověřena');
     res.keySaved = true;
 
     // 2a) co student skutečně vloží (src/wizard.js cleanKey/ownerOf/notKey): odkaz → odmítnout bez uložení;

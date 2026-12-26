@@ -9,6 +9,17 @@ Pravidla:
 
 ## Aktuální stav (update 18, 23. 11. 00:40)
 
+### macOS parity evidence (26. 12. 2026)
+
+Na Apple Silicon macOS 27.0.1 s Node 26.15.1, Electron 43.8.7, OpenCode 1.19.5 a OmniRoute 3.8.53
+prošly platformní, POSIX launch, guard, update a vision-mock testy. Zdrojová aplikace měla první start 5,1 s,
+první odeslání 6,8 s a tři teplé starty s mediánem 4,8 s. Benchmark bez klíčů dokončil feature 15/15 za 225,2 s
+a bugfix 8/8 za 80,1 s. Tyto výsledky nemění skóre, protože nemají párové srovnání s Windows ani živé klíče.
+
+Lokální arm64 balíčky 0.15.141 byly ověřeny přes `hdiutil`, `unzip` a `codesign --verify --deep --strict`.
+`spctl` je odmítl kvůli ad-hoc podpisu a chybějící notarizaci. Automatické ověření Keychain, Screen Recording,
+Finder/Gatekeeper a funkčního vision modelu je BLOCKED nebo neprovedené.
+
 | Oblast | Skóre | Důkaz | Co chybí do 10 |
 |---|---|---|---|
 | Jádro: agent dokončí úlohu | 9/10 | feature 15/15 (6×), bugfix 8/8 (2×), project 30/30 (3×); **dlouhá relace** (3 zadání po sobě v jedné konverzaci, 3. zadání jen slovy se skrytými testy): **38/38 za 105 s, 37/38 za 115 s, 38/38 za 235 s, 38/38 za 135 s** (3 ze 4 bez chyby); 25. 11. (0.15.42): **skutečné repo** (27 souborů ve vrstvách, issue jako na GitHubu, část testů skrytá) **29/29 za 315 s a 29/29 za 40 s** – poprvé; dlouhá relace **38/38 za 796 s** (po vyčerpání rychlých modelů odpovídal jen GLM 4.5 Flash) → dlouhá relace 4/5 bez chyby; **26. 11. Windows 11 (VM, nástroje nainstalované appkou): bugfix 8/8 (66 s), feature 15/15 (45 s), repo 29/29 (77 s), dlouhá relace 37/38 (186 s)** (`docs/research/2026-11-26-windows-vm/`) | dlouhá relace bez chyby i na Windows (37/38) a ve víc bězích (Linux 4/5) |

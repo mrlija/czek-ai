@@ -8,7 +8,6 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
 const { makeReplica, launch, freePort, killTree, waitForModel } = require('./app-replica');
 const cdp = require('./app-cdp');
 
@@ -19,11 +18,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rep = makeReplica({ ocPort: OC_PORT, cdpPort: freePort(9347), sessions: false, uiState: false });
   rep.env.CZEK_FULL_LOG = '1';
   const work = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'zd-vision-proj-')));
-  // obrázek s nápisem (System.Drawing)
-  const png = path.join(work, 'src.png');
-  execFileSync('powershell.exe', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Drawing; $b=New-Object System.Drawing.Bitmap 420,200; $g=[System.Drawing.Graphics]::FromImage($b); $g.Clear([System.Drawing.Color]::White); $g.FillRectangle([System.Drawing.Brushes]::Red,20,120,120,60); $f=New-Object System.Drawing.Font('Arial',30); $g.DrawString('FURRYBEE 42',$f,[System.Drawing.Brushes]::Black,20,30); $b.Save('${png}',[System.Drawing.Imaging.ImageFormat]::Png)`], { windowsHide: true });
+  const png = path.join(__dirname, 'fixtures', 'vision-label.png');
   const dataUrl = 'data:image/png;base64,' + fs.readFileSync(png).toString('base64');
-  fs.unlinkSync(png);
   const child = launch(rep);
   const u = `http://127.0.0.1:${OC_PORT}`;
   const q = '?directory=' + encodeURIComponent(work);
