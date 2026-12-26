@@ -61,11 +61,11 @@ Instalátory a přenosné balíčky vytváří [electron-builder](https://www.el
 
 ## Instalace
 
-| Systém | Kde začít | Co jsme ověřili |
-| --- | --- | --- |
-| Windows 10/11 x64 | [Instalátor nebo přenosná verze][release-url] | Instalaci a práci agenta na Windows 11 |
-| Linux x64 | [Balíčky v0.15.47-alpha][linux-url] | Instalaci a první spuštění na čistém Ubuntu 26.04 |
-| macOS Apple Silicon | [Sestavení ze zdrojů](#ze-zdrojů) | Spuštění ze zdrojů a místní DMG a ZIP pro arm64 |
+| Systém              | Kde začít                                     | Co jsme ověřili                                   |
+| ------------------- | --------------------------------------------- | ------------------------------------------------- |
+| Windows 10/11 x64   | [Instalátor nebo přenosná verze][release-url] | Instalaci a práci agenta na Windows 11            |
+| Linux x64           | [Balíčky v0.15.47-alpha][linux-url]           | Instalaci a první spuštění na čistém Ubuntu 26.04 |
+| macOS Apple Silicon | [Sestavení ze zdrojů](#ze-zdrojů)             | Spuštění ze zdrojů a místní DMG a ZIP pro arm64   |
 
 Při prvním spuštění si aplikace stáhne chybějící nástroje do uživatelského profilu. Instalace OmniRoute může trvat několik minut. Okno agenta se může otevřít ještě před dokončením instalace a kontroly modelů.
 
@@ -164,14 +164,14 @@ Ve výchozím nastavení posílá czek-ai na [veřejný tierlist](https://czek-a
 
 Hodnocení vychází z [měření v přehledu projektu](docs/SCORECARD.md). Podrobnosti o jednotlivých funkcích najdeš v [seznamu funkcí a testů](docs/FUNKCE.md) a v [popisu práce agenta](docs/agent/00-prehled.md).
 
-| Oblast                      | Skóre | Co zbývá ověřit nebo zlepšit                                    |
+| Oblast                      | Skóre | Co zbývá ověřit nebo zlepšit                                   |
 | --------------------------- | ----- | -------------------------------------------------------------- |
 | Agent dokončí úlohu         | 9/10  | dlouhá relace na Windows 37/38, na Linuxu 4 z 5 běhů bez chyby |
 | Rychlost                    | 9/10  | první start na Windows do plného výběru modelů 238 s           |
 | Spolehlivost nové instalace | 9/10  | chybí učebna, 30 studentů na jedné IP                          |
 | Mrtvé a visící modely       | 10/10 | hlídat i ve třídě                                              |
 | Aktuálnost modelů           | 8/10  | neměřené modely se pořád řadí podle názvu                      |
-| Nasazení pro třídu          | 7/10  | školní síť, antivir a délka instalace OmniRoute                 |
+| Nasazení pro třídu          | 7/10  | školní síť, antivir a délka instalace OmniRoute                |
 | Bez registrace              | 7/10  | průvodce se skutečným spolužákem od nuly                       |
 
 Windows je hlavní cílová platforma. S Linuxem máme zatím málo zkušeností z běžného provozu. Výsledky z Apple Silicon uvádíme zvlášť, protože chybí párové srovnání s Windows.
@@ -224,24 +224,6 @@ Za text, který napíše asistent, zodpovídáš ty.
 [MIT](LICENSE). Copyright 2026 Lukáš Vítek a přispěvatelé czek-ai.
 
 Skills ve složce `skills/` mají vlastní licence. OpenCode a OmniRoute se stahují z jejich zdrojů a platí pro ně jejich licence. Přehled dalších převzatých postupů a licencí najdeš v [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
-
-<p align="right">(<a href="#readme-top">nahoru</a>)</p>
-
-## Kontakt
-
-Lukáš Vítek, [github.com/LukasVitek67](https://github.com/LukasVitek67).
-
-Chyby a nápady patří do [issues][issues-url]. Repo je veřejné právě kvůli tomu.
-
-[Projekt na GitHubu](https://github.com/LukasVitek67/czek-ai-alpha)
-
-<p align="right">(<a href="#readme-top">nahoru</a>)</p>
-
-## Poděkování
-
-- [OpenCode](https://opencode.ai)
-- [OmniRoute](https://github.com/diegosouzapw/OmniRoute)
-- Třída, která appku zkouší a doplňuje
 
 <p align="right">(<a href="#readme-top">nahoru</a>)</p>
 
