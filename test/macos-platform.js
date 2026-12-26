@@ -131,10 +131,15 @@ if (process.platform === 'darwin' && ['/opt/homebrew/bin/node', '/usr/local/bin/
   assert.deepEqual(calls, ['find']);
 }
 
-// Build target existuje (sestavení samotné nejde ověřit na Linuxu – dmg/zip vyžaduje macOS).
-assert.equal(pkg.scripts['dist:mac'], 'electron-builder --mac dmg zip --arm64');
-assert.equal(pkg.build.mac.identity, '-');
-assert.equal(pkg.build.mac.hardenedRuntime, false);
+// Build targets existují (sestavení samotné vyžaduje macOS). Arm64 je výchozí,
+// Intel a universal jsou explicitní, aby release nemohl omylem tvrdit špatnou architekturu.
+assert.equal(pkg.scripts['dist:mac'], 'npm run dist:mac:arm64');
+assert.equal(pkg.scripts['dist:mac:arm64'], 'electron-builder --mac dmg zip --arm64');
+assert.equal(pkg.scripts['dist:mac:x64'], 'electron-builder --mac dmg zip --x64');
+assert.equal(pkg.scripts['dist:mac:universal'], 'electron-builder --mac dmg zip --universal');
+assert.equal(pkg.build.mac.hardenedRuntime, true);
+assert.equal(pkg.build.mac.entitlements, 'build/entitlements.mac.plist');
+assert.equal(pkg.build.mac.entitlementsInherit, 'build/entitlements.mac.plist');
 assert.equal(isOpencodePage('<title>OpenCode</title>'), true);
 assert.equal(isOpencodePage('<title data-sm>OpenCode</title>'), true);
 assert.equal(isOpencodePage('<title>Not OpenCode</title>'), false);

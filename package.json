@@ -14,7 +14,11 @@
     "desktop": "node tools/to-desktop.js",
     "dist:desktop": "npm run dist && npm run desktop",
     "dist:linux": "electron-builder --linux AppImage tar.gz deb --x64",
-    "dist:mac": "electron-builder --mac dmg zip --arm64"
+    "dist:mac": "npm run dist:mac:arm64",
+    "dist:mac:arm64": "electron-builder --mac dmg zip --arm64",
+    "dist:mac:x64": "electron-builder --mac dmg zip --x64",
+    "dist:mac:universal": "electron-builder --mac dmg zip --universal",
+    "test:mac": "node test/macos-platform.js && node test/guard-launch-posix.mjs && node test/release-update.js"
   },
   "dependencies": {
     "marked": "^15.0.12"
@@ -61,8 +65,10 @@
       "icon": "build/icon-mac.png",
       "category": "public.app-category.developer-tools",
       "artifactName": "czek-ai-${version}-mac-${arch}.${ext}",
-      "identity": "-",
-      "hardenedRuntime": false
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist"
     },
     "linux": {
       "target": [

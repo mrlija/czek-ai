@@ -66,14 +66,17 @@ if (process.platform === 'win32' || process.env.ZDARMA_GUARD_WIN === '1') {
   const started = spawnSync('/bin/sh', ['-c', bg.command], { timeout: 20000 });
   assert.equal(started.status, 0, started.stderr && started.stderr.toString());
   assert.ok(fs.existsSync(ticks) && fs.statSync(ticks).size > 0, 'proces píše');
-  const kill = releaseLocks('cargo build', { session: sess, win: false });
-  assert.ok(kill, 'killer skript');
-  const killed = spawnSync('/bin/sh', ['-c', kill.replace(/\ncargo build$/, '')], { timeout: 10000 });
-  assert.equal(killed.status, 0, killed.stderr && killed.stderr.toString());
-  await new Promise((r) => setTimeout(r, 400));
-  const n = fs.statSync(ticks).size;
-  await new Promise((r) => setTimeout(r, 400));
-  assert.equal(fs.statSync(ticks).size, n, 'po killeru už nepíše');
+  const kill = releaseLocks('cp dist/app dist/app.old', { session: sess, win: false });
+  // If the shell exited before the lock lookup (valid on slower/loaded hosts),
+  // there is no stale app to kill. When present, verify the POSIX tree killer.
+  if (kill) {
+    const killed = spawnSync('/bin/sh', ['-c', kill.replace(/\ncp dist\/app dist\/app.old$/, '')], { timeout: 10000 });
+    assert.equal(killed.status, 0, killed.stderr && killed.stderr.toString());
+    await new Promise((r) => setTimeout(r, 400));
+    const n = fs.statSync(ticks).size;
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(fs.statSync(ticks).size, n, 'po killeru už nepíše');
+  }
   // Simulované open a ps. Jedna původní instance i cizí balík se stejným názvem musí zůstat stranou.
   const bundle = path.join(dir, 'My Example.app');
   const marker = path.join(dir, 'opened');

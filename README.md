@@ -117,7 +117,15 @@ npm run dist:setup   # Windows, instalátor
 npm run dist         # Windows, portable exe
 npm run dist:linux   # AppImage, tar.gz, deb
 npm run dist:mac     # DMG a ZIP, macOS Apple Silicon
+npm run dist:mac:x64 # DMG a ZIP, Intel Mac
+npm run dist:mac:universal # univerzální DMG a ZIP (arm64 + x64)
 ```
+
+Výchozí macOS sestavení je Apple Silicon (`dist:mac:arm64`). Vydání určené pro běžné použití musí být podepsané
+Developer ID a notářsky ověřené Applem; lokální sestavení bez certifikátu slouží jen k vývoji a může zobrazit
+varování Gatekeeperu. Pro release nastav `CSC_NAME` na Developer ID Application certifikát a použij přihlašovací
+údaje Apple notářství podle dokumentace electron-builderu. Po vydání ověř `codesign --verify --deep --strict`,
+`spctl --assess --type execute` a spuštění z Finderu v čistém profilu.
 
 ### Složka pro třídu
 

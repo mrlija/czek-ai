@@ -22,7 +22,17 @@ try {
     localStorage.setItem(KEY, JSON.stringify(s));
   }
   // Okno bez projektu (první spuštění): OpenCode ukáže jen seznam „Nedávné projekty“ a není kam napsat, co chci. Rovnou nový chat.
-  if (prefs.startDir && location.pathname === '/') {
+  // OpenCode versions with a changed client-side route can render "Unrecognised route!"
+  // for the project slug used by older versions. Recover once to the server root instead
+  // of leaving the user on a dead page; the root still exposes project/session navigation.
+  const routeRecovery = '__czekRouteRecovery';
+  if (location.pathname === '/' && sessionStorage.getItem(routeRecovery)) {
+    // Keep the guard through this root render so the automatic start-folder redirect
+    // does not immediately send us back to the invalid route. Clear it after the page
+    // has had time to render; a later, unrelated navigation may then recover once again.
+    setTimeout(() => { try { sessionStorage.removeItem(routeRecovery); } catch {} }, 3000);
+  }
+  if (prefs.startDir && location.pathname === '/' && !sessionStorage.getItem(routeRecovery)) {
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem('opencode.global.dat:server') || 'null'); } catch {}
     const some = (o) => Object.values(o || {}).some((v) => (Array.isArray(v) ? v.length : v));
@@ -30,6 +40,20 @@ try {
       const slug = btoa(String.fromCharCode(...new TextEncoder().encode(prefs.startDir))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
       location.replace('/' + slug + '/session');
     }
+  }
+  if (location.pathname !== '/') {
+    let routeChecks = 0;
+    const recoverRoute = () => {
+      try {
+        if (/unrecognised route|unrecognized route/i.test(document.body?.innerText || '')) {
+          sessionStorage.setItem(routeRecovery, '1');
+          location.replace('/');
+          return;
+        }
+      } catch {}
+      if (++routeChecks < 40) setTimeout(recoverRoute, 250);
+    };
+    setTimeout(recoverRoute, 250);
   }
   // Jazyk rozhraní OpenCode podle Zdarmy (Nastavení → Obecné). Jen když si uživatel v OpenCode nevybral
   // jiný jazyk sám: přepíše se hodnota, kterou tam minule dala Zdarma, nebo prázdná.
